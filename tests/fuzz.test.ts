@@ -59,3 +59,45 @@ describe("property: never throws, typed result", () => {
   it("result deterministic", () =>
     fc.assert(fc.property(fc.uint8Array({ maxLength: 300 }), (b) => JSON.stringify(v(b)) === JSON.stringify(v(b)))));
 });
+
+describe("structure-aware fuzz", () => {
+  const ctDepth = fc.constantFrom(
+    ...([[0, [1, 2, 4, 8, 16]], [2, [8, 16]], [3, [1, 2, 4, 8]], [4, [8, 16]], [6, [8, 16]]] as const).flatMap(([c, ds]) => ds.map((d) => [c, d] as const)),
+  );
+  it("random valid PNGs (dims, ct/depth, interlace, ancillary, multi-IDAT) always accepted with consistent info", () =>
+    fc.assert(
+      fc.property(fc.integer({ min: 1, max: 300 }), fc.integer({ min: 1, max: 300 }), ctDepth, fc.boolean(), fc.array(fc.uint8Array({ maxLength: 40 }), { maxLength: 4 }), fc.integer({ min: 1, max: 3 }), (w, h, [ct, d], il, anc, nIdat) => {
+        const plte = ct === 3 ? [chunk("PLTE", new Array(3 * Math.min(2 ** d, 256)).fill(7))] : [];
+        const r = v(cat(SIG, ihdr(w, h, d, ct, 0, 0, il ? 1 : 0), ...plte, ...anc.map((a) => chunk("tEXt", a)), ...Array.from({ length: nIdat }, () => chunk("IDAT", [1, 2, 3])), chunk("IEND")));
+        expect(r.ok).toBe(true);
+        if (r.ok) {
+          expect(r.info.pixelCount).toBe(w * h);
+          expect(r.info.chunkCount).toBe(3 + plte.length + anc.length + nIdat - 1);
+          expect(r.info.rawDecodedBytes).toBeGreaterThanOrEqual(w * h * 0 + h); // at least filter bytes
+          if (!il) expect(r.info.rawDecodedBytes).toBe(h * (1 + Math.ceil((w * { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 }[ct] * d) / 8)));
+        }
+      }),
+      { numRuns: 3000 },
+    ));
+  it("mutated chunk bodies with RECOMPUTED CRC never throw and respect limits", () =>
+    fc.assert(
+      fc.property(fc.nat(12), fc.nat(255), fc.nat(0xffffffff), (i, x, len) => {
+        // mutate IHDR payload byte then re-frame with valid CRC; also random declared len on IDAT
+        const hd = [0, 0, 0, 6, 0, 0, 0, 5, 8, 6, 0, 0, 0];
+        hd[i] = x;
+        const r = v(cat(SIG, chunk("IHDR", hd), chunk("IDAT", [1], { len: len % 3 === 0 ? len : 1 }), chunk("IEND")));
+        if (r.ok) expect(r.info.estimatedDecodedBytes).toBeLessThanOrEqual(128 * 1024 * 1024);
+        return wellFormed(r);
+      }),
+      { numRuns: 4000 },
+    ));
+  it("arbitrary limit overrides: valid ones never throw, result consistent", () =>
+    fc.assert(
+      fc.property(fc.integer({ min: 1, max: 2 ** 31 }), fc.integer({ min: 1, max: 2 ** 31 }), fc.uint8Array({ maxLength: 200 }), (maxPixels, maxDecodedBytes, junk) => {
+        const r = v(cat(base, junk), { maxPixels, maxDecodedBytes });
+        if (r.ok) { expect(r.info.pixelCount).toBeLessThanOrEqual(maxPixels); expect(r.info.estimatedDecodedBytes).toBeLessThanOrEqual(maxDecodedBytes); }
+        return wellFormed(r);
+      }),
+      { numRuns: 2000 },
+    ));
+});
