@@ -1,0 +1,18 @@
+{
+  "name": "ghostenvelope",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build": "tsc -p tsconfig.build.json"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "fast-check": "^3.23.0",
+    "typescript": "^5.6.0",
+    "vite": "^7.3.8",
+    "vitest": "^5.1.2"
+  }
+}
