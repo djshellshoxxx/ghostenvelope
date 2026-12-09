@@ -331,6 +331,12 @@ async function runSuiteForBrowser(browserName, browser, serverInfo, fixtureDir, 
   ]);
   const stegoPngPath = join(fixtureDir, "tor-carrier.png");
   await pngDownload.saveAs(stegoPngPath);
+  const stegoPngBytes = readFileSync(stegoPngPath);
+  assert.equal(
+    stegoPngBytes.subarray(0, 8).toString("hex"),
+    "89504e470d0a1a0a",
+    `Downloaded stego PNG invalid magic (${stegoPngBytes.length} B)`,
+  );
 
   // NOW DISABLE NETWORK COMPLETELY (true browser offline mode) on torContext to verify offline PNG extract + HPKE decrypt!
   torOffline = true;
@@ -339,7 +345,16 @@ async function runSuiteForBrowser(browserName, browser, serverInfo, fixtureDir, 
 
   await torPage.locator('button.nav-btn[data-view="open"]').click();
   await torPage.locator("#open-file-dropzone").setInputFiles(stegoPngPath);
-  await torPage.locator('[data-panel="open"]').getByText(/Recipient Key|X25519|Slot/i).first().waitFor({ timeout: 15_000 });
+  try {
+    await torPage.locator('[data-panel="open"]').getByText(/Recipient Key|X25519|Slot/i).first().waitFor({ timeout: 15_000 });
+  } catch (err) {
+    const diag = await torPage.evaluate(() => ({
+      onLine: navigator.onLine,
+      openText: document.querySelector('[data-panel="open"]')?.textContent?.slice(0, 1200) ?? "",
+    }));
+    console.error(`[${browserName}] Open PNG diagnostic:`, JSON.stringify({ ...diag, stegoBytes: stegoPngBytes.length, torErrors }));
+    throw err;
+  }
   await torPage.locator("#open-private-key").fill(secKeyText);
   await torPage.locator('[data-panel="open"]').getByRole("button", { name: /Authenticate & Decrypt Locally/i }).click();
   await torPage.locator('[data-panel="open"]').getByText(/Tor Safer Pure-JS HPKE \+ PNG Stego Payload/).first().waitFor({ timeout: 20_000 });
