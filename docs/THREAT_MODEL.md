@@ -1,55 +1,70 @@
-# Threat model and security controls
+# GhostEnvelope Threat Model and Security Controls
 
-**Status:** initial security review baseline. Not a penetration test or independent audit.
+**Status:** Frozen v1 Threat Model Baseline — Reconciled After Independent Security Review (Phase 1 Design Gate)  
+**Scope:** Browser static client, Web Workers, cryptographic protocol (`GENV` v1 / `GEKB` v1 / `GEAR` v1), PNG steganography (`GES1`), GhostPay data-only adapter, GitHub Pages and offline distribution.  
+**Honesty Notice:** This threat model guides implementation, fuzzing, and automated/agent security reviews. It is **not** a substitute for an external professional security audit.
 
-## Assets and actors
+---
 
-Assets: private invoice/payment data, messages, passwords, recipient secret keys, encrypted packets, safe carrier rendering, and correct invoice import. Actors: sender, intended recipient, external media/file-transfer platform, malicious file supplier, compromised host/client, compromised static website distribution, network observer and steganalysis analyst.
+## 1. Assets, Actors, and Trust Boundaries
 
-## Security goals
+### 1.1 Protected Assets
 
-- Preserve payload confidentiality against someone possessing only the exported carrier, subject to password entropy / recipient private-key security.
-- Detect wrong-key, modified encrypted packet and authenticated-header manipulation.
-- Prevent code execution, XSS, decompression bombs, excessive CPU/RAM, zip-slip/path traversal and dangerous file previews from untrusted media or decrypted payloads.
-- Prevent embedded payment requests from bypassing GhostPay's payment approval and signing process.
-- Minimize browser-side metadata storage and unintentional network requests.
+1. **Plaintext payloads:** Arbitrary user files, notes, multi-file archives, GhostPay payment requests, and GhostPay signed receipts.
+2. **Cryptographic secrets:** Passwords, Argon2id KEKs, File Keys (`FK`), X25519 recipient private keys (`gesec1...`), optional placement keys.
+3. **Envelope & carrier integrity:** Authentic decryption, key-committed ciphertext integrity, rejection of altered/truncated/reordered/substituted ciphertexts, and bit-exact carrier recovery.
+4. **Browser & host safety:** Prevention of XSS, arbitrary code execution, decompression bombs, browser memory exhaustion, clickjacking, cloud spellcheck exfiltration, and unsafe file previews or path-traversal writes.
+5. **GhostPay payment safety:** Accurate presentation of chain, asset, amount, recipient, expiry, and secp256k1 signature/pinning state without bypassing GhostPay's own authorization gates.
 
-## Threat/mitigation matrix
+### 1.2 Trust Boundaries & Protection Scope Separation
 
-| Threat | Control | Required qualification |
+| Threat Domain | What GhostEnvelope Protects | What GhostEnvelope CANNOT Protect |
 | --- | --- | --- |
-| Carrier seized | Independently vetted AEAD; strong password/key mode | Known-answer vectors, misuse analysis |
-| Detectable stego pattern | Evaluate distortion/steganalysis; make no undetectability claim | Baseline classifier evaluation; report failure |
-| Media recompression | Warn before export; local verification; preserve exact bytes | Transform/corruption tests |
-| Phishing invoice | Trust labels + explicit review + GhostPay native checks | Tampered recipient/chain/amount fixture |
-| Untrusted PNG | Bounded parser and decoder; strict supported subset | Fuzz, differential parser, resource bombs |
-| Hostile decrypted content | Treat as bytes, escape text, disallow active previews | XSS/SVG/HTML and filename cases |
-| Wrong password oracle | Uniform authenticated-failure response | Negative/side-channel review |
-| KDF resource exhaustion | Bound public parameters before KDF allocation | Property/fuzz limit tests |
-| Secret leakage | No telemetry/logs/history by default; CSP | Automated network and storage inspection |
-| Supply-chain compromise | Pinned deps, SBOM, lockfiles, audit, signed releases | Reproducible release CI |
-| Malicious web delivery | Reproducible downloaded/offline build; CSP; integrity checks | Release provenance review |
-| Recipient key substitution | Out-of-band key fingerprint verification UI | Key authenticity UX and red-team tests |
-| Replay/re-shared file | Explicit user review, duplicates advisory; no auto-pay | Duplicate/replay tests |
-| Browser memory remnants | Scoped lifetime and best-effort wiping; no guarantee of GC erasure | Memory/lifecycle review |
-| Network correlation | Offline use and Tor-compatible distribution; external transfer risk warning | Tor Browser leakage smoke tests |
+| **Network Observer / Transport Platform** | Payload confidentiality & integrity against anyone intercepting the `.genv` or `.png` file (bounded by password entropy / private-key secrecy). Zero runtime network calls after load prevents leaking activity to third parties. | Does NOT hide who communicated with whom, transfer timing, or IP addresses without external network anonymity (e.g., Tor). Does NOT prevent steganalysis from detecting LSB perturbations. HPKE Base mode provides confidentiality and integrity, **not** sender authentication or non-repudiation. |
+| **Hostile Input Files & Untrusted Senders** | Single-pass bounded PNG decoding, pre-crypto strict `GENV` framing, CMT-4 key commitment, uniform AEAD authentication, safe text-only rendering, sanitized filenames, zero active HTML/SVG execution, GhostPay closed-schema & secp256k1 low-s verification. | Decryption proves only integrity under the chosen secret, NOT sender identity (unless verified out-of-band) and NOT that decrypted payloads (e.g., PDF/ZIP opened externally) are safe once saved to disk. |
+| **Compromised Static Host / Supply Chain** | Pinned lockfile, 4 audited pure-JS runtime deps (`pako`, `@noble/*`), strict CSP, top-frame JS guard, deterministic offline archive with `SHA256SUMS.txt` and `THIRD_PARTY_LICENSES.txt`. | A compromised GitHub Pages host can serve malicious JS to online visitors before encryption. High-risk users MUST verify and run the offline archive locally. |
+| **Compromised Browser / Extensions / OS** | Ephemeral memory-only state, zero persistent browser storage, `spellcheck="false"`, best-effort `.fill(0)` buffer wiping, one-click Clear Session. | **CANNOT defend** against malicious browser extensions, OS keyloggers, screen capture malware, rootkits, OS clipboard managers, browser download history, or RAM dumps. JS strings and GC memory cannot be guaranteed erased. |
 
-## Trust boundaries
+---
 
-1. Uploaded media and payload files are completely untrusted.
-2. The static distribution origin is part of the trust base; a malicious update may read input before encryption.
-3. A password or recipient public key provided by a third party is untrusted until confirmed.
-4. Authenticated ciphertext may carry malicious *plaintext* once opened; decryption does not make attachments safe.
-5. GhostPay validates its own imports and authorizes its own transactions.
-6. Third-party delivery channels may retain files and metadata; GhostEnvelope cannot delete them or make them anonymous.
+## 2. Comprehensive Threat, Mitigation, and Verification Matrix
 
-## Privacy defaults
+All 26 material threat classes required for GhostEnvelope v1 are mapped below:
 
-- No analytics, tracking pixels, external requests, public user identifiers, remote assets, cloud backups, or unrequested clipboard writes.
-- No persistence of secrets or decrypted payloads by default; no service-worker caching of user content.
-- No hidden collection of EXIF/metadata. Offer explicit local inspection and user-controlled sanitization; clearly distinguish lossy re-encoding and unsupported preservation guarantees.
-- Never label a file anonymous, invisible, untraceable, self-destructing or unbreakable.
+| ID | Threat Class | Attack Vector | Mitigation Control | Required Qualification Test |
+| --- | --- | --- | --- | --- |
+| `TM-01` | **Malicious files** | Hostile `.genv`, `.png`, `.json`, or payloads with parser exploits, polyglots, or path-traversal/BiDi/Windows-reserved filenames (`../../etc/passwd`, `CON.txt`, `\u202E`). | Strict canonical binary parsers with subtraction/BigInt bounds; closed GhostPay JSON schema; filename sanitizer stripping paths, `.`/`..`, C0/C1/BiDi controls, Windows reserved names, and enforcing safe fallback basename; case-insensitive+NFC `GEAR` dedup. | Seeded parser fuzz suites (`tests/*fuzz*.test.ts`), traversal/BiDi/Windows-reserved filename negative tests. |
+| `TM-02` | **Malicious image decoders** | Malformed PNG chunks, invalid filter selectors, out-of-bounds PLTE indices, duplicate/misordered `tRNS`, APNG chunks, integer overflows. | GE05-A preflight + GE05-B bounds + GE05-C single-pass pure-JS RGBA8 decoder (`pako@3.0.3`, BigInt checks, strict PLTE index & singleton/order `tRNS` checks). Zero Canvas `getImageData`. | All 190 GE05-A/B tests + GE05-C hostile-pixel/PLTE/tRNS/Adam7 differential & fuzz tests. |
+| `TM-03` | **Decompression bombs** | Tiny IDAT zlib stream expanding to GiB, or `zTXt`/`iTXt` ancillary compression bombs. | 32 KiB reusable inflate scratch; stop inflation at `expectedRawBytes + 1`; NEVER inflate `zTXt`/`iTXt`; `maxDecodedBytes <= 128 MiB`. | `tests/decode-bounds.test.ts` (16 MiB bomb stopped at 5 bytes) + `zTXt` bomb regression test. |
+| `TM-04` | **Oversized payloads** | Multi-gigabyte file dropped in UI or forged length fields causing OOM. | Pre-allocation caps enforced across all paths (`64 MiB` soft / `128 MiB` hard payload, `68`/`132 MiB` `.genv` file, `4 MiB` note, `24 KiB` GhostPay request, `64 KiB` receipt, `48 MiB` app PNG file / `16 Mpx` / `128 MiB` decoded RAM). | Exact boundary tests (`limit` passes, `limit + 1` rejects `RESOURCE_LIMIT` without allocation). |
+| `TM-05` | **Memory exhaustion** | Concurrent jobs, huge Argon2id `(m, t)` (`128 MiB × 10`), GhostPay `A256GCM-PW` main-thread `scrypt` DoS, 64 MiB keyed-permutation array, retained Blob URLs. | Single active job per worker slot (`JOB_BUSY`); Argon2id `m <= 131072`, `t <= 6`, **`m * t <= 393216`**; GhostPay `A256GCM-PW` runs in `crypto-worker.ts` with `N in {2^15..2^17}`; `GES1` Mode 1 uses upward sparse `Map` (`< 2 KiB` header probe); explicit `URL.revokeObjectURL`. | Concurrency tests, KDF work-product DoS tests (`< 5 ms`), sparse keyed-probe benchmark, 20-job reuse stress test. |
+| `TM-06` | **Timing attacks** | Variable-time MAC/commit check, AES table timing in JS, HPKE slot-index timing, wrong-secret vs framing error oracle. | Default `XChaCha20-Poly1305` (constant-time ARX; optional `AES-256-GCM` pure-JS fallback when `crypto.subtle` absent is explicitly disclosed as non-constant-time); constant-time `keyCommit` compare; constant-count scan of all `0x02` HPKE slots; pre-crypto outer framing pass + uniform `AUTHENTICATION_FAILED`. | Uniform error oracle matrix + constant-time review (`constant-time-analysis`). |
+| `TM-07` | **Password guessing** | Offline brute-force against seized `.genv` or `.png`. | Mandatory RFC 9106 `Argon2id` (`m >= 19 MiB`, default `32 MiB`, high `64 MiB`, `t >= 2`, `p = 1`) + 128-bit CSPRNG salt; reject downgrade `< 19456`/`< 2`; creation floor `>= 8` code points, entropy meter, CSPRNG passphrase generator. | KDF minimum floor enforcement test; generator & strength meter tests. |
+| `TM-08` | **Cryptographic misuse** | Nonce reuse, Invisible-Salamander key substitution (`FK_1 != FK_2`), non-canonical/low-order X25519 keys, unauthenticated headers, empty-chunk ambiguity, plaintext embedding. | CSPRNG keys/salts/nonces; deterministic XOR chunk nonces; explicit 32-byte CMT-4 `keyCommit`; strict canonical non-empty chunks (`>= 17 B`); reject non-canonical/low-order X25519 pubkeys & all-zero privkeys; full outer `GENV` check before stego embed; no compression of mixed secrets. | RFC 9106 / RFC 9180 A.2.1 KATs, Invisible-Salamander `keyCommit` test, 12 small-order & non-canonical key tests. |
+| `TM-09` | **Tampered ciphertext** | Bit flips in header, slots, `keyCommit`, chunk flags, body, or tag; truncation, extension, reordering, cross-file splicing. | `headerHash` binds entire public header into `keyCommit`, HKDF subkeys, and every chunk AAD; `i`, `isFinal`, `plaintextLen` bound in chunk AAD & nonce; zero plaintext released before `isFinal = 1` + EOF. | Complete tamper/truncation/extension/reorder/splice matrix. |
+| `TM-10` | **Malicious JavaScript & Clickjacking** | Third-party scripts, inline handlers, `eval`, Vite `modulePreload` `fetch()`, or framing on GitHub Pages. | Zero third-party scripts; production `<meta CSP>` (`script-src 'self'`, `connect-src 'none'`, `worker-src 'self'`, `style-src 'self'`, no `unsafe-inline`/`unsafe-eval`/`wasm-unsafe-eval`); Vite `modulePreload: false` & `assetsInlineLimit: 0`; top-frame JS guard (`window.top !== window.self`) refuses to mount UI inside frames. | `scripts/check-dist.mjs` + Playwright zero-CSP-violation & iframe-refusal tests. |
+| `TM-11` | **XSS** | Malicious filenames, decrypted notes, PNG `tEXt` metadata, or GhostPay memos/descriptions with `<script>`/`<img onerror>`/`<svg onload>`. | Safe DOM factory using `textContent` exclusively (zero untrusted `innerHTML`); strict CSP; GhostPay S3-12 text hygiene. | Playwright XSS injection suite across filenames, notes, PNG `tEXt`, and GhostPay fields. |
+| `TM-12` | **Supply-chain compromise** | Malicious npm dependency, unpinned transitive packages, tampered lockfile. | 4 audited permissive runtime deps (`pako@3.0.3`, `@noble/{hashes,ciphers,curves}@2.5.0`); pinned lockfile; `npm ci --ignore-scripts`; `npm audit --audit-level=high`; license check; `THIRD_PARTY_LICENSES.txt`. | CI audit, license check, boundary check, lockfile verification. |
+| `TM-13` | **Malicious browser extensions** | Extension reads DOM inputs/keys before encryption. | **Outside browser-app security boundary.** Explicitly disclosed in Threat Model, Help (`#help-limitations`), and About/Security; recommend clean profile / Tor Browser / air-gapped offline use. | UI & Help disclosure verification test. |
+| `TM-14` | **Compromised static hosting** | Compromised GitHub Pages serves backdoored bundle. | Deterministic downloadable offline archive (`tar.gz`/`zip`) + `SHA256SUMS.txt` + verification instructions; explicit GitHub Pages HTTP-header limitation disclosure. | `npm run build:offline` determinism & SHA-256 verification test. |
+| `TM-15` | **Network correlation & Cloud Spellcheck** | Third-party fetches, DNS leaks, or Chrome Enhanced Spellcheck uploading secret `<textarea>` content to remote servers. | Zero external runtime network requests (`connect-src 'none'`); all assets local; `spellcheck="false" autocorrect="off" autocapitalize="off"` on all password, key, and note inputs; explicit Tor anonymity vs file confidentiality explanation. | Playwright network-deny test (0 requests after load) + DOM attribute audit on secret inputs. |
+| `TM-16` | **Fingerprinting** | Canvas readback, WebGL, AudioContext, WebRTC, font probing, or WASM detection in Tor Browser. | Pure-JS PNG codec (zero Canvas `getImageData`); zero WASM; zero WebGL/Audio/WebRTC/font-enum APIs; system font stack only; `<noscript>` notice for Tor Safest; note `performance.now()` 100 ms coarsening under Tor `resistFingerprinting`. | Static API scan + Playwright Tor Safer simulation (`WebAssembly = undefined`, Canvas readback blocked). |
+| `TM-17` | **Metadata leakage** | EXIF/tEXt in cover PNGs, plaintext filenames/MIME/GhostPay type in header, recipient key correlation, exact size correlation, URL leaks, public header metadata (`recipientCount`/KDF preset). | Strip ALL ancillary PNG chunks on output (and zero RGB on `alpha === 0` pixels); encrypt filename/MIME/kind inside `innerHeader`; zero recipient key IDs on wire; optional size-bucket padding; neutral export filenames; zero URL/title state; explicitly disclose remaining public-header signals (`recipientCount`, KDF preset) in Help. | Stripped-chunk PNG test, raw `.genv` byte scan for filename/MIME absence, URL/title unchanged assertion. |
+| `TM-18` | **Steganalysis** | Statistical/ML steganalysis detects LSB patterns or repeated coordinates across same-size covers. | Embed only indistinguishable AEAD ciphertext; default 1-bit LSB; optional Mode 1 keyed placement binds cover's LSB-invariant `top6Hash` into ChaCha20 salt; PSNR/utilization warnings; **explicitly disclaim undetectability everywhere**. | PSNR & top6Hash distinct-permutation tests + UI/Help undetectability disclaimer test. |
+| `TM-19` | **Recipient impersonation** | Attacker substitutes recipient `gepub1...` key (`MITM`). | Prominent 128-bit SHA-256 fingerprint (`XXXX-XXXX-...`) on every key add/verify; BIP-350 Bech32m typo checksum; explicit out-of-band verification prompt. | Fingerprint determinism & tamper tests + UI fingerprint E2E test. |
+| `TM-20` | **GhostPay invoice substitution** | Attacker modifies amount, recipient, chain, token, or expiry, or wraps forged invoice in valid GhostEnvelope. | Closed v1/v2 schema + local secp256k1 low-s verification + explicit out-of-band pinned signer verification + prominent `"Decryption does NOT prove seller identity or authorize payment"` banner. | Tampered field/signature fixtures + pinned vs unpinned signer tests. |
+| `TM-21` | **Phishing** | Misleading "Verified Seller" label, clickable links in untrusted memos, spoofed payment UI. | Strict 4-state trust badge (never "verified seller" without matching user pin); zero auto-linkification (inert text only); zero payment/signing buttons. | E2E asserting zero `<a>` links generated from untrusted text and exact badge wording. |
+| `TM-22` | **Unauthorized downloads** | Automatic unprompted download on Open or partial unauthenticated download on failure. | Explicit user click required for every download; Blob created ONLY after `keyCommit` + `isFinal = 1` verify; disclose OS download-history persistence outside browser storage. | E2E asserting 0 automatic downloads on Open and 0 download buttons on auth failure. |
+| `TM-23` | **Unsafe previews** | Rendering decrypted HTML/SVG/PDF/JS triggers active content or external resource loads. | NEVER render decrypted HTML/SVG/active files; text shown strictly via `<pre>` `textContent`, binaries via metadata + hex preview; `<img>` used strictly for validated `image/png` carrier preview. | Playwright tests opening `<svg onload=alert(1)>` & `<script>` HTML payloads confirming inert display. |
+| `TM-24` | **Browser storage & OS leakage** | Persisting secrets in `localStorage`/`sessionStorage`/`IndexedDB`/cookies or leaking via autofill/clipboard. | Zero persistent browser storage APIs across entire codebase; `autocomplete="off" spellcheck="false"`; zero automatic clipboard access; explicit disclosure that manual copy/download can persist in OS clipboard managers or download history. | Static grep + Playwright audit asserting empty storage/cookies/IndexedDB and zero automatic clipboard calls. |
+| `TM-25` | **Service-worker persistence** | Stale or poisoned Service Worker persists across sessions or caches user blobs. | Zero Service Worker registration (`navigator.serviceWorker` unused). | Static grep + Playwright asserting `getRegistrations().length === 0`. |
+| `TM-26` | **Cross-tab leakage** | `BroadcastChannel`, `SharedWorker`, `storage` events, or cross-realm `SharedArrayBuffer` leaking secrets. | Zero `BroadcastChannel`/`SharedWorker`/`localStorage`; intrinsic `ArrayBuffer` brand check rejects cross-realm `SharedArrayBuffer` in all worker clients and PNG decoders. | Static grep + cross-realm `SharedArrayBuffer` regression tests. |
 
-## Security release gate
+---
 
-Required: reviewed crypto composition, specification freeze, red-team review, static analysis, dependency/licenses/SBOM, fuzzing with seeded corpus and hard resource caps, browser CSP/network audits, documented limitations and remediation of critical/high findings. Release notes must separate implemented, tested, independent-review-pending, and production-qualified claims.
+## 3. Residual Risk Disclosure
+
+1. **GitHub Pages HTTP Header Constraint:** GitHub Pages cannot emit custom HTTP headers (`frame-ancestors 'none'`, `X-Frame-Options`, `COOP`, `CORP`, `X-Content-Type-Options`). GhostEnvelope mitigates clickjacking with a fail-closed JS top-frame guard and recommends self-hosting with headers or the verified offline archive for high-threat users.
+2. **JavaScript Memory Lifetime:** `.fill(0)` reduces exposure of typed-array secrets, but JS string immutability and GC copies prevent guaranteed RAM erasure.
+3. **Optional `AES-256-GCM` Fallback:** In non-secure contexts lacking `crypto.subtle`, optional `AES-256-GCM` falls back to pure-JS `@noble/ciphers/aes.js`, which is not hardware constant-time. Default `XChaCha20-Poly1305` is strongly recommended.
+4. **External Professional Audit:** Automated reviews, KATs, differential tests, and seeded fuzz campaigns reduce defect risk but do **not** replace an independent external professional security audit.
