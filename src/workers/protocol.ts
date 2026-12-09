@@ -276,6 +276,8 @@ const VALID_ERROR_CODES: ReadonlySet<GhostEnvelopeErrorCode> = new Set<GhostEnve
   "CANCELLED",
   "INVALID_KEY",
   "GHOSTPAY_VALIDATION_FAILED",
+  "ENVELOPE_EXPIRED",
+  "STORAGE_UNAVAILABLE",
 ]);
 
 const SAFE_REASON_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
@@ -284,15 +286,17 @@ const MAX_SAFE_OFFSET = 256 * 1024 * 1024;
 const STATIC_CODE_MESSAGES: Readonly<Record<GhostEnvelopeErrorCode, string>> = Object.freeze({
   UNSUPPORTED_FORMAT: "Unsupported input format.",
   UNSUPPORTED_VERSION: "Unsupported protocol or carrier version.",
-  MALFORMED_CARRIER: "PNG carrier is malformed or does not contain a valid embedded envelope.",
+  MALFORMED_CARRIER: "Carrier file is malformed or does not contain a valid embedded envelope.",
   MALFORMED_ENVELOPE: "GhostEnvelope structure is malformed.",
   MALFORMED_PAYLOAD: "Envelope payload is malformed.",
-  CAPACITY_EXCEEDED: "Envelope exceeds PNG carrier steganographic capacity.",
+  CAPACITY_EXCEEDED: "Envelope exceeds carrier steganographic capacity.",
   AUTHENTICATION_FAILED: AUTH_FAILED_MESSAGE,
   RESOURCE_LIMIT: "Operation exceeded safety resource limits.",
   CANCELLED: "Operation cancelled.",
   INVALID_KEY: "Key or passphrase is invalid.",
   GHOSTPAY_VALIDATION_FAILED: "GhostPay artifact validation failed.",
+  ENVELOPE_EXPIRED: "Envelope has expired, reached its extraction limit, been revoked locally, or its local key was deleted.",
+  STORAGE_UNAVAILABLE: "Local browser policy storage is unavailable, full, or corrupted.",
 });
 
 const STATIC_REASON_MESSAGES: Readonly<Record<string, string>> = Object.freeze({
@@ -304,12 +308,12 @@ const STATIC_REASON_MESSAGES: Readonly<Record<string, string>> = Object.freeze({
   CANCELLED: "Operation cancelled.",
   AUTHENTICATION_FAILED: AUTH_FAILED_MESSAGE,
   INVALID_TIMEOUT: "Worker timeout must be a positive finite number.",
-  CAPACITY_EXCEEDED: "Envelope exceeds PNG carrier steganographic capacity.",
-  NO_EMBEDDED_ENVELOPE: "No GhostEnvelope steganographic header found in PNG.",
+  CAPACITY_EXCEEDED: "Envelope exceeds carrier steganographic capacity.",
+  NO_EMBEDDED_ENVELOPE: "No GhostEnvelope steganographic header found in carrier.",
   PLACEMENT_MODE_MISMATCH: "Steganographic placement mode does not match carrier header.",
   CARRIER_CORRUPTED: "Steganographic carrier header or payload is corrupted.",
-  ROUND_TRIP_VERIFY_FAILED: "Embedded PNG failed mandatory local round-trip verification.",
-  ROUND_TRIP_MISMATCH: "Embedded PNG round-trip verification bytes did not match input envelope.",
+  ROUND_TRIP_VERIFY_FAILED: "Embedded carrier failed mandatory local round-trip verification.",
+  ROUND_TRIP_MISMATCH: "Embedded carrier round-trip verification bytes did not match input envelope.",
   INVALID_GENV_MAGIC: "Data is not a GhostEnvelope (GENV) file.",
   INVALID_GEKB_MAGIC: "File is not a GhostEnvelope key backup (GEKB).",
   INVALID_GEKB_LENGTH: "Key backup must be exactly 103 bytes.",
@@ -318,7 +322,7 @@ const STATIC_REASON_MESSAGES: Readonly<Record<string, string>> = Object.freeze({
   ARGON2_WORK_PRODUCT_EXCEEDED: "Argon2id work product (memory * iterations) exceeds the safety ceiling.",
   ENVELOPE_FILE_SIZE_EXCEEDED: "Envelope exceeds the maximum allowed file size ceiling.",
   PAYLOAD_KIND_LIMIT_EXCEEDED: "Payload exceeds the per-kind protocol size ceiling.",
-  FILE_TOO_LARGE: "PNG file exceeds the maximum allowed size.",
+  FILE_TOO_LARGE: "Carrier file exceeds the maximum allowed size.",
   ARTIFACT_TOO_LARGE: "GhostPay artifact exceeds the maximum allowed size.",
   PASSPHRASE_TOO_LONG: "Passphrase exceeds maximum allowed length.",
   INVALID_X25519_PUBLIC_KEY: "X25519 public key is invalid or non-canonical.",
@@ -326,6 +330,14 @@ const STATIC_REASON_MESSAGES: Readonly<Record<string, string>> = Object.freeze({
   PASSWORD_EMPTY: "Password must not be empty.",
   PASSWORD_TOO_LONG: "Password exceeds the maximum length of 1024 UTF-8 bytes.",
   PASSWORD_LONE_SURROGATE: "Password contains invalid Unicode surrogate code units.",
+  TIMESTAMP_EXPIRED: "This envelope has passed its authenticated expiration time.",
+  EXTRACTION_LIMIT_REACHED: "This envelope has reached its local extraction limit.",
+  REVOKED_LOCALLY: "This envelope was manually revoked in this browser profile.",
+  DEVICE_KEY_MISSING_OR_DELETED: "This device-bound envelope cannot be opened because its local key is missing or deleted.",
+  CONCURRENT_EXTRACTION_CONFLICT: "Another tab extracted this limited-use envelope concurrently.",
+  POLICY_RECORD_CORRUPTED: "Local policy storage record is corrupted; refusing to open fail-closed.",
+  STORAGE_BLOCKED: "Local policy storage is blocked or unavailable in this browser context.",
+  STORAGE_QUOTA_EXCEEDED: "Local browser storage quota exceeded.",
 });
 
 const FALLBACK_WORKER_ERROR: GhostEnvelopeError = Object.freeze({

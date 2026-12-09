@@ -1,14 +1,18 @@
 /**
- * `GENV` v1 envelope decryption (`openEnvelope`) with strict pre-crypto outer
- * framing, uniform `AUTHENTICATION_FAILED` post-framing failure handling,
- * constant-count HPKE slot scan, constant-time `keyCommit` verification,
- * single-allocation decryption through `isFinal = 1`, and wipe-on-error.
+ * Unified `GENV` v1 & v2 envelope decryption (`openEnvelope`) with strict
+ * pre-crypto outer framing, uniform `AUTHENTICATION_FAILED` post-framing
+ * failure handling, constant-count slot scanning, constant-time `keyCommit`
+ * verification, single-allocation decryption, policy hook enforcement, and
+ * wipe-on-error.
  */
 
 import {
   AEAD_TAG_BYTES,
   CHUNK_FRAME_HEADER_BYTES,
   DEFAULT_MAX_PAYLOAD_BYTES,
+  GENV_MAGIC,
+  GENV_V2_VERSION,
+  GENV_VERSION,
   KEY_COMMIT_BYTES,
   type Result,
   ok,
@@ -29,6 +33,7 @@ import {
   validatePasswordBytes,
   xchachaDecrypt,
 } from "../crypto/index.js";
+import type { EnvelopePolicyHooks } from "../policy/types.js";
 import {
   HPKE_SLOT_INFO,
   KEY_COMMIT_INFO,
@@ -43,19 +48,58 @@ import {
   parseInnerStream,
   parseOuterEnvelope,
   readU32BE,
+  resolveMaxPayloadBytes,
 } from "./format.js";
+import { openDeniableEnvelope } from "./deniable.js";
 
 /**
- * Authenticate and decrypt a `GENV` v1 envelope using a password or X25519 private key.
- * Validates the complete outer framing before executing Argon2id, HPKE, or AEAD.
+ * Authenticate and decrypt a `GENV` v1 or v2 envelope using a password or X25519
+ * private key. Validates complete outer framing before executing Argon2id, HPKE,
+ * or AEAD, and enforces optional `EnvelopePolicyHooks` on `GENV` v2 before
+ * releasing plaintext.
  */
 export async function openEnvelope(
   bytes: Uint8Array,
   cred: UnlockCredential,
   onProgress?: (percent: number, stage: string) => void,
   options?: EnvelopeOptions,
+  policyHooks?: EnvelopePolicyHooks,
 ): Promise<Result<OpenedEnvelope>> {
-  // Step 1: Complete pre-crypto outer framing validation.
+  if (!isUint8Array(bytes) || isSharedBuffer(bytes)) {
+    return err(
+      "UNSUPPORTED_FORMAT",
+      "INVALID_INPUT_BUFFER",
+      "Envelope input must be a non-shared Uint8Array.",
+    );
+  }
+
+  const end = bytes.byteLength;
+  if (
+    end < 4 ||
+    bytes[0] !== GENV_MAGIC[0] ||
+    bytes[1] !== GENV_MAGIC[1] ||
+    bytes[2] !== GENV_MAGIC[2] ||
+    bytes[3] !== GENV_MAGIC[3]
+  ) {
+    return err("UNSUPPORTED_FORMAT", "INVALID_GENV_MAGIC", "Data is not a GhostEnvelope (GENV) file.", 0);
+  }
+
+  const maxPayloadRes = resolveMaxPayloadBytes(options);
+  if (!maxPayloadRes.ok) return maxPayloadRes;
+
+  if (end < 5) {
+    return err("MALFORMED_ENVELOPE", "TRUNCATED_HEADER_BASE", "Envelope header base is truncated.", 0);
+  }
+
+  const version = bytes[4]!;
+  if (version === GENV_V2_VERSION) {
+    return openDeniableEnvelope(bytes, cred, onProgress, options, policyHooks);
+  }
+  if (version !== GENV_VERSION) {
+    return err("UNSUPPORTED_VERSION", "UNSUPPORTED_ENVELOPE_VERSION", "Unsupported GhostEnvelope version.", 4);
+  }
+
+  // Step 1: Complete pre-crypto outer framing validation (GENV v1).
   const parsedRes = parseOuterEnvelope(bytes, options);
   if (!parsedRes.ok) return parsedRes;
   const parsed = parsedRes.value;
@@ -243,6 +287,7 @@ export async function openEnvelope(
             aead: parsed.aead,
             padded: parsed.padded,
             authenticated: true,
+            envelopeVersion: 1,
           }
         : {
             kind: inner.kind,
@@ -252,6 +297,7 @@ export async function openEnvelope(
             aead: parsed.aead,
             padded: parsed.padded,
             authenticated: true,
+            envelopeVersion: 1,
           };
 
     return ok(opened);

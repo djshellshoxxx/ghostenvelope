@@ -121,3 +121,88 @@ export const BECH32M_HRP = Object.freeze({
   PUBLIC: "gepub",
   PRIVATE: "gesec",
 } as const);
+
+// --- GhostEnvelope v2 (Ephemeral Deniable Envelopes & Multi-Carrier) Constants ---
+
+export const GENV_V2_VERSION = 2;
+export const INNER_HEADER_V2_VERSION = 2;
+export const GEJ1_MAGIC = Object.freeze([0x47, 0x45, 0x4a, 0x31] as const); // "GEJ1"
+export const BMP_MAGIC = Object.freeze([0x42, 0x4d] as const); // "BM"
+export const JPEG_SOI_MAGIC = Object.freeze([0xff, 0xd8, 0xff] as const);
+
+export const GENV_V2_HEADER_BASE_BYTES = 32;
+export const GENV_V2_SHARED_ARGON2_BYTES = 25;
+export const GENV_V2_PW_WRAP_BYTES = 88; // 24-byte wrapNonce + 64-byte wrappedSlotSecret (32 stageKey + 16 deviceKeyId + 16 tag)
+export const GENV_V2_HPKE_SLOT_BYTES = 96; // 32-byte enc + 64-byte wrappedSlotSecret
+export const GENV_V2_MAX_HPKE_SLOTS_PER_COMPARTMENT = 8;
+export const GENV_V2_MIN_SLOT_CAPACITY_BYTES = 512;
+export const GENV_V2_MAX_SLOT_CAPACITY_BYTES = 33_554_432; // 32 MiB per compartment
+export const GENV_V2_MIN_INNER_HEADER_BYTES = 47;
+export const GENV_V2_MIN_ENVELOPE_BYTES = 297 + 2 * (GENV_V2_MIN_SLOT_CAPACITY_BYTES + AEAD_TAG_BYTES); // 1353
+export const GENV_V2_MAX_ENVELOPE_BYTES = 68 * 1024 * 1024; // 68 MiB (covers H=8, 32 MiB, chunkSizeExp=14 = 67,176,233 B)
+
+export const GENV_V2_SLOT_CAPACITY_BUCKETS = Object.freeze([
+  512,
+  1_024,
+  2_048,
+  4_096,
+  8_192,
+  16_384,
+  32_768,
+  65_536,
+  131_072,
+  262_144,
+  524_288,
+  1_048_576,
+] as const);
+
+export const GENV_V2_LARGE_BUCKET_STEP_BYTES = 262_144; // 256 KiB step above 1 MiB
+
+export const POLICY_FLAGS = Object.freeze({
+  HAS_EXPIRES_AT_MS: 0x01,
+  HAS_MAX_EXTRACTIONS: 0x02,
+  IS_DEVICE_BOUND: 0x04,
+  EXPIRE_ON_SESSION_END: 0x08,
+} as const);
+
+export const MAX_EXPIRY_TIMESTAMP_MS = 8_640_000_000_000_000; // Max valid ECMAScript Date
+export const MAX_EXTRACTION_LIMIT = 1_000_000;
+
+export const EXPIRATION_DURATION_PRESETS_MS = Object.freeze({
+  "5m": 5 * 60 * 1000,
+  "15m": 15 * 60 * 1000,
+  "30m": 30 * 60 * 1000,
+  "1h": 60 * 60 * 1000,
+  "6h": 6 * 60 * 60 * 1000,
+  "24h": 24 * 60 * 60 * 1000,
+  "3d": 3 * 24 * 60 * 60 * 1000,
+  "7d": 7 * 24 * 60 * 60 * 1000,
+  "30d": 30 * 24 * 60 * 60 * 1000,
+} as const);
+
+export type ExpirationDurationPreset = keyof typeof EXPIRATION_DURATION_PRESETS_MS;
+
+export const APP_BMP_LIMITS = Object.freeze({
+  maxFileBytes: 65 * 1024 * 1024, // 65 MiB (accommodates 16 Mpx 32-bit RGBA BMP = 61.04 MiB)
+  maxWidth: 8_192,
+  maxHeight: 8_192,
+  maxPixels: 16_000_000,
+  maxDecodedBytes: 128 * 1024 * 1024,
+});
+
+export const APP_JPEG_LIMITS = Object.freeze({
+  maxFileBytes: 24 * 1024 * 1024, // 24 MiB
+  maxWidth: 8_192,
+  maxHeight: 8_192,
+  maxPixels: 16_000_000,
+  maxTotalDctBlocks: 800_000, // covers 16 Mpx 4:4:4 (750k blocks) + edge padding
+  maxSegments: 256,
+  maxScanBytes: 24 * 1024 * 1024,
+  maxProgressiveScans: 32,
+  maxExifBytes: 65_536,
+});
+
+export const GEJ1_HEADER_BYTES = 12;
+export const GEJ1_HEADER_COEFFS = 96;
+export const MAX_JPEG_STEGO_ENVELOPE_BYTES = 4 * 1024 * 1024; // 4 MiB
+

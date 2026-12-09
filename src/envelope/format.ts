@@ -1,6 +1,7 @@
 /**
- * `GENV` v1 envelope binary contracts, pre-crypto outer framing parser,
- * `inspectEnvelope`, inner header encoder/parser, and AAD/subkey/nonce builders.
+ * `GENV` v1 & v2 envelope binary contracts, pre-crypto outer framing parsers,
+ * unified `inspectEnvelope` version dispatcher, v1 inner header encoder/parser,
+ * and v1 AAD/subkey/nonce builders.
  */
 
 import {
@@ -10,6 +11,15 @@ import {
   DEFAULT_MAX_PAYLOAD_BYTES,
   GENV_HEADER_BASE_BYTES,
   GENV_MAGIC,
+  GENV_V2_HEADER_BASE_BYTES,
+  GENV_V2_HPKE_SLOT_BYTES,
+  GENV_V2_MAX_ENVELOPE_BYTES,
+  GENV_V2_MAX_HPKE_SLOTS_PER_COMPARTMENT,
+  GENV_V2_MAX_SLOT_CAPACITY_BYTES,
+  GENV_V2_MIN_SLOT_CAPACITY_BYTES,
+  GENV_V2_PW_WRAP_BYTES,
+  GENV_V2_SHARED_ARGON2_BYTES,
+  GENV_V2_VERSION,
   GENV_VERSION,
   HARD_MAX_PAYLOAD_BYTES,
   INNER_HEADER_VERSION,
@@ -47,6 +57,7 @@ import {
   sha256Concat,
   validateArgon2Params,
 } from "../crypto/index.js";
+import type { EnvelopePolicyHooks, OpenedPolicySummary } from "../policy/types.js";
 import { type ArchiveFileEntry, unpackArchive } from "./archive.js";
 
 const utf8Encoder = new TextEncoder();
@@ -92,7 +103,7 @@ export type UnlockCredential =
   | { readonly type: "x25519"; readonly privateKey: Uint8Array };
 
 export interface EnvelopeInspection {
-  readonly version: 1;
+  readonly version: 1 | 2;
   readonly aead: AeadSuite;
   readonly padded: boolean;
   readonly chunkSizeBytes: number;
@@ -102,6 +113,8 @@ export interface EnvelopeInspection {
   readonly hasPasswordSlot: boolean;
   readonly passwordKdf?: Argon2Params;
   readonly recipientKeySlotCount: number;
+  readonly slotCapacityBytes?: number;
+  readonly deniableFormat?: boolean;
 }
 
 export interface OpenedEnvelope {
@@ -113,10 +126,13 @@ export interface OpenedEnvelope {
   readonly aead: AeadSuite;
   readonly padded: boolean;
   readonly authenticated: true;
+  readonly envelopeVersion?: 1 | 2;
+  readonly policy?: OpenedPolicySummary;
 }
 
 export interface EnvelopeOptions {
   readonly maxPayloadBytes?: number;
+  readonly policyHooks?: EnvelopePolicyHooks;
 }
 
 export interface ParsedPasswordSlot {
@@ -145,6 +161,38 @@ export interface ParsedOuterEnvelope {
   readonly chunksOffset: number;
   readonly chunkCount: number;
   readonly totalPlaintextBytes: number;
+  readonly inspection: EnvelopeInspection;
+}
+
+export interface ParsedV2HpkeSlot {
+  readonly enc: Uint8Array;
+  readonly wrappedSlotSecret: Uint8Array;
+}
+
+export interface ParsedV2Compartment {
+  readonly index: 0 | 1;
+  readonly wrapNonce: Uint8Array;
+  readonly wrappedSlotSecret: Uint8Array;
+  readonly hpkeSlots: readonly ParsedV2HpkeSlot[];
+  readonly keyCommit: Uint8Array;
+  readonly streamOffset: number;
+}
+
+export interface ParsedOuterEnvelopeV2 {
+  readonly headerBase: Uint8Array;
+  readonly sharedArgon2: Uint8Array;
+  readonly publicHeader: Uint8Array;
+  readonly aead: AeadSuite;
+  readonly chunkSizeExp: number;
+  readonly chunkSizeBytes: number;
+  readonly fileId: Uint8Array;
+  readonly slotCapacityBytes: number;
+  readonly hpkeSlotsPerCompartment: number;
+  readonly kdfParams: Argon2Params;
+  readonly sharedSalt: Uint8Array;
+  readonly chunkCount: number;
+  readonly compartmentWireBytes: number;
+  readonly compartments: readonly [ParsedV2Compartment, ParsedV2Compartment];
   readonly inspection: EnvelopeInspection;
 }
 
@@ -701,16 +749,274 @@ export function parseOuterEnvelope(
 }
 
 /**
- * Inspect a `GENV` v1 envelope's public metadata and complete outer framing
+ * Perform the complete pre-crypto outer framing pass over a `GENV` v2 deniable
+ * envelope: validates magic, version `0x02`, header base, reserved bytes,
+ * `slotCapacityBytes`, `hpkeSlotsPerCompartment`, shared Argon2id DoS bounds,
+ * and exact total wire length `pubEnd + 64 + 2 * C_wire`. Performs ZERO
+ * cryptographic work and allocates ZERO payload buffers.
+ */
+export function parseOuterEnvelopeV2(
+  bytes: Uint8Array,
+  options?: EnvelopeOptions,
+): Result<ParsedOuterEnvelopeV2> {
+  if (!isUint8Array(bytes) || isSharedBuffer(bytes)) {
+    return err(
+      "UNSUPPORTED_FORMAT",
+      "INVALID_INPUT_BUFFER",
+      "Envelope input must be a non-shared Uint8Array.",
+    );
+  }
+
+  const end = bytes.byteLength;
+  if (
+    end < 4 ||
+    bytes[0] !== GENV_MAGIC[0] ||
+    bytes[1] !== GENV_MAGIC[1] ||
+    bytes[2] !== GENV_MAGIC[2] ||
+    bytes[3] !== GENV_MAGIC[3]
+  ) {
+    return err("UNSUPPORTED_FORMAT", "INVALID_GENV_MAGIC", "Data is not a GhostEnvelope (GENV) file.", 0);
+  }
+
+  const maxPayloadRes = resolveMaxPayloadBytes(options);
+  if (!maxPayloadRes.ok) return maxPayloadRes;
+  const maxPayloadBytes = maxPayloadRes.value;
+
+  const maxV2EnvelopeBytes = Math.min(
+    GENV_V2_MAX_ENVELOPE_BYTES,
+    maxPayloadBytes * 2 + MAX_ENVELOPE_OVERHEAD_BYTES,
+  );
+  if (end > maxV2EnvelopeBytes) {
+    return err(
+      "RESOURCE_LIMIT",
+      "ENVELOPE_FILE_SIZE_EXCEEDED",
+      "Envelope exceeds the maximum allowed GENV v2 file size ceiling.",
+    );
+  }
+
+  if (end < 5) {
+    return err("MALFORMED_ENVELOPE", "TRUNCATED_HEADER_BASE", "Envelope header base is truncated.", 0);
+  }
+
+  const version = bytes[4]!;
+  if (version !== GENV_V2_VERSION) {
+    return err("UNSUPPORTED_VERSION", "UNSUPPORTED_ENVELOPE_VERSION", "Unsupported GhostEnvelope version.", 4);
+  }
+
+  if (end < GENV_V2_HEADER_BASE_BYTES) {
+    return err("MALFORMED_ENVELOPE", "TRUNCATED_HEADER_BASE", "Envelope header base is truncated.", 0);
+  }
+
+  const aead = aeadIdToSuite(bytes[5]!);
+  if (aead === null) {
+    return err("UNSUPPORTED_VERSION", "UNSUPPORTED_AEAD_ID", "Unsupported envelope AEAD identifier.", 5);
+  }
+
+  const flags = bytes[6]!;
+  if (flags !== 0x00) {
+    return err("UNSUPPORTED_VERSION", "NONZERO_RESERVED_FLAGS", "Envelope header contains unknown flag bits.", 6);
+  }
+
+  if (bytes[29]! !== 0 || bytes[30]! !== 0 || bytes[31]! !== 0) {
+    return err("UNSUPPORTED_VERSION", "NONZERO_RESERVED_HEADER", "Envelope header contains non-zero reserved bytes.", 29);
+  }
+
+  const chunkSizeExp = bytes[7]!;
+  if (chunkSizeExp < MIN_CHUNK_SIZE_EXP || chunkSizeExp > MAX_CHUNK_SIZE_EXP) {
+    return err(
+      "MALFORMED_ENVELOPE",
+      "INVALID_CHUNK_SIZE_EXP",
+      "Envelope chunk size exponent must be between 14 and 20.",
+      7,
+    );
+  }
+  const chunkSizeBytes = 1 << chunkSizeExp;
+
+  const slotCapacityBytes = readU32BE(bytes, 24);
+  if (
+    slotCapacityBytes < GENV_V2_MIN_SLOT_CAPACITY_BYTES ||
+    slotCapacityBytes > GENV_V2_MAX_SLOT_CAPACITY_BYTES
+  ) {
+    return err(
+      "MALFORMED_ENVELOPE",
+      "INVALID_SLOT_CAPACITY",
+      "GENV v2 slotCapacityBytes must be between 512 bytes and 32 MiB.",
+      24,
+    );
+  }
+
+  const hpkeSlotsPerCompartment = bytes[28]!;
+  if (hpkeSlotsPerCompartment > GENV_V2_MAX_HPKE_SLOTS_PER_COMPARTMENT) {
+    return err(
+      "MALFORMED_ENVELOPE",
+      "INVALID_HPKE_SLOT_COUNT",
+      "GENV v2 hpkeSlotsPerCompartment must be between 0 and 8.",
+      28,
+    );
+  }
+
+  const sharedArgon2End = GENV_V2_HEADER_BASE_BYTES + GENV_V2_SHARED_ARGON2_BYTES;
+  if (end < sharedArgon2End) {
+    return err(
+      "MALFORMED_ENVELOPE",
+      "TRUNCATED_SHARED_ARGON2",
+      "GENV v2 shared Argon2id header block is truncated.",
+      GENV_V2_HEADER_BASE_BYTES,
+    );
+  }
+
+  const memoryKiB = readU32BE(bytes, 32);
+  const iterations = readU32BE(bytes, 36);
+  const parallelism = bytes[40]!;
+  const validKdf = validateArgon2Params({
+    memoryKiB,
+    iterations,
+    parallelism: parallelism as 1,
+  });
+  if (!validKdf.ok) {
+    return err(validKdf.error.code, validKdf.error.reason, validKdf.error.message, 32);
+  }
+
+  const slotWrapBytes = GENV_V2_PW_WRAP_BYTES + hpkeSlotsPerCompartment * GENV_V2_HPKE_SLOT_BYTES;
+  const pubEnd = sharedArgon2End + 2 * slotWrapBytes;
+  const chunkCount = Math.ceil(slotCapacityBytes / chunkSizeBytes);
+  const compartmentWireBytes = slotCapacityBytes + chunkCount * AEAD_TAG_BYTES;
+  const expectedTotalBytes = pubEnd + 2 * KEY_COMMIT_BYTES + 2 * compartmentWireBytes;
+
+  if (expectedTotalBytes > GENV_V2_MAX_ENVELOPE_BYTES) {
+    return err(
+      "RESOURCE_LIMIT",
+      "ENVELOPE_FILE_SIZE_EXCEEDED",
+      "Envelope exceeds the maximum allowed GENV v2 file size ceiling.",
+    );
+  }
+
+  if (end !== expectedTotalBytes) {
+    return err(
+      "MALFORMED_ENVELOPE",
+      "INVALID_V2_ENVELOPE_LENGTH",
+      "GENV v2 envelope byte length does not match its declared compartment layout.",
+      end,
+    );
+  }
+
+  const headerBase = bytes.subarray(0, GENV_V2_HEADER_BASE_BYTES);
+  const sharedArgon2 = bytes.subarray(GENV_V2_HEADER_BASE_BYTES, sharedArgon2End);
+  const publicHeader = bytes.subarray(0, pubEnd);
+  const fileId = bytes.subarray(8, 24);
+  const sharedSalt = bytes.subarray(41, 57);
+
+  const buildCompartment = (index: 0 | 1): ParsedV2Compartment => {
+    const slotBase = sharedArgon2End + index * slotWrapBytes;
+    const wrapNonce = bytes.subarray(slotBase, slotBase + 24);
+    const wrappedSlotSecret = bytes.subarray(slotBase + 24, slotBase + GENV_V2_PW_WRAP_BYTES);
+    const hpkeSlots: ParsedV2HpkeSlot[] = [];
+    for (let j = 0; j < hpkeSlotsPerCompartment; j++) {
+      const hpkeOff = slotBase + GENV_V2_PW_WRAP_BYTES + j * GENV_V2_HPKE_SLOT_BYTES;
+      hpkeSlots.push({
+        enc: bytes.subarray(hpkeOff, hpkeOff + 32),
+        wrappedSlotSecret: bytes.subarray(hpkeOff + 32, hpkeOff + GENV_V2_HPKE_SLOT_BYTES),
+      });
+    }
+    const keyCommitOff = pubEnd + index * KEY_COMMIT_BYTES;
+    const keyCommit = bytes.subarray(keyCommitOff, keyCommitOff + KEY_COMMIT_BYTES);
+    const streamOffset = pubEnd + 2 * KEY_COMMIT_BYTES + index * compartmentWireBytes;
+    return {
+      index,
+      wrapNonce,
+      wrappedSlotSecret,
+      hpkeSlots,
+      keyCommit,
+      streamOffset,
+    };
+  };
+
+  const compartments: readonly [ParsedV2Compartment, ParsedV2Compartment] = [
+    buildCompartment(0),
+    buildCompartment(1),
+  ];
+
+  const inspection: EnvelopeInspection = {
+    version: 2,
+    aead,
+    padded: true,
+    chunkSizeBytes,
+    chunkCount,
+    totalBytes: end,
+    headerBytes: pubEnd + 2 * KEY_COMMIT_BYTES,
+    hasPasswordSlot: true,
+    passwordKdf: validKdf.value,
+    recipientKeySlotCount: hpkeSlotsPerCompartment,
+    slotCapacityBytes,
+    deniableFormat: true,
+  };
+
+  return ok({
+    headerBase,
+    sharedArgon2,
+    publicHeader,
+    aead,
+    chunkSizeExp,
+    chunkSizeBytes,
+    fileId,
+    slotCapacityBytes,
+    hpkeSlotsPerCompartment,
+    kdfParams: validKdf.value,
+    sharedSalt,
+    chunkCount,
+    compartmentWireBytes,
+    compartments,
+    inspection,
+  });
+}
+
+/**
+ * Inspect a `GENV` v1 or v2 envelope's public metadata and complete outer framing
  * without performing any key derivation or decryption.
  */
 export function inspectEnvelope(
   bytes: Uint8Array,
   options?: EnvelopeOptions,
 ): Result<EnvelopeInspection> {
-  const parsed = parseOuterEnvelope(bytes, options);
-  if (!parsed.ok) return parsed;
-  return ok(parsed.value.inspection);
+  if (!isUint8Array(bytes) || isSharedBuffer(bytes)) {
+    return err(
+      "UNSUPPORTED_FORMAT",
+      "INVALID_INPUT_BUFFER",
+      "Envelope input must be a non-shared Uint8Array.",
+    );
+  }
+
+  const end = bytes.byteLength;
+  if (
+    end < 4 ||
+    bytes[0] !== GENV_MAGIC[0] ||
+    bytes[1] !== GENV_MAGIC[1] ||
+    bytes[2] !== GENV_MAGIC[2] ||
+    bytes[3] !== GENV_MAGIC[3]
+  ) {
+    return err("UNSUPPORTED_FORMAT", "INVALID_GENV_MAGIC", "Data is not a GhostEnvelope (GENV) file.", 0);
+  }
+
+  const maxPayloadRes = resolveMaxPayloadBytes(options);
+  if (!maxPayloadRes.ok) return maxPayloadRes;
+
+  if (end < 5) {
+    return err("MALFORMED_ENVELOPE", "TRUNCATED_HEADER_BASE", "Envelope header base is truncated.", 0);
+  }
+
+  const version = bytes[4]!;
+  if (version === GENV_VERSION) {
+    const parsed = parseOuterEnvelope(bytes, options);
+    if (!parsed.ok) return parsed;
+    return ok(parsed.value.inspection);
+  }
+  if (version === GENV_V2_VERSION) {
+    const parsed = parseOuterEnvelopeV2(bytes, options);
+    if (!parsed.ok) return parsed;
+    return ok(parsed.value.inspection);
+  }
+
+  return err("UNSUPPORTED_VERSION", "UNSUPPORTED_ENVELOPE_VERSION", "Unsupported GhostEnvelope version.", 4);
 }
 
 /**
