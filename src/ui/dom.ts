@@ -123,3 +123,89 @@ export async function readFileAsBytes(file: File): Promise<Uint8Array> {
     reader.readAsArrayBuffer(file);
   });
 }
+
+/**
+ * Copy text on explicit user gesture with non-secure-context (http://*.i2p/)
+ * fallback when `navigator.clipboard` is unavailable.
+ */
+export async function copyTextWithFallback(text: string): Promise<boolean> {
+  if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to offscreen textarea fallback.
+    }
+  }
+  try {
+    const area = el("textarea", {
+      class: "sr-only",
+      readonly: true,
+      "aria-hidden": "true",
+      tabindex: "-1",
+    });
+    area.value = text;
+    document.body.appendChild(area);
+    area.focus();
+    area.select();
+    const ok = typeof document.execCommand === "function" ? document.execCommand("copy") : false;
+    area.value = "";
+    document.body.removeChild(area);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+/** Extract the first image File from a DOM ClipboardEvent (`paste`), works even on non-secure HTTP. */
+export function extractImageFileFromClipboardEvent(event: ClipboardEvent): File | null {
+  const dt = event.clipboardData;
+  if (!dt) return null;
+  if (dt.files && dt.files.length > 0) {
+    for (let i = 0; i < dt.files.length; i++) {
+      const f = dt.files[i]!;
+      if (f.type.startsWith("image/") || /\.(png|jpe?g|bmp)$/i.test(f.name)) {
+        return f;
+      }
+    }
+  }
+  if (dt.items && dt.items.length > 0) {
+    for (let i = 0; i < dt.items.length; i++) {
+      const item = dt.items[i]!;
+      if (item.kind === "file" && item.type.startsWith("image/")) {
+        const f = item.getAsFile();
+        if (f) return f;
+      }
+    }
+  }
+  return null;
+}
+
+/** Read an image from `navigator.clipboard.read()` where supported (user gesture required). */
+export async function readImageFromClipboardApi(): Promise<{ file: File } | { error: string }> {
+  if (typeof navigator === "undefined" || !navigator.clipboard || typeof navigator.clipboard.read !== "function") {
+    return {
+      error: "Direct clipboard read API is unavailable in this browser or non-secure HTTP context. Press Ctrl+V / Cmd+V to paste an image instead.",
+    };
+  }
+  try {
+    const items = await navigator.clipboard.read();
+    const supported = ["image/png", "image/jpeg", "image/bmp"];
+    for (const item of items) {
+      for (const mime of supported) {
+        if (item.types.includes(mime)) {
+          const blob = await item.getType(mime);
+          const ext = mime === "image/png" ? "png" : mime === "image/jpeg" ? "jpg" : "bmp";
+          const file = new File([blob], `clipboard-image.${ext}`, { type: mime });
+          return { file };
+        }
+      }
+    }
+    return { error: "No PNG, JPEG, or BMP image found in clipboard." };
+  } catch {
+    return {
+      error: "Clipboard image access was denied or unavailable. Press Ctrl+V / Cmd+V or use the file picker instead.",
+    };
+  }
+}
+

@@ -100,8 +100,10 @@ export function mountApp(): void {
   const clearBtn = el("button", { type: "button", class: "btn btn-danger" }, "Clear Session");
   clearBtn.addEventListener("click", () => {
     session.clearSession();
-    statusRegion.textContent = "Session cleared. In-memory inputs, keys, and previews wiped.";
+    statusRegion.textContent = "Session cleared. In-memory inputs, keys, previews, and volatile session-only keys wiped.";
   });
+
+  const standaloneLink = el("a", { href: "./extract.html", class: "btn" }, "Standalone Extractor");
 
   const header = el(
     "header",
@@ -117,7 +119,11 @@ export function mountApp(): void {
           "div",
           undefined,
           el("h1", { class: "brand-title" }, "GhostEnvelope"),
-          el("p", { class: "brand-sub" }, "Circuit Drift Labs — 100% Local Encrypted Files & PNG Steganography"),
+          el(
+            "p",
+            { class: "brand-sub" },
+            "Circuit Drift Labs — Ephemeral Deniable Envelopes & PNG/BMP/JPEG Steganography",
+          ),
         ),
       ),
       el(
@@ -128,6 +134,7 @@ export function mountApp(): void {
           { class: "status-pill", title: "All operations run locally in your browser with zero uploads" },
           "Local Only • Offline Ready",
         ),
+        standaloneLink,
         modeBtn,
         themeBtn,
         clearBtn,
@@ -155,12 +162,12 @@ export function mountApp(): void {
         "span",
         { class: "cdl-badge" },
         el("img", { src: "./cdl-mark.svg", alt: "", width: "24", height: "24" }),
-        "Circuit Drift Labs • GhostEnvelope v1",
+        "Circuit Drift Labs • GhostEnvelope v2",
       ),
       el(
         "span",
         undefined,
-        "Zero backend • Zero telemetry • Steganography does not guarantee undetectability or anonymity.",
+        "Zero backend • Zero telemetry • Offline expiration is best-effort; steganography does not guarantee undetectability or anonymity.",
       ),
     ),
   );

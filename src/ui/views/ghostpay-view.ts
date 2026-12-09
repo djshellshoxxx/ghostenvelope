@@ -14,6 +14,11 @@
  */
 
 import {
+  detectCarrierFormat,
+  type CarrierExtractResult,
+  type QualifiedCarrierFormat,
+} from "../../carriers/index.js";
+import {
   parsePrivateKey,
   parsePublicKey,
   type ParsedPublicKey,
@@ -31,8 +36,11 @@ import {
   type GhostPayTrustStatus,
   type GhostPayUnlockedInspection,
 } from "../../ghostpay/index.js";
+import { isNonZeroPolicyIdHex } from "../../policy/index.js";
 import {
   AEAD_TAG_BYTES,
+  APP_BMP_LIMITS,
+  APP_JPEG_LIMITS,
   APP_PNG_LIMITS,
   CHUNK_FRAME_HEADER_BYTES,
   DEFAULT_CHUNK_SIZE_EXP,
@@ -44,7 +52,6 @@ import {
   MAX_ENVELOPE_OVERHEAD_BYTES,
   MIN_INNER_HEADER_BYTES,
   PADDING_BUCKETS,
-  PNG_MAGIC,
   SLOT_HPKE_BODY_BYTES,
   SLOT_PW_BODY_BYTES,
   decodeUtf8Strict,
@@ -77,6 +84,7 @@ import {
   clearChildren,
   el,
   helpButton,
+  readFileAsBytes,
   secretInputAttrs,
   triggerLocalDownload,
   type Child,
@@ -94,21 +102,42 @@ type EnvelopeInspectionType = UnwrapResult<Awaited<ReturnType<GhostEnvelopeWorke
 type PngCarrierInspectionType = UnwrapResult<Awaited<ReturnType<GhostEnvelopeWorkerClient["inspectPngCarrier"]>>>;
 type StegoEmbedOptionsType = NonNullable<Parameters<GhostEnvelopeWorkerClient["embedInPng"]>[2]>;
 type StegoEmbedResultType = UnwrapResult<Awaited<ReturnType<GhostEnvelopeWorkerClient["embedInPng"]>>>;
-type StegoExtractOptionsType = NonNullable<Parameters<GhostEnvelopeWorkerClient["extractFromPng"]>[1]>;
-type StegoExtractResultType = UnwrapResult<Awaited<ReturnType<GhostEnvelopeWorkerClient["extractFromPng"]>>>;
 
 type SubViewId = "create" | "open";
 type CarrierMode = "genv" | "png";
 type ProtectionMode = "password" | "pubkey";
 type UnlockMode = "password" | "privkey";
-type DetectedFileFormat = "png" | "genv" | "gekb" | "jpeg" | "webp" | "ghostpay-plain" | "unknown";
+type DetectedFileFormat =
+  | QualifiedCarrierFormat
+  | "genv"
+  | "gekb"
+  | "webp"
+  | "ghostpay-plain"
+  | "unknown";
+type OpenSourceFormat = QualifiedCarrierFormat | "genv";
+type CarrierExtractSummary = Pick<CarrierExtractResult, "format" | "bitsPerUnit" | "placementMode">;
 
 const MAX_ENVELOPE_FILE_BYTES = HARD_MAX_PAYLOAD_BYTES + MAX_ENVELOPE_OVERHEAD_BYTES;
 const LARGE_PADDING_STEP = 65_536;
-const JPEG_MAGIC = [0xff, 0xd8, 0xff] as const;
 const RIFF_MAGIC = [0x52, 0x49, 0x46, 0x46] as const;
 const WEBP_MAGIC = [0x57, 0x45, 0x42, 0x50] as const;
 const GPI_PREFIX_BYTES = [0x23, 0x67, 0x70, 0x69, 0x3d, 0x76, 0x31, 0x2e] as const; // "#gpi=v1."
+
+const CARRIER_LABELS: Readonly<Record<QualifiedCarrierFormat, string>> = {
+  png: "PNG",
+  bmp: "BMP",
+  jpeg: "JPEG",
+};
+
+const CARRIER_LIMITS: Readonly<Record<QualifiedCarrierFormat, number>> = {
+  png: APP_PNG_LIMITS.maxFileBytes,
+  bmp: APP_BMP_LIMITS.maxFileBytes,
+  jpeg: APP_JPEG_LIMITS.maxFileBytes,
+};
+
+function isQualifiedCarrierFormat(fmt: OpenSourceFormat | null): fmt is QualifiedCarrierFormat {
+  return fmt === "png" || fmt === "bmp" || fmt === "jpeg";
+}
 
 // --- Pure Helpers ---
 
@@ -147,10 +176,10 @@ function matchesMagic(bytes: Uint8Array, magic: readonly number[], offset = 0): 
 }
 
 function detectFileFormat(bytes: Uint8Array): DetectedFileFormat {
-  if (matchesMagic(bytes, PNG_MAGIC)) return "png";
   if (matchesMagic(bytes, GENV_MAGIC)) return "genv";
   if (matchesMagic(bytes, GEKB_MAGIC)) return "gekb";
-  if (matchesMagic(bytes, JPEG_MAGIC)) return "jpeg";
+  const carrier = detectCarrierFormat(bytes);
+  if (carrier !== null) return carrier;
   if (matchesMagic(bytes, RIFF_MAGIC, 0) && matchesMagic(bytes, WEBP_MAGIC, 8)) return "webp";
 
   // Check for plain unencrypted GhostPay JSON or #gpi=v1. fragment dropped in Open tab.
@@ -214,11 +243,12 @@ async function readFileBounded(
     return err("RESOURCE_LIMIT", reason, message);
   }
   try {
-    const buf = await file.arrayBuffer();
-    if (buf.byteLength > maxBytes) {
+    const bytes = await readFileAsBytes(file);
+    if (bytes.byteLength > maxBytes) {
+      wipeBytes(bytes);
       return err("RESOURCE_LIMIT", reason, message);
     }
-    return ok(new Uint8Array(buf));
+    return ok(bytes);
   } catch {
     return err("MALFORMED_PAYLOAD", "FILE_READ_FAILED", "Could not read the selected file locally.");
   }
@@ -294,10 +324,10 @@ function formatStageLabel(stage: string, percent: number): string {
     decrypt: "Decrypting & authenticating envelope",
     inspect: "Inspecting structure locally",
     verify: "Verifying secp256k1 signature locally",
-    decoding: "Decoding PNG carrier locally",
-    embedding: "Embedding encrypted envelope into PNG",
-    verifying: "Running mandatory PNG round-trip verification",
-    extracting: "Extracting encrypted envelope from PNG",
+    decoding: "Decoding image carrier locally",
+    embedding: "Embedding encrypted envelope into carrier",
+    verifying: "Running mandatory carrier round-trip verification",
+    extracting: "Extracting encrypted envelope from carrier",
   };
   const base = labels[stage] ?? "Processing locally";
   return `${base}... (${Math.round(percent)}%)`;
@@ -315,7 +345,8 @@ interface SummaryCardOptions {
     readonly aead: AeadSuite;
     readonly padded: boolean;
     readonly kind: PayloadKind;
-    readonly extractedFromPng?: { readonly lsbDepth: 1 | 2; readonly placement: "standard" | "keyed" };
+    readonly envelopeVersion?: 1 | 2;
+    readonly extractedFromCarrier?: CarrierExtractSummary;
   };
   readonly onUnlockPassphrase?: (passphrase: string) => void;
   readonly registerInlinePasswordField?: (handle: PasswordFieldHandle) => void;
@@ -490,8 +521,10 @@ function renderGhostPaySummaryCard(opts: SummaryCardOptions): HTMLElement {
 
   if (opts.envelopeInfoRow) {
     const envInfo = opts.envelopeInfoRow;
-    const carrierSummary = envInfo.extractedFromPng
-      ? `Concealed PNG (GES1, ${envInfo.extractedFromPng.lsbDepth}-bit LSB, ${envInfo.extractedFromPng.placement} placement)`
+    const carrierSummary = envInfo.extractedFromCarrier
+      ? envInfo.extractedFromCarrier.format === "jpeg"
+        ? `Concealed JPEG (GEJ1, 1-bit AC DCT, ${envInfo.extractedFromCarrier.placementMode} placement)`
+        : `Concealed ${CARRIER_LABELS[envInfo.extractedFromCarrier.format]} (GES1, ${envInfo.extractedFromCarrier.bitsPerUnit}-bit LSB, ${envInfo.extractedFromCarrier.placementMode} placement)`
       : "Standard Encrypted Envelope (.genv)";
     const envTable = el(
       "table",
@@ -499,7 +532,7 @@ function renderGhostPaySummaryCard(opts: SummaryCardOptions): HTMLElement {
       el(
         "tbody",
         undefined,
-        makeKvRow("Envelope Status", createBadge("ok", "Authenticated GENV v1")),
+        makeKvRow("Envelope Status", createBadge("ok", `Authenticated GENV v${envInfo.envelopeVersion ?? 1}`)),
         makeKvRow("Source Container", carrierSummary),
         makeKvRow("Inner Payload Kind", el("span", { class: "mono" }, envInfo.kind)),
         makeKvRow("AEAD Cipher Suite", el("span", { class: "mono" }, envInfo.aead)),
@@ -2278,9 +2311,9 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
   // =========================================================================
 
   let openFileBytes: Uint8Array | null = null;
-  let openFileFormat: "png" | "genv" | null = null;
+  let openFileFormat: OpenSourceFormat | null = null;
   let openOpenedEnvelope: OpenedEnvelopeType | null = null;
-  let openExtractInfo: { readonly lsbDepth: 1 | 2; readonly placement: "standard" | "keyed" } | null = null;
+  let openExtractInfo: CarrierExtractSummary | null = null;
   let openInspection: GhostPayInspection | null = null;
   let openInlinePwHandle: PasswordFieldHandle | null = null;
 
@@ -2338,12 +2371,12 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
     clearChildren(openUnlockErrorBox);
   };
 
-  // --- Step 1: Load .genv or .png ---
+  // --- Step 1: Load .genv or image carrier (.png / .jpg / .bmp) ---
   const openDropzone = createDropzone({
     id: "gp-open-envelope-file",
-    label: "Select an encrypted .genv envelope or concealed .png carrier",
-    hint: "Auto-detects GENV v1 envelopes and GES1 lossless PNG carriers via magic bytes.",
-    accept: ".genv,.png,image/png",
+    label: "Select an encrypted .genv envelope or concealed .png / .jpg / .bmp carrier",
+    hint: "Auto-detects GENV v1/v2 envelopes and PNG, BMP, or JPEG carriers via magic bytes.",
+    accept: ".genv,.png,.jpg,.jpeg,.bmp,image/png,image/jpeg,image/bmp",
     multiple: false,
     onFiles: (files) => {
       const file = files[0];
@@ -2358,7 +2391,7 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
   });
   const openPlacementKeyField = createPasswordField({
     id: "gp-open-placement-key",
-    label: "Keyed PNG Placement Key",
+    label: "Keyed Carrier Placement Key",
     placeholder: "Enter the keyed placement passphrase used when embedding...",
     showStrength: false,
     showGenerator: false,
@@ -2370,8 +2403,8 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
     el(
       "div",
       { class: "row" },
-      el("label", { class: "checkbox-row", for: "gp-open-keyed-toggle" }, openKeyedCheckbox, "PNG uses Keyed Placement (separate placement key)"),
-      helpButton("help-extract-image", "How to extract an embedded file from a PNG", onHelp),
+      el("label", { class: "checkbox-row", for: "gp-open-keyed-toggle" }, openKeyedCheckbox, "Carrier uses Keyed Placement (separate placement key)"),
+      helpButton("help-extract-image", "How to extract an embedded file from a carrier", onHelp),
     ),
     openPlacementKeyWrap,
   );
@@ -2388,7 +2421,7 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
     el(
       "div",
       { class: "card-title-row" },
-      el("h3", undefined, "1. Load GhostPay Envelope (.genv or .png)"),
+      el("h3", undefined, "1. Load GhostPay Envelope (.genv, .png, .jpg, or .bmp)"),
       helpButton("help-ghostpay-open", "How to Open and Verify a GhostPay Envelope", onHelp),
     ),
     openDropzone.element,
@@ -2614,17 +2647,17 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
 
     if (!openFileBytes || !openFileFormat) {
       openUnlockBtn.disabled = true;
-      openReadyHint.textContent = "Select a .genv envelope or concealed .png carrier first.";
+      openReadyHint.textContent = "Select a .genv envelope or concealed PNG, JPEG, or BMP carrier first.";
       return;
     }
 
     if (
-      openFileFormat === "png" &&
+      isQualifiedCarrierFormat(openFileFormat) &&
       openKeyedCheckbox.checked &&
       openPlacementKeyField.getValue().length === 0
     ) {
       openUnlockBtn.disabled = true;
-      openReadyHint.textContent = "Enter the keyed PNG placement key.";
+      openReadyHint.textContent = "Enter the keyed carrier placement key.";
       return;
     }
 
@@ -2643,10 +2676,9 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
     }
 
     openUnlockBtn.disabled = false;
-    openReadyHint.textContent =
-      openFileFormat === "png"
-        ? "Ready to extract from PNG, authenticate, and verify GhostPay signature locally."
-        : "Ready to decrypt, authenticate, and verify GhostPay signature locally.";
+    openReadyHint.textContent = isQualifiedCarrierFormat(openFileFormat)
+      ? `Ready to extract from ${CARRIER_LABELS[openFileFormat]}, authenticate, and verify GhostPay signature locally.`
+      : "Ready to decrypt, authenticate, and verify GhostPay signature locally.";
   }
 
   async function handleOpenFileSelected(file: File): Promise<void> {
@@ -2701,7 +2733,7 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
     const bytes = readRes.value;
     const fmt = detectFileFormat(bytes);
 
-    if (fmt === "jpeg" || fmt === "webp") {
+    if (fmt === "webp") {
       wipeBytes(bytes);
       openFileErrorBox.appendChild(
         createErrorNotice(
@@ -2709,7 +2741,7 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
             code: "UNSUPPORTED_FORMAT",
             reason: "LOSSY_IMAGE_UNSUPPORTED",
             message:
-              "JPEG and WebP are lossy image formats and cannot carry GhostEnvelope steganography. Use the original lossless PNG or .genv file.",
+              "WebP is not currently a supported carrier format, and lossy WebP conversion destroys steganographic data. Use a PNG, BMP, or JPEG carrier or .genv file.",
           },
           onHelp,
         ),
@@ -2743,7 +2775,7 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
             code: "UNSUPPORTED_FORMAT",
             reason: "UNENCRYPTED_GHOSTPAY_INPUT",
             message:
-              "This looks like an unencrypted GhostPay JSON or #gpi=v1. fragment rather than a sealed .genv or .png envelope. Use the Create GhostPay Envelope tab to inspect and encrypt it.",
+              "This looks like an unencrypted GhostPay JSON or #gpi=v1. fragment rather than a sealed .genv or carrier envelope. Use the Create GhostPay Envelope tab to inspect and encrypt it.",
           },
           onHelp,
         ),
@@ -2760,7 +2792,7 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
             code: "UNSUPPORTED_FORMAT",
             reason: "UNKNOWN_FILE_MAGIC",
             message:
-              "Unrecognized file format. Select a GhostEnvelope (.genv) file or a lossless PNG carrier (.png).",
+              "Unrecognized file format. Select a GhostEnvelope (.genv v1/v2) file or a supported PNG, JPEG, or BMP carrier.",
           },
           onHelp,
         ),
@@ -2769,20 +2801,23 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
       return;
     }
 
-    if (fmt === "png" && bytes.byteLength > APP_PNG_LIMITS.maxFileBytes) {
-      wipeBytes(bytes);
-      openFileErrorBox.appendChild(
-        createErrorNotice(
-          {
-            code: "RESOURCE_LIMIT",
-            reason: "FILE_TOO_LARGE",
-            message: "PNG carrier exceeds the 48 MiB application size ceiling.",
-          },
-          onHelp,
-        ),
-      );
-      updateOpenActionState();
-      return;
+    if (isQualifiedCarrierFormat(fmt)) {
+      const limitBytes = CARRIER_LIMITS[fmt];
+      if (bytes.byteLength > limitBytes) {
+        wipeBytes(bytes);
+        openFileErrorBox.appendChild(
+          createErrorNotice(
+            {
+              code: "RESOURCE_LIMIT",
+              reason: "FILE_TOO_LARGE",
+              message: `${CARRIER_LABELS[fmt]} carrier exceeds the ${formatBytes(limitBytes)} application size ceiling.`,
+            },
+            onHelp,
+          ),
+        );
+        updateOpenActionState();
+        return;
+      }
     }
 
     const abortCtrl = new AbortController();
@@ -2790,14 +2825,17 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
     openInspecting = true;
     updateOpenActionState();
     const progressSignal = openInspectProgress.start(
-      fmt === "png" ? "Inspecting PNG carrier header..." : "Inspecting GENV envelope header...",
+      isQualifiedCarrierFormat(fmt)
+        ? `Inspecting ${CARRIER_LABELS[fmt]} carrier header...`
+        : "Inspecting GENV envelope header...",
     );
     const onProgressAbort = (): void => abortCtrl.abort();
     progressSignal.addEventListener("abort", onProgressAbort, { once: true });
 
     try {
-      if (fmt === "png") {
-        const res = await workerClient.inspectPngCarrier(bytes, {
+      if (isQualifiedCarrierFormat(fmt)) {
+        const fmtLabel = CARRIER_LABELS[fmt];
+        const res = await workerClient.inspectCarrier(bytes, {
           signal: abortCtrl.signal,
           onProgress: (pct, stage) => {
             if (seq === openFileSeq && gen === clearGeneration) {
@@ -2814,7 +2852,7 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
           wipeBytes(bytes);
           if (res.error.code === "CANCELLED") {
             openFileErrorBox.appendChild(
-              createNotice("info", "Inspection Cancelled", "PNG inspection was cancelled."),
+              createNotice("info", "Inspection Cancelled", `${fmtLabel} inspection was cancelled.`),
             );
           } else {
             openFileErrorBox.appendChild(createErrorNotice(res.error, onHelp));
@@ -2824,32 +2862,29 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
 
         openFileBytes = bytes;
         session.trackSecretBuffer(openFileBytes);
-        openFileFormat = "png";
+        openFileFormat = fmt;
         openKeyedSection.hidden = false;
 
-        const pngInfo = res.value;
-        const headerBadge = pngInfo.hasStandardStegoHeader
-          ? createBadge("ok", "Standard GES1 Header Detected")
-          : createBadge("warn", "No Standard Header — Keyed Placement May Be Required");
-
-        const pngMetaNodes: Node[] = [
-          el("div", { class: "row" }, headerBadge),
+        const carrierInfo = res.value;
+        const schemeLabel = fmt === "jpeg" ? "GEJ1 Quantized AC DCT" : "GES1 Pixel RGB LSB";
+        const metaNodes: Node[] = [
+          el(
+            "div",
+            { class: "row" },
+            createBadge("ok", `${fmtLabel} (${schemeLabel})`),
+          ),
           el(
             "p",
             { class: "small" },
-            `${pngInfo.width}×${pngInfo.height} px • ${pngInfo.eligiblePixels.toLocaleString()} opaque pixels • ${formatBytes(bytes.byteLength)}`,
+            `${carrierInfo.width}×${carrierInfo.height} px • ${carrierInfo.colorSummary} • ${formatBytes(bytes.byteLength)}`,
+          ),
+          el(
+            "p",
+            { class: "small muted" },
+            "If this carrier uses Keyed Placement, enable the checkbox below and enter the placement key.",
           ),
         ];
-        if (!pngInfo.hasStandardStegoHeader) {
-          pngMetaNodes.push(
-            el(
-              "p",
-              { class: "small muted" },
-              "If this image uses Keyed Placement, enable the checkbox below and enter the placement key.",
-            ),
-          );
-        }
-        openFileMetaBox.appendChild(createNotice("info", "PNG Carrier Detected", pngMetaNodes));
+        openFileMetaBox.appendChild(createNotice("info", `${fmtLabel} Carrier Detected`, metaNodes));
       } else {
         const res = await workerClient.inspectEnvelope(bytes, {
           signal: abortCtrl.signal,
@@ -2884,13 +2919,17 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
         const kdfText = env.passwordKdf
           ? `Argon2id (${Math.round(env.passwordKdf.memoryKiB / 1024)} MiB, t=${env.passwordKdf.iterations})`
           : "No password slot";
+        const slotCapPart =
+          env.version === 2 && env.slotCapacityBytes !== undefined
+            ? ` • Slot capacity: ${formatBytes(env.slotCapacityBytes)}`
+            : "";
 
         openFileMetaBox.appendChild(
-          createNotice("info", "GENV v1 Envelope Detected", [
+          createNotice("info", `GENV v${env.version} Envelope Detected`, [
             el(
               "p",
               { class: "small" },
-              `Size: ${formatBytes(env.totalBytes)} • AEAD: ${env.aead} • Chunks: ${env.chunkCount} • ${kdfText} • ${env.recipientKeySlotCount} recipient key slot(s)`,
+              `Size: ${formatBytes(env.totalBytes)} • AEAD: ${env.aead} • Chunks: ${env.chunkCount}${slotCapPart} • ${kdfText} • ${env.recipientKeySlotCount} recipient key slot(s)`,
             ),
           ]),
         );
@@ -2958,7 +2997,8 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
         aead: opened.aead,
         padded: opened.padded,
         kind: opened.kind,
-        ...(openExtractInfo ? { extractedFromPng: openExtractInfo } : {}),
+        ...(opened.envelopeVersion !== undefined ? { envelopeVersion: opened.envelopeVersion } : {}),
+        ...(openExtractInfo ? { extractedFromCarrier: openExtractInfo } : {}),
       },
       registerInlinePasswordField: (handle) => {
         openInlinePwHandle = handle;
@@ -3076,13 +3116,19 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
       cred = { type: "x25519", privateKey: tempPrivateKey };
     }
 
+    const currentOpenFormat = openFileFormat;
+    const isCarrier = isQualifiedCarrierFormat(currentOpenFormat);
+    const carrierLabel = isQualifiedCarrierFormat(currentOpenFormat)
+      ? CARRIER_LABELS[currentOpenFormat]
+      : "";
+
     const abortCtrl = new AbortController();
     openUnlockAbort = abortCtrl;
     openUnlocking = true;
     updateOpenActionState();
     const progressSignal = openUnlockProgress.start(
-      openFileFormat === "png"
-        ? "Extracting encrypted envelope from PNG..."
+      isCarrier
+        ? `Extracting encrypted envelope from ${carrierLabel}...`
         : "Decrypting & authenticating envelope locally...",
     );
     const onProgressAbort = (): void => abortCtrl.abort();
@@ -3094,13 +3140,13 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
     let extractedEnvelopeBytes: Uint8Array | null = null;
     try {
       let envelopeBytes: Uint8Array = openFileBytes;
-      let extractMeta: StegoExtractResultType | null = null;
+      let extractMeta: CarrierExtractSummary | null = null;
 
-      if (openFileFormat === "png") {
-        const extractOpts: StegoExtractOptionsType = openKeyedCheckbox.checked
-          ? { placement: "keyed", placementKey: openPlacementKeyField.getValue() }
-          : { placement: "standard" };
-        const extractRes = await workerClient.extractFromPng(openFileBytes, extractOpts, {
+      if (isCarrier) {
+        const extractOpts = openKeyedCheckbox.checked
+          ? { placementKey: openPlacementKeyField.getValue() }
+          : undefined;
+        const extractRes = await workerClient.extractCarrier(openFileBytes, extractOpts, {
           signal: abortCtrl.signal,
           onProgress: (pct, stage) => {
             if (isCurrentJob()) {
@@ -3117,7 +3163,7 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
         if (!extractRes.ok) {
           if (extractRes.error.code === "CANCELLED") {
             openUnlockErrorBox.appendChild(
-              createNotice("info", "Operation Cancelled", "PNG extraction was cancelled locally."),
+              createNotice("info", "Operation Cancelled", `${carrierLabel} extraction was cancelled locally.`),
             );
           } else {
             openUnlockErrorBox.appendChild(createErrorNotice(extractRes.error, onHelp));
@@ -3125,7 +3171,11 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
           return;
         }
 
-        extractMeta = extractRes.value;
+        extractMeta = {
+          format: extractRes.value.format,
+          bitsPerUnit: extractRes.value.bitsPerUnit,
+          placementMode: extractRes.value.placementMode,
+        };
         extractedEnvelopeBytes = extractRes.value.envelopeBytes;
         envelopeBytes = extractedEnvelopeBytes;
         openUnlockProgress.update(35, "Decrypting & authenticating extracted GENV envelope...");
@@ -3133,10 +3183,11 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
 
       const openRes = await workerClient.openEnvelope(envelopeBytes, cred, {
         signal: abortCtrl.signal,
+        policyHooks: session.policyManager.createEnvelopePolicyHooks(),
         onProgress: (pct, stage) => {
           if (isCurrentJob()) {
-            const base = openFileFormat === "png" ? 35 : 0;
-            const span = openFileFormat === "png" ? 50 : 80;
+            const base = isCarrier ? 35 : 0;
+            const span = isCarrier ? 50 : 80;
             const scaled = base + Math.round((pct / 100) * span);
             openUnlockProgress.update(scaled, formatStageLabel(stage, scaled));
           }
@@ -3223,9 +3274,7 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
       }
 
       openOpenedEnvelope = opened;
-      openExtractInfo = extractMeta
-        ? { lsbDepth: extractMeta.lsbDepth, placement: extractMeta.placement }
-        : null;
+      openExtractInfo = extractMeta;
       openInspection = gpRes.value;
       session.trackSecretBuffer(openInspection.rawCanonicalBytes);
 
@@ -3371,6 +3420,35 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
   openUnlockBtn.addEventListener("click", () => {
     void handleOpenUnlock();
   });
+
+  session.trackViewUnsubscribe(
+    session.policyManager.subscribe((event) => {
+      const opened = openOpenedEnvelope;
+      if (!opened || !opened.policy) return;
+      const activeId = opened.policy.policyIdHex;
+      if (!isNonZeroPolicyIdHex(activeId)) return;
+
+      const affectsCleared = event.kind === "cleared" && opened.policy.isDeviceBound;
+      const affectsActive =
+        event.policyIdHex === activeId &&
+        (event.revoked === true ||
+          event.deviceKeyDeleted === true ||
+          event.kind === "removed" ||
+          event.kind === "corrupted");
+
+      if (affectsCleared || affectsActive) {
+        clearOpenDecryptedState();
+        openResultContainer.appendChild(
+          createNotice(
+            "warn",
+            "GhostPay Envelope Revoked or Local Key Deleted",
+            "This envelope's local policy was revoked or its local device key was deleted. Decrypted GhostPay details were immediately wiped from memory.",
+          ),
+        );
+        updateOpenActionState();
+      }
+    }),
+  );
 
   openPanel.append(openLoadCard, openUnlockCard, openResultContainer);
 

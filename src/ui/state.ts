@@ -5,6 +5,7 @@
  */
 
 import { wipeBytes } from "../shared/index.js";
+import { createLocalPolicyManager, type LocalPolicyManager } from "../policy-store/index.js";
 
 export type ViewId = "create" | "open" | "verify" | "ghostpay" | "help" | "about";
 export type ThemeMode = "dark" | "light";
@@ -18,6 +19,8 @@ export interface SessionState {
 }
 
 export class AppSession {
+  public readonly policyManager: LocalPolicyManager;
+
   private state: SessionState = {
     activeView: "create",
     theme: "dark",
@@ -32,6 +35,20 @@ export class AppSession {
   private readonly listeners = new Set<() => void>();
   private readonly clearCallbacks = new Set<() => void>();
   private readonly viewUnsubscribers = new Set<() => void>();
+
+  constructor(policyManager?: LocalPolicyManager) {
+    this.policyManager = policyManager ?? createLocalPolicyManager();
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      const wipeVolatile = (): void => {
+        this.policyManager.clearVolatileSession();
+        for (const buf of this.secretBuffers) {
+          wipeBytes(buf);
+        }
+      };
+      window.addEventListener("pagehide", wipeVolatile);
+      window.addEventListener("beforeunload", wipeVolatile);
+    }
+  }
 
   public getState(): Readonly<SessionState> {
     return this.state;
@@ -142,6 +159,11 @@ export class AppSession {
     wipeBytes(buf);
   }
 
+  /**
+   * Wipe volatile in-memory session inputs, keys, previews, and session-only
+   * policy keys. Intentionally preserves persistent revocation tombstones and
+   * persistent device-bound keys (use explicit Policy Manager wipe for those).
+   */
   public clearSession(): void {
     for (const timer of this.downloadTimers.values()) {
       clearTimeout(timer);
@@ -157,6 +179,8 @@ export class AppSession {
       wipeBytes(buf);
     }
     this.secretBuffers.clear();
+
+    this.policyManager.clearVolatileSession();
 
     for (const cb of [...this.clearCallbacks]) {
       cb();

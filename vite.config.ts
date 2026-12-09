@@ -1,4 +1,8 @@
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { defineConfig, type Plugin } from "vite";
+
+const ROOT_DIR = dirname(fileURLToPath(import.meta.url));
 
 const PRODUCTION_CSP = [
   "default-src 'none'",
@@ -21,7 +25,9 @@ function injectProductionCspAndWorkerPreloads(): Plugin {
       handler(html, ctx) {
         const slot = "<!-- PRODUCTION_CSP_SLOT -->";
         if (!html.includes(slot)) {
-          throw new Error(`Missing required ${slot} marker in index.html; refusing to build without CSP.`);
+          throw new Error(
+            `Missing required ${slot} marker in ${ctx.path || "HTML entrypoint"}; refusing to build without CSP.`,
+          );
         }
         const metaTag = `  <meta http-equiv="Content-Security-Policy" content="${PRODUCTION_CSP}">`;
         let out = html.replace(slot, metaTag);
@@ -55,5 +61,20 @@ export default defineConfig({
     assetsInlineLimit: 0,
     target: "es2022",
     sourcemap: false,
+    rollupOptions: {
+      input: {
+        main: resolve(ROOT_DIR, "index.html"),
+        extract: resolve(ROOT_DIR, "extract.html"),
+      },
+      output: {
+        manualChunks(id: string) {
+          const normalized = id.replace(/\\/g, "/");
+          if (normalized.includes("/src/policy-store/")) {
+            return "policy-store";
+          }
+          return undefined;
+        },
+      },
+    },
   },
 });

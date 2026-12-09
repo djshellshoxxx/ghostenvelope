@@ -1,22 +1,22 @@
 /**
- * Create Protected Envelope view (Stream C1 / T-09).
- *
- * Supports:
- * - Payload Input: Single File, Multi-File Archive (GEAR v1), or Encrypted Note.
- * - Output Mode: Standard Encrypted Envelope (.genv) or Concealed PNG Carrier (GES1 .png).
- * - Protection Mode: Password (Argon2id), Recipient Public Key(s) (HPKE X25519),
- *   or Combined (Advanced mode), plus local X25519 Keypair Utility & .gekey backup.
- * - Worker-isolated sealing, mandatory local verification, safe before/after PNG previews,
- *   local SVG QR export, and explicit user-confirmed local download.
+ * Create Protected Envelope view (v1 preserved + v2 Ephemeral Deniable Envelopes,
+ * Offline Expiration Policies, Multi-Carrier PNG/JPEG/BMP, 35 Export Compatibility
+ * Profiles, Image Customization & Live Metadata Inspector).
  *
  * Security invariants:
- * - Zero persistent storage, zero network calls, zero Canvas pixel readback,
- *   zero inline style attributes, zero dynamic HTML insertion.
- * - All secret inputs hardened with secretInputAttrs.
- * - Full wipe & URL revocation registered via session.onClear(...).
+ * - Zero persistent storage writes in default portable ("never" / timestamp-only) mode;
+ *   opt-in local policy/DWK registration strictly routed through `session.policyManager`
+ *   (never touches `localStorage` directly from `src/ui/`).
+ * - Zero network calls, zero Canvas pixel readback, zero inline `style=` attributes,
+ *   zero `innerHTML` / dynamic HTML insertion.
+ * - All secret inputs hardened with `secretInputAttrs()`.
+ * - All sensitive buffers tracked & zeroized via `session.trackSecretBuffer` / `releaseSecretBuffer`.
+ * - Separate generation counters prevent stale async jobs from clobbering UI.
+ * - All view-scoped subscriptions and window listeners cleaned up via `session.trackViewUnsubscribe`.
  */
 
 import {
+  constantTimeEqual,
   generateKeyPair,
   parsePublicKey,
   validatePasswordBytes,
@@ -24,7 +24,46 @@ import {
   type ParsedPublicKey,
 } from "../../crypto/index.js";
 import {
+  IMAGE_OPS_MAX_DIMENSION,
+  IMAGE_OPS_MAX_PIXELS,
+  detectCarrierFormat,
+  resolveTargetDimensions,
+  type CarrierEmbedResult,
+  type CarrierExportOptions,
+  type CarrierInspection,
+  type ImageTransformOptions,
+  type QualifiedCarrierFormat,
+} from "../../carriers/index.js";
+import {
+  MAX_CUSTOM_METADATA_FIELDS,
+  METADATA_PROFILES,
+  NON_FABRICATION_NOTICE,
+  generateProfileFilename,
+  getCompatibilityProfile,
+  getProfilesByCategory,
+  planMetadataExport,
+  validateCustomMetadataEntry,
+  type CompatibilityProfile,
+  type MetadataExportPlan,
+  type MetadataField,
+  type MetadataHandlingMode,
+  type MetadataWorkflowCategory,
+  type ProfileId,
+  type UserMetadataEntry,
+} from "../../metadata/index.js";
+import {
+  MAX_CUSTOM_DURATION_MS,
+  MIN_CUSTOM_DURATION_MS,
+  parseUtcTimestampMs,
+  resolveExpirationPolicyConfig,
+  type AuthenticatedEnvelopePolicy,
+  type ExpirationMode,
+  type ExpirationPolicyConfig,
+} from "../../policy/index.js";
+import {
   AEAD_TAG_BYTES,
+  APP_BMP_LIMITS,
+  APP_JPEG_LIMITS,
   APP_PNG_LIMITS,
   ARGON2_BOUNDS,
   ARGON2_PRESETS,
@@ -32,9 +71,20 @@ import {
   DEFAULT_CHUNK_SIZE_EXP,
   DEFAULT_MAX_PAYLOAD_BYTES,
   GENV_HEADER_BASE_BYTES,
+  GENV_V2_HEADER_BASE_BYTES,
+  GENV_V2_HPKE_SLOT_BYTES,
+  GENV_V2_LARGE_BUCKET_STEP_BYTES,
+  GENV_V2_MAX_HPKE_SLOTS_PER_COMPARTMENT,
+  GENV_V2_MAX_SLOT_CAPACITY_BYTES,
+  GENV_V2_MIN_INNER_HEADER_BYTES,
+  GENV_V2_PW_WRAP_BYTES,
+  GENV_V2_SHARED_ARGON2_BYTES,
+  GENV_V2_SLOT_CAPACITY_BUCKETS,
   KEY_COMMIT_BYTES,
   MAX_ARCHIVE_FILES,
+  MAX_EXTRACTION_LIMIT,
   MAX_RECIPIENT_SLOTS,
+  MAX_STEGO_ENVELOPE_BYTES,
   MIN_INNER_HEADER_BYTES,
   PADDING_BUCKETS,
   PER_KIND_MAX_PAYLOAD_BYTES,
@@ -48,6 +98,7 @@ import {
   wipeBytes,
   type AeadSuite,
   type Argon2Preset,
+  type ExpirationDurationPreset,
   type GhostEnvelopeError,
   type Result,
 } from "../../shared/index.js";
@@ -59,38 +110,56 @@ import {
   createNotice,
   createPasswordField,
   createProgressController,
+  renderMetadataInspector,
   showConfirmDialog,
 } from "../components/index.js";
 import {
   clearChildren,
+  copyTextWithFallback,
   el,
+  extractImageFileFromClipboardEvent,
   helpButton,
+  readFileAsBytes,
+  readImageFromClipboardApi,
   secretInputAttrs,
   triggerLocalDownload,
 } from "../dom.js";
 import { renderQrSvg } from "../qr.js";
 import type { AppSession } from "../state.js";
 
-// --- Domain types inferred cleanly from frozen worker client contract ---
+// --- Domain types inferred cleanly from worker client contract (zero src/envelope import) ---
 
 type UnwrapResult<R> = Extract<R, { readonly ok: true }> extends { readonly value: infer T } ? T : never;
 type SealRequest = Parameters<GhostEnvelopeWorkerClient["sealEnvelope"]>[0];
+type SealDeniableRequest = Parameters<GhostEnvelopeWorkerClient["sealDeniable"]>[0];
+type DeniableCompartmentRequest = SealDeniableRequest["primary"];
+type SealedDeniableEnvelope = UnwrapResult<Awaited<ReturnType<GhostEnvelopeWorkerClient["sealDeniable"]>>>;
 type RecipientSpec = SealRequest["recipients"][number];
 type ArchiveFileEntry = NonNullable<SealRequest["archiveEntries"]>[number];
 type EnvelopeInspection = UnwrapResult<Awaited<ReturnType<GhostEnvelopeWorkerClient["inspectEnvelope"]>>>;
-type PngCarrierInspection = UnwrapResult<Awaited<ReturnType<GhostEnvelopeWorkerClient["inspectPngCarrier"]>>>;
-type StegoEmbedOptions = NonNullable<Parameters<GhostEnvelopeWorkerClient["embedInPng"]>[2]>;
-type StegoEmbedResult = UnwrapResult<Awaited<ReturnType<GhostEnvelopeWorkerClient["embedInPng"]>>>;
 
+type ProtocolVersion = "v2" | "v1";
 type PayloadMode = "file" | "archive" | "note";
+type DecoyPayloadMode = "note" | "file";
 type OutputMode = "genv" | "png";
 type ProtectionMode = "password" | "recipients" | "combined";
 type PlacementMode = "standard" | "keyed";
+type DurationPresetOrCustom = ExpirationDurationPreset | "custom";
+type CustomDurationUnit = "minutes" | "hours" | "days";
+type DeviceBindingChoice = "portable" | "device-bound";
 
 interface LoadedFile {
   readonly filename: string;
   readonly mimeType: string;
   readonly bytes: Uint8Array;
+}
+
+interface RegisteredPolicySummary {
+  readonly count: number;
+  readonly persistentDeviceKeys: number;
+  readonly sessionOnlyKeys: number;
+  readonly portableLedgers: number;
+  readonly policyIds: readonly string[];
 }
 
 type VerifiedOutput =
@@ -99,14 +168,21 @@ type VerifiedOutput =
       readonly bytes: Uint8Array;
       readonly inspection: EnvelopeInspection;
       readonly defaultFilename: string;
+      readonly decoyIncluded: boolean;
+      readonly policySummary: RegisteredPolicySummary | null;
     }
   | {
-      readonly kind: "png";
+      readonly kind: "carrier";
+      readonly format: QualifiedCarrierFormat;
+      readonly envelopeVersion: 1 | 2;
       readonly bytes: Uint8Array;
-      readonly embedResult: StegoEmbedResult;
+      readonly embedResult: CarrierEmbedResult;
       readonly lsbDepth: 1 | 2;
       readonly placement: PlacementMode;
       readonly defaultFilename: string;
+      readonly decoyIncluded: boolean;
+      readonly profileWarning?: string;
+      readonly policySummary: RegisteredPolicySummary | null;
     };
 
 const GEAR_HEADER_BYTES = 7;
@@ -114,14 +190,79 @@ const LARGE_PADDING_STEP = 65_536;
 const SMALL_PADDING_DEFAULT_LIMIT_BYTES = 1_048_576; // 1 MiB
 const NOTE_SOFT_LIMIT_BYTES = 1_048_576; // 1 MiB
 const MAX_QR_CHAR_LENGTH = 213;
+const MAX_ANY_CARRIER_FILE_BYTES = Math.max(
+  APP_PNG_LIMITS.maxFileBytes,
+  APP_BMP_LIMITS.maxFileBytes,
+  APP_JPEG_LIMITS.maxFileBytes,
+);
 
-const PNG_COLOR_TYPE_LABELS: Readonly<Record<PngCarrierInspection["colorType"], string>> = {
-  0: "Grayscale",
-  2: "Truecolor (RGB)",
-  3: "Indexed Palette",
-  4: "Grayscale + Alpha",
-  6: "Truecolor + Alpha (RGBA)",
+const EXPIRATION_PRESET_OPTIONS: ReadonlyArray<{
+  readonly value: DurationPresetOrCustom;
+  readonly label: string;
+}> = [
+  { value: "5m", label: "5 minutes" },
+  { value: "15m", label: "15 minutes" },
+  { value: "30m", label: "30 minutes" },
+  { value: "1h", label: "1 hour" },
+  { value: "6h", label: "6 hours" },
+  { value: "24h", label: "24 hours" },
+  { value: "3d", label: "3 days" },
+  { value: "7d", label: "7 days" },
+  { value: "30d", label: "30 days" },
+  { value: "custom", label: "Custom duration..." },
+];
+
+const PROFILE_GROUP_ORDER: ReadonlyArray<{
+  readonly category: MetadataWorkflowCategory;
+  readonly label: string;
+}> = [
+  { category: "camera-mobile", label: "Camera & Mobile" },
+  { category: "image-editor", label: "Image Editors" },
+  { category: "ai-generator", label: "AI Workflows" },
+  { category: "general-custom", label: "General & Custom" },
+];
+
+const SHORT_PROFILE_LABELS: Readonly<Partial<Record<ProfileId, string>>> = {
+  "gen-social": "Social-Media (Pre-Embed)",
+  "gen-messaging": "Messaging App (Document)",
 };
+
+const CONFIRMED_SENSITIVE_EMITTABLE_KEYS = new Set<string>([
+  "EXIF:Artist",
+  "EXIF:Copyright",
+  "PNG:tEXt:Author",
+  "PNG:tEXt:Copyright",
+  "PNG:iTXt:Author",
+  "PNG:iTXt:Copyright",
+]);
+
+function shortOptionLabel(text: string, maxLen = 30): string {
+  if (text.length <= maxLen) return text;
+  return `${text.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+function getProfileOptionLabel(profile: CompatibilityProfile): string {
+  const override = SHORT_PROFILE_LABELS[profile.id];
+  return shortOptionLabel(override ?? profile.label, 30);
+}
+
+function formatToMime(format: QualifiedCarrierFormat): string {
+  if (format === "png") return "image/png";
+  if (format === "jpeg") return "image/jpeg";
+  return "image/bmp";
+}
+
+function formatToExt(format: QualifiedCarrierFormat): string {
+  if (format === "png") return ".png";
+  if (format === "jpeg") return ".jpg";
+  return ".bmp";
+}
+
+function formatToMaxFileBytes(format: QualifiedCarrierFormat): number {
+  if (format === "png") return APP_PNG_LIMITS.maxFileBytes;
+  if (format === "jpeg") return APP_JPEG_LIMITS.maxFileBytes;
+  return APP_BMP_LIMITS.maxFileBytes;
+}
 
 function computeTargetPaddedSize(unpaddedBytes: number): number {
   for (let i = 0; i < PADDING_BUCKETS.length; i++) {
@@ -129,6 +270,16 @@ function computeTargetPaddedSize(unpaddedBytes: number): number {
     if (unpaddedBytes <= bucket) return bucket;
   }
   return Math.ceil(unpaddedBytes / LARGE_PADDING_STEP) * LARGE_PADDING_STEP;
+}
+
+function computeV2BucketSize(unpaddedBytes: number): number {
+  for (let i = 0; i < GENV_V2_SLOT_CAPACITY_BUCKETS.length; i++) {
+    const bucket = GENV_V2_SLOT_CAPACITY_BUCKETS[i]!;
+    if (unpaddedBytes <= bucket) return bucket;
+  }
+  return (
+    Math.ceil(unpaddedBytes / GENV_V2_LARGE_BUCKET_STEP_BYTES) * GENV_V2_LARGE_BUCKET_STEP_BYTES
+  );
 }
 
 function utf8Length(text: string): number {
@@ -163,18 +314,6 @@ function bytesToBase64Url(bytes: Uint8Array): string {
   return out;
 }
 
-async function copyTextToClipboard(text: string): Promise<boolean> {
-  try {
-    if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-    return false;
-  } catch {
-    return false;
-  }
-}
-
 function formatAeadName(aead: AeadSuite): string {
   return aead === "xchacha20-poly1305" ? "XChaCha20-Poly1305" : "AES-256-GCM";
 }
@@ -184,6 +323,16 @@ function formatArgon2Summary(memoryKiB: number, iterations: number): string {
   return `Argon2id (${mib} MiB, ${iterations} iterations, p=1)`;
 }
 
+function formatUtcInput(epochMs: number): string {
+  const d = new Date(epochMs);
+  const yyyy = String(d.getUTCFullYear()).padStart(4, "0");
+  const mo = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(d.getUTCDate()).padStart(2, "0");
+  const hh = String(d.getUTCHours()).padStart(2, "0");
+  const mi = String(d.getUTCMinutes()).padStart(2, "0");
+  return `${yyyy}-${mo}-${dd}T${hh}:${mi}Z`;
+}
+
 function friendlySealStage(stage: string, prefix: string): string {
   if (stage === "kdf") return `${prefix}Deriving encryption key with Argon2id...`;
   if (stage === "encrypt") return `${prefix}Encrypting authenticated chunks...`;
@@ -191,11 +340,12 @@ function friendlySealStage(stage: string, prefix: string): string {
   return `${prefix}Working locally...`;
 }
 
-function friendlyStegoStage(stage: string): string {
-  if (stage === "decoding") return "Step 2/2 — Decoding PNG carrier locally...";
-  if (stage === "embedding") return "Step 2/2 — Embedding encrypted envelope & stripping metadata...";
-  if (stage === "verifying") return "Step 2/2 — Running mandatory local round-trip verification...";
-  return "Step 2/2 — Processing PNG carrier...";
+function friendlyCarrierStage(stage: string, format: QualifiedCarrierFormat): string {
+  const fmt = format.toUpperCase();
+  if (stage === "decoding") return `Step 2/2 — Decoding & transforming carrier image locally...`;
+  if (stage === "embedding") return `Step 2/2 — Embedding ciphertext into ${fmt} carrier...`;
+  if (stage === "verifying") return `Step 2/2 — Running mandatory ${fmt} round-trip verification...`;
+  return `Step 2/2 — Processing ${fmt} carrier locally...`;
 }
 
 function buildKvRow(label: string, value: string | Node, monoValue = false): HTMLTableRowElement {
@@ -207,34 +357,454 @@ function buildKvRow(label: string, value: string | Node, monoValue = false): HTM
   );
 }
 
+function parseOptionalPosInt(raw: string): { readonly empty: true } | { readonly empty: false; readonly value: number | null } {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return { empty: true };
+  if (!/^\d+$/.test(trimmed)) return { empty: false, value: null };
+  const n = Number(trimmed);
+  if (!Number.isSafeInteger(n) || n < 1) return { empty: false, value: null };
+  return { empty: false, value: n };
+}
+
+function parseNonNegInt(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const n = Number(trimmed);
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
+// --- Reusable Expiration Policy Controls Builder ---
+
+interface ExpirationPolicyControlHandle {
+  readonly element: HTMLElement;
+  getMode(): ExpirationMode;
+  isDeviceBoundSelected(): boolean;
+  buildConfig(nowMs?: number): Result<ExpirationPolicyConfig | undefined>;
+  reset(): void;
+}
+
+function createExpirationPolicyControl(options: {
+  readonly prefix: string;
+  readonly title: string;
+  readonly compact?: boolean;
+  readonly onChange: () => void;
+}): ExpirationPolicyControlHandle {
+  const p = options.prefix;
+  let mode: ExpirationMode = "never";
+  let preset: DurationPresetOrCustom = "1h";
+  let customUnit: CustomDurationUnit = "hours";
+  let deviceChoice: DeviceBindingChoice = "portable";
+
+  const modeSelect = el(
+    "select",
+    { id: `${p}-expiration-mode`, class: "select" },
+    el("option", { value: "never", selected: true }, "Never expire (zero storage)"),
+    el("option", { value: "duration" }, "Expire after duration"),
+    el("option", { value: "utc-timestamp" }, "Expire at UTC timestamp"),
+    el("option", { value: "single-use" }, "Single-use (1 local open)"),
+    el("option", { value: "max-extractions" }, "Max local extractions"),
+    el("option", { value: "session-only" }, "Session end (single-tab RAM)"),
+  );
+
+  const presetSelect = el(
+    "select",
+    { id: `${p}-expiration-preset`, class: "select" },
+    ...EXPIRATION_PRESET_OPTIONS.map((opt) =>
+      el("option", { value: opt.value, selected: opt.value === "1h" }, opt.label),
+    ),
+  );
+
+  const customValInput = el("input", {
+    id: `${p}-expiration-custom-value`,
+    type: "number",
+    class: "input",
+    min: "1",
+    max: "5256000",
+    step: "1",
+    value: "2",
+    autocomplete: "off",
+  });
+
+  const customUnitSelect = el(
+    "select",
+    { id: `${p}-expiration-custom-unit`, class: "select" },
+    el("option", { value: "minutes" }, "Minutes"),
+    el("option", { value: "hours", selected: true }, "Hours"),
+    el("option", { value: "days" }, "Days"),
+  );
+
+  const customDurationWrap = el(
+    "div",
+    { class: "grid-2", hidden: true },
+    el("div", { class: "field" }, el("label", { for: `${p}-expiration-custom-value` }, "Custom Amount"), customValInput),
+    el("div", { class: "field" }, el("label", { for: `${p}-expiration-custom-unit` }, "Unit"), customUnitSelect),
+  );
+
+  const durationWrap = el(
+    "div",
+    { class: "stack", hidden: true },
+    el("div", { class: "field" }, el("label", { for: `${p}-expiration-preset` }, "Duration Preset"), presetSelect),
+    customDurationWrap,
+  );
+
+  const utcInput = el("input", {
+    id: `${p}-expiration-utc`,
+    type: "text",
+    class: "input mono",
+    placeholder: "YYYY-MM-DDTHH:MMZ",
+    autocomplete: "off",
+    spellcheck: "false",
+  });
+
+  const utcWrap = el(
+    "div",
+    { class: "field", hidden: true },
+    el("label", { for: `${p}-expiration-utc` }, "Expiration Timestamp (UTC ISO-8601)"),
+    utcInput,
+    el("div", { class: "small muted" }, "Example: 2027-01-15T18:30Z (must be strictly in the future)."),
+  );
+
+  const maxCountInput = el("input", {
+    id: `${p}-expiration-max-count`,
+    type: "number",
+    class: "input",
+    min: "1",
+    max: String(MAX_EXTRACTION_LIMIT),
+    step: "1",
+    value: "3",
+    autocomplete: "off",
+  });
+
+  const maxCountWrap = el(
+    "div",
+    { class: "field", hidden: true },
+    el("label", { for: `${p}-expiration-max-count` }, `Max Local Extractions (1–${MAX_EXTRACTION_LIMIT.toLocaleString()})`),
+    maxCountInput,
+  );
+
+  const deviceBoundSelect = el(
+    "select",
+    { id: `${p}-device-bound`, class: "select" },
+    el("option", { value: "portable", selected: true }, "Password-portable"),
+    el("option", { value: "device-bound" }, "Device-bound (local DWK)"),
+  );
+
+  const policyNoticeWrap = el("div", { class: "stack" });
+  const policyErrorWrap = el("div", { class: "stack", role: "status", "aria-live": "polite" });
+
+  const computeCustomDurationMs = (): number | null => {
+    const raw = customValInput.value.trim();
+    if (!/^\d+$/.test(raw)) return null;
+    const count = Number(raw);
+    if (!Number.isSafeInteger(count) || count < 1) return null;
+    const mult =
+      customUnit === "minutes" ? 60_000 : customUnit === "hours" ? 3_600_000 : 86_400_000;
+    const ms = count * mult;
+    if (!Number.isSafeInteger(ms) || ms < MIN_CUSTOM_DURATION_MS || ms > MAX_CUSTOM_DURATION_MS) {
+      return null;
+    }
+    return ms;
+  };
+
+  const buildConfig = (nowMs: number = Date.now()): Result<ExpirationPolicyConfig | undefined> => {
+    const effectiveDeviceBound = mode === "session-only" || deviceChoice === "device-bound";
+
+    if (mode === "never" && !effectiveDeviceBound) {
+      return { ok: true, value: undefined };
+    }
+
+    let expiresAtMs: number | undefined;
+    let durationPreset: ExpirationDurationPreset | undefined;
+    let customDurationMs: number | undefined;
+    let maxExtractions: number | undefined;
+    let expireOnSessionEnd: boolean | undefined;
+
+    if (mode === "duration") {
+      if (preset === "custom") {
+        const ms = computeCustomDurationMs();
+        if (ms === null) {
+          return {
+            ok: false,
+            error: {
+              code: "MALFORMED_ENVELOPE",
+              reason: "INVALID_CUSTOM_DURATION",
+              message: "Custom duration must be between 1 minute and 3,650 days.",
+            },
+          };
+        }
+        customDurationMs = ms;
+      } else {
+        durationPreset = preset;
+      }
+    } else if (mode === "utc-timestamp") {
+      const parsed = parseUtcTimestampMs(utcInput.value.trim());
+      if (!parsed.ok) return parsed;
+      if (parsed.value <= nowMs) {
+        return {
+          ok: false,
+          error: {
+            code: "MALFORMED_ENVELOPE",
+            reason: "EXPIRY_TIMESTAMP_IN_PAST",
+            message: "UTC expiration timestamp must be strictly in the future.",
+          },
+        };
+      }
+      expiresAtMs = parsed.value;
+    } else if (mode === "single-use") {
+      maxExtractions = 1;
+    } else if (mode === "max-extractions") {
+      const raw = maxCountInput.value.trim();
+      if (!/^\d+$/.test(raw)) {
+        return {
+          ok: false,
+          error: {
+            code: "MALFORMED_ENVELOPE",
+            reason: "INVALID_MAX_EXTRACTIONS",
+            message: `Max extractions must be an integer between 1 and ${MAX_EXTRACTION_LIMIT.toLocaleString()}.`,
+          },
+        };
+      }
+      const n = Number(raw);
+      if (!Number.isSafeInteger(n) || n < 1 || n > MAX_EXTRACTION_LIMIT) {
+        return {
+          ok: false,
+          error: {
+            code: "MALFORMED_ENVELOPE",
+            reason: "INVALID_MAX_EXTRACTIONS",
+            message: `Max extractions must be an integer between 1 and ${MAX_EXTRACTION_LIMIT.toLocaleString()}.`,
+          },
+        };
+      }
+      maxExtractions = n;
+    } else if (mode === "session-only") {
+      expireOnSessionEnd = true;
+    }
+
+    const cfg: ExpirationPolicyConfig = {
+      ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
+      ...(durationPreset !== undefined ? { durationPreset } : {}),
+      ...(customDurationMs !== undefined ? { customDurationMs } : {}),
+      ...(maxExtractions !== undefined ? { maxExtractions } : {}),
+      ...(effectiveDeviceBound ? { isDeviceBound: true } : {}),
+      ...(expireOnSessionEnd ? { expireOnSessionEnd: true } : {}),
+    };
+
+    const resolved = resolveExpirationPolicyConfig(cfg, nowMs);
+    if (!resolved.ok) return resolved;
+    return { ok: true, value: cfg };
+  };
+
+  const syncPolicyUi = (): void => {
+    durationWrap.hidden = mode !== "duration";
+    customDurationWrap.hidden = mode !== "duration" || preset !== "custom";
+    utcWrap.hidden = mode !== "utc-timestamp";
+    maxCountWrap.hidden = mode !== "max-extractions";
+
+    if (mode === "session-only") {
+      deviceBoundSelect.value = "device-bound";
+      deviceBoundSelect.disabled = true;
+    } else {
+      deviceBoundSelect.disabled = false;
+      deviceBoundSelect.value = deviceChoice;
+    }
+
+    clearChildren(policyNoticeWrap);
+    clearChildren(policyErrorWrap);
+
+    if (mode === "session-only") {
+      policyNoticeWrap.appendChild(
+        createNotice(
+          "info",
+          "Session-Only Mode (Single-Tab Volatile RAM)",
+          "Retains the random 32-byte Device Wrapping Key strictly in volatile RAM for this tab only (zero browser storage writes). Reloading, closing this tab, or clicking Clear Session destroys decodability. Cannot be opened in another tab.",
+        ),
+      );
+    } else if (deviceChoice === "device-bound") {
+      policyNoticeWrap.appendChild(
+        createNotice(
+          "warn",
+          "Device-Bound Key Class (Opt-In Local DWK)",
+          "Retains a random 32-byte Device Wrapping Key (DWK) in this browser profile's local storage (zero plaintext). Deleting the DWK or clearing browser storage destroys local decodability — subject to OS/profile backups. Cannot be opened on other devices.",
+        ),
+      );
+    } else if (mode === "never") {
+      policyNoticeWrap.appendChild(
+        createNotice(
+          "info",
+          "Zero-Storage Portable Default",
+          "No expiration or local storage writes occur in this mode. Anyone with the envelope and valid credentials can open it offline.",
+        ),
+      );
+    } else if (mode === "single-use" || mode === "max-extractions") {
+      policyNoticeWrap.appendChild(
+        createNotice(
+          "warn",
+          "Best-Effort Local Extraction Ledger (Password-Portable)",
+          "Offline extraction counts are tracked locally by opaque Policy ID in this browser profile. Clearing browser storage or opening the file on another device resets local counters. Choose Device-bound above for local DWK deletion on exhaustion.",
+        ),
+      );
+    } else {
+      policyNoticeWrap.appendChild(
+        createNotice(
+          "warn",
+          "Best-Effort Offline Time Expiration (Password-Portable)",
+          "Expiration timestamps are authenticated inside the encrypted innerHeader (zero storage writes on creation). Without a server, someone controlling another device's system clock can bypass wall-clock checks. Choose Device-bound above to auto-delete a local DWK on expiry.",
+        ),
+      );
+    }
+
+    const check = buildConfig();
+    if (!check.ok) {
+      policyErrorWrap.appendChild(createNotice("error", "Invalid Expiration Policy", check.error.message));
+    }
+  };
+
+  modeSelect.addEventListener("change", () => {
+    mode = modeSelect.value as ExpirationMode;
+    if (mode === "utc-timestamp" && utcInput.value.trim().length === 0) {
+      utcInput.value = formatUtcInput(Date.now() + 24 * 60 * 60 * 1000);
+    }
+    syncPolicyUi();
+    options.onChange();
+  });
+
+  presetSelect.addEventListener("change", () => {
+    preset = presetSelect.value as DurationPresetOrCustom;
+    syncPolicyUi();
+    options.onChange();
+  });
+
+  customValInput.addEventListener("input", () => {
+    syncPolicyUi();
+    options.onChange();
+  });
+
+  customUnitSelect.addEventListener("change", () => {
+    customUnit = customUnitSelect.value as CustomDurationUnit;
+    syncPolicyUi();
+    options.onChange();
+  });
+
+  utcInput.addEventListener("input", () => {
+    syncPolicyUi();
+    options.onChange();
+  });
+
+  maxCountInput.addEventListener("input", () => {
+    syncPolicyUi();
+    options.onChange();
+  });
+
+  deviceBoundSelect.addEventListener("change", () => {
+    deviceChoice = deviceBoundSelect.value === "device-bound" ? "device-bound" : "portable";
+    syncPolicyUi();
+    options.onChange();
+  });
+
+  syncPolicyUi();
+
+  const element = el(
+    "div",
+    { class: options.compact ? "stack" : "card stack" },
+    options.title.length > 0 ? el("strong", undefined, options.title) : null,
+    el(
+      "div",
+      { class: "grid-2" },
+      el("div", { class: "field" }, el("label", { for: `${p}-expiration-mode` }, "Expiration Policy"), modeSelect),
+      el("div", { class: "field" }, el("label", { for: `${p}-device-bound` }, "Key Binding / Storage Class"), deviceBoundSelect),
+    ),
+    durationWrap,
+    utcWrap,
+    maxCountWrap,
+    policyErrorWrap,
+    policyNoticeWrap,
+  );
+
+  return {
+    element,
+    getMode: () => mode,
+    isDeviceBoundSelected: () => mode === "session-only" || deviceChoice === "device-bound",
+    buildConfig,
+    reset(): void {
+      mode = "never";
+      preset = "1h";
+      customUnit = "hours";
+      deviceChoice = "portable";
+      modeSelect.value = "never";
+      presetSelect.value = "1h";
+      customValInput.value = "2";
+      customUnitSelect.value = "hours";
+      utcInput.value = "";
+      maxCountInput.value = "3";
+      deviceBoundSelect.value = "portable";
+      deviceBoundSelect.disabled = false;
+      syncPolicyUi();
+    },
+  };
+}
+
+// =========================================================================
+// MAIN VIEW FACTORY
+// =========================================================================
+
 export function renderCreateView(session: AppSession): HTMLElement {
   const onHelp = (anchor: string): void => session.navigateToHelp(anchor);
 
   // --- Mutable view-scoped state (ephemeral, zero persistence) ---
   let clearGeneration = 0;
   let payloadReadGen = 0;
+  let decoyReadGen = 0;
   let carrierGen = 0;
   let lastAdvancedMode = session.getState().advancedMode;
+
+  let protocolVersion: ProtocolVersion = "v2";
   let payloadMode: PayloadMode = "file";
   let outputMode: OutputMode = "genv";
   let protectionMode: ProtectionMode = "password";
-  let aeadSuite: AeadSuite = "xchacha20-poly1305";
+  let aeadSuite: AeadSuite = "aes-256-gcm";
+  let aeadUserSelected = false;
   let argon2Preset: Argon2Preset = "standard";
   let usePadding = true;
   let paddingAutoNoticeText: string | null = null;
-  let lsbDepth: 1 | 2 = 1;
-  let placementMode: PlacementMode = "standard";
 
+  // Primary payload state
   let singleFile: LoadedFile | null = null;
   let archiveFiles: LoadedFile[] = [];
   let noteText = "";
 
-  let carrierPngBytes: Uint8Array | null = null;
-  let carrierInspection: PngCarrierInspection | null = null;
+  // Deniable Decoy state (GENV v2)
+  let decoyEnabled = false;
+  let decoyPayloadMode: DecoyPayloadMode = "note";
+  let decoyNoteText = "";
+  let decoyFile: LoadedFile | null = null;
+
+  // Multi-carrier & image customization state
+  let carrierBytes: Uint8Array | null = null;
+  let carrierInspection: CarrierInspection | null = null;
   let carrierInspectError: GhostEnvelopeError | null = null;
   let carrierInspecting = false;
   let carrierInspectAbort: AbortController | null = null;
+  let carrierPreviewUrl: string | null = null;
 
+  let carrierOutputFormat: QualifiedCarrierFormat = "png";
+  let selectedProfileId: ProfileId | "" = "";
+  let customOutputFilename = "";
+  let outputFilenameUserEdited = false;
+  let lsbDepth: 1 | 2 = 1;
+  let placementMode: PlacementMode = "standard";
+  let pngCompressionLevel: 0 | 3 | 6 | 9 = 6;
+  let jpegQuality = 92;
+  let jpegSubsampling: "4:2:0" | "4:4:4" = "4:2:0";
+  let jpegEncodingCustomized = false;
+  let preserveAspectRatio = true;
+  let cropEnabled = false;
+
+  // Metadata handling & custom user fields state
+  let metadataMode: MetadataHandlingMode = "strip-all";
+  let userMetadataFields: UserMetadataEntry[] = [];
+  let confirmedSensitiveKeys = new Set<string>();
+
+  // Recipients & local keypair utility state
   let addedRecipients: ParsedPublicKey[] = [];
   let generatedKeyPair: KeyPair | null = null;
   let privateKeyRevealed = false;
@@ -242,17 +812,23 @@ export function renderCreateView(session: AppSession): HTMLElement {
   let pendingKeyBackupBytes: Uint8Array | null = null;
   let pendingKeyBackupFilename = "ghost-key-backup.gekey";
 
+  // Verified output state
   let verifiedOutput: VerifiedOutput | null = null;
   let originalPreviewUrl: string | null = null;
   let outputPreviewUrl: string | null = null;
   let qrOutputVisible = false;
 
   // --- Cleanup helpers ---
-  const revokePreviews = (): void => {
+  const revokeOutputPreviews = (): void => {
     session.revokeTrackedObjectUrl(originalPreviewUrl);
     originalPreviewUrl = null;
     session.revokeTrackedObjectUrl(outputPreviewUrl);
     outputPreviewUrl = null;
+  };
+
+  const revokeCarrierPreview = (): void => {
+    session.revokeTrackedObjectUrl(carrierPreviewUrl);
+    carrierPreviewUrl = null;
   };
 
   const clearVerifiedOutput = (): void => {
@@ -260,7 +836,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
       session.releaseSecretBuffer(verifiedOutput.bytes);
       verifiedOutput = null;
     }
-    revokePreviews();
+    revokeOutputPreviews();
     qrOutputVisible = false;
     clearChildren(resultWrap);
     resultWrap.hidden = true;
@@ -282,6 +858,14 @@ export function renderCreateView(session: AppSession): HTMLElement {
     archiveFiles = [];
   };
 
+  const wipeDecoyFile = (): void => {
+    decoyReadGen++;
+    if (decoyFile) {
+      session.releaseSecretBuffer(decoyFile.bytes);
+      decoyFile = null;
+    }
+  };
+
   const wipeCarrier = (): void => {
     carrierGen++;
     if (carrierInspectAbort) {
@@ -289,12 +873,14 @@ export function renderCreateView(session: AppSession): HTMLElement {
       carrierInspectAbort = null;
     }
     carrierInspecting = false;
-    if (carrierPngBytes) {
-      session.releaseSecretBuffer(carrierPngBytes);
-      carrierPngBytes = null;
+    revokeCarrierPreview();
+    if (carrierBytes) {
+      session.releaseSecretBuffer(carrierBytes);
+      carrierBytes = null;
     }
     carrierInspection = null;
     carrierInspectError = null;
+    confirmedSensitiveKeys = new Set<string>();
   };
 
   const wipePendingKeyBackup = (): void => {
@@ -313,7 +899,10 @@ export function renderCreateView(session: AppSession): HTMLElement {
     privateKeyRevealed = false;
   };
 
-  // --- Exact GENV v1 size estimator (matches src/envelope/seal.ts) ---
+  // --- Exact GENV v1 & v2 size estimators ---
+  const getActivePayloadCeiling = (): number =>
+    protocolVersion === "v2" ? GENV_V2_MAX_SLOT_CAPACITY_BYTES : DEFAULT_MAX_PAYLOAD_BYTES;
+
   const computePayloadEstimate = (): {
     readonly hasPayload: boolean;
     readonly rawPayloadBytes: number;
@@ -322,29 +911,38 @@ export function renderCreateView(session: AppSession): HTMLElement {
     readonly payloadError: string | null;
     readonly payloadWarning: string | null;
   } => {
+    const baseInner =
+      protocolVersion === "v2" ? GENV_V2_MIN_INNER_HEADER_BYTES : MIN_INNER_HEADER_BYTES;
+    const maxAllowed = getActivePayloadCeiling();
+
     if (payloadMode === "file") {
       if (!singleFile) {
         return {
           hasPayload: false,
           rawPayloadBytes: 0,
-          innerHeaderBytes: MIN_INNER_HEADER_BYTES,
-          unpaddedInnerBytes: MIN_INNER_HEADER_BYTES,
+          innerHeaderBytes: baseInner,
+          unpaddedInnerBytes: baseInner,
           payloadError: null,
           payloadWarning: null,
         };
       }
       const rawLen = singleFile.bytes.byteLength;
       const innerHeaderBytes =
-        MIN_INNER_HEADER_BYTES + utf8Length(singleFile.filename) + utf8Length(singleFile.mimeType);
-      const errMsg =
-        rawLen > DEFAULT_MAX_PAYLOAD_BYTES
-          ? `File exceeds the ${formatBytes(DEFAULT_MAX_PAYLOAD_BYTES)} browser payload limit.`
-          : null;
+        baseInner + utf8Length(singleFile.filename) + utf8Length(singleFile.mimeType);
+      const unpadded = innerHeaderBytes + rawLen;
+      let errMsg: string | null = null;
+      if (protocolVersion === "v2" && unpadded > GENV_V2_MAX_SLOT_CAPACITY_BYTES) {
+        errMsg =
+          `File (${formatBytes(rawLen)}) exceeds the 32 MiB GENV v2 per-compartment ceiling. ` +
+          "Switch to GENV v1 (Legacy Portable) for single files up to 64 MiB.";
+      } else if (rawLen > maxAllowed) {
+        errMsg = `File exceeds the ${formatBytes(maxAllowed)} browser payload limit.`;
+      }
       return {
         hasPayload: true,
         rawPayloadBytes: rawLen,
         innerHeaderBytes,
-        unpaddedInnerBytes: innerHeaderBytes + rawLen,
+        unpaddedInnerBytes: unpadded,
         payloadError: errMsg,
         payloadWarning: null,
       };
@@ -355,8 +953,8 @@ export function renderCreateView(session: AppSession): HTMLElement {
         return {
           hasPayload: false,
           rawPayloadBytes: 0,
-          innerHeaderBytes: MIN_INNER_HEADER_BYTES,
-          unpaddedInnerBytes: MIN_INNER_HEADER_BYTES,
+          innerHeaderBytes: baseInner,
+          unpaddedInnerBytes: baseInner,
           payloadError: null,
           payloadWarning: null,
         };
@@ -366,30 +964,35 @@ export function renderCreateView(session: AppSession): HTMLElement {
         gearBytes +=
           2 + utf8Length(entry.filename) + 2 + utf8Length(entry.mimeType) + 8 + entry.bytes.byteLength;
       }
-      const innerHeaderBytes = MIN_INNER_HEADER_BYTES;
+      const unpadded = baseInner + gearBytes;
       let errMsg: string | null = null;
       if (archiveFiles.length > MAX_ARCHIVE_FILES) {
         errMsg = `Archive exceeds the maximum limit of ${MAX_ARCHIVE_FILES} files.`;
-      } else if (gearBytes > DEFAULT_MAX_PAYLOAD_BYTES) {
-        errMsg = `Multi-file archive (${formatBytes(gearBytes)}) exceeds the ${formatBytes(DEFAULT_MAX_PAYLOAD_BYTES)} browser payload limit.`;
+      } else if (protocolVersion === "v2" && unpadded > GENV_V2_MAX_SLOT_CAPACITY_BYTES) {
+        errMsg =
+          `Multi-file archive (${formatBytes(gearBytes)}) exceeds the 32 MiB GENV v2 per-compartment ceiling. ` +
+          "Switch to GENV v1 (Legacy Portable) for archives up to 64 MiB.";
+      } else if (gearBytes > maxAllowed) {
+        errMsg = `Multi-file archive (${formatBytes(gearBytes)}) exceeds the ${formatBytes(maxAllowed)} browser payload limit.`;
       }
       return {
         hasPayload: true,
         rawPayloadBytes: gearBytes,
-        innerHeaderBytes,
-        unpaddedInnerBytes: innerHeaderBytes + gearBytes,
+        innerHeaderBytes: baseInner,
+        unpaddedInnerBytes: unpadded,
         payloadError: errMsg,
         payloadWarning: null,
       };
     }
 
     // Encrypted Note mode
+    const noteInner = baseInner + utf8Length("note.txt") + utf8Length("text/plain");
     if (noteText.length === 0) {
       return {
         hasPayload: false,
         rawPayloadBytes: 0,
-        innerHeaderBytes: MIN_INNER_HEADER_BYTES + utf8Length("note.txt") + utf8Length("text/plain"),
-        unpaddedInnerBytes: MIN_INNER_HEADER_BYTES + utf8Length("note.txt") + utf8Length("text/plain"),
+        innerHeaderBytes: noteInner,
+        unpaddedInnerBytes: noteInner,
         payloadError: null,
         payloadWarning: null,
       };
@@ -399,16 +1002,14 @@ export function renderCreateView(session: AppSession): HTMLElement {
       return {
         hasPayload: true,
         rawPayloadBytes: 0,
-        innerHeaderBytes: MIN_INNER_HEADER_BYTES + utf8Length("note.txt") + utf8Length("text/plain"),
-        unpaddedInnerBytes: MIN_INNER_HEADER_BYTES + utf8Length("note.txt") + utf8Length("text/plain"),
+        innerHeaderBytes: noteInner,
+        unpaddedInnerBytes: noteInner,
         payloadError: "Encrypted note contains invalid Unicode surrogate code units.",
         payloadWarning: null,
       };
     }
     const rawLen = encoded.byteLength;
     wipeBytes(encoded);
-    const innerHeaderBytes =
-      MIN_INNER_HEADER_BYTES + utf8Length("note.txt") + utf8Length("text/plain");
     const maxNoteBytes = PER_KIND_MAX_PAYLOAD_BYTES.note;
     const errMsg =
       rawLen > maxNoteBytes
@@ -421,20 +1022,98 @@ export function renderCreateView(session: AppSession): HTMLElement {
     return {
       hasPayload: true,
       rawPayloadBytes: rawLen,
-      innerHeaderBytes,
-      unpaddedInnerBytes: innerHeaderBytes + rawLen,
+      innerHeaderBytes: noteInner,
+      unpaddedInnerBytes: noteInner + rawLen,
       payloadError: errMsg,
       payloadWarning: warnMsg,
+    };
+  };
+
+  const computeDecoyPayloadEstimate = (): {
+    readonly hasPayload: boolean;
+    readonly rawPayloadBytes: number;
+    readonly unpaddedInnerBytes: number;
+    readonly payloadError: string | null;
+  } => {
+    const baseInner = GENV_V2_MIN_INNER_HEADER_BYTES;
+    if (!decoyEnabled || protocolVersion !== "v2") {
+      return { hasPayload: false, rawPayloadBytes: 0, unpaddedInnerBytes: 0, payloadError: null };
+    }
+    if (decoyPayloadMode === "file") {
+      if (!decoyFile) {
+        return { hasPayload: false, rawPayloadBytes: 0, unpaddedInnerBytes: baseInner, payloadError: null };
+      }
+      const rawLen = decoyFile.bytes.byteLength;
+      const unpadded =
+        baseInner + utf8Length(decoyFile.filename) + utf8Length(decoyFile.mimeType) + rawLen;
+      const errMsg =
+        unpadded > GENV_V2_MAX_SLOT_CAPACITY_BYTES
+          ? `Decoy file (${formatBytes(rawLen)}) exceeds the 32 MiB GENV v2 per-compartment ceiling.`
+          : null;
+      return { hasPayload: true, rawPayloadBytes: rawLen, unpaddedInnerBytes: unpadded, payloadError: errMsg };
+    }
+    const noteInner = baseInner + utf8Length("note.txt") + utf8Length("text/plain");
+    if (decoyNoteText.length === 0) {
+      return { hasPayload: false, rawPayloadBytes: 0, unpaddedInnerBytes: noteInner, payloadError: null };
+    }
+    const encoded = encodeUtf8Strict(decoyNoteText);
+    if (encoded === null) {
+      return {
+        hasPayload: true,
+        rawPayloadBytes: 0,
+        unpaddedInnerBytes: noteInner,
+        payloadError: "Decoy note contains invalid Unicode surrogate code units.",
+      };
+    }
+    const rawLen = encoded.byteLength;
+    wipeBytes(encoded);
+    const errMsg =
+      rawLen > PER_KIND_MAX_PAYLOAD_BYTES.note
+        ? `Decoy note (${formatBytes(rawLen)}) exceeds the ${formatBytes(PER_KIND_MAX_PAYLOAD_BYTES.note)} hard limit.`
+        : null;
+    return {
+      hasPayload: true,
+      rawPayloadBytes: rawLen,
+      unpaddedInnerBytes: noteInner + rawLen,
+      payloadError: errMsg,
     };
   };
 
   const estimateEnvelopeBytes = (paddedFlag: boolean): {
     readonly totalBytes: number;
     readonly paddingBytes: number;
+    readonly slotCapacityBytes: number;
     readonly rawPayloadBytes: number;
     readonly hasPayload: boolean;
   } => {
     const payloadEst = computePayloadEstimate();
+
+    if (protocolVersion === "v2") {
+      const decoyEst = computeDecoyPayloadEstimate();
+      const maxUnpadded = Math.max(
+        payloadEst.unpaddedInnerBytes,
+        decoyEnabled ? decoyEst.unpaddedInnerBytes : 0,
+      );
+      const slotCapacityBytes = computeV2BucketSize(maxUnpadded);
+      const hpkeSlots =
+        protectionMode === "password" ? 0 : Math.min(GENV_V2_MAX_HPKE_SLOTS_PER_COMPARTMENT, Math.max(1, addedRecipients.length));
+      const slotWrapBytes = GENV_V2_PW_WRAP_BYTES + hpkeSlots * GENV_V2_HPKE_SLOT_BYTES;
+      const pubEnd = GENV_V2_HEADER_BASE_BYTES + GENV_V2_SHARED_ARGON2_BYTES + 2 * slotWrapBytes;
+      const chunkSizeBytes = 1 << DEFAULT_CHUNK_SIZE_EXP;
+      const chunkCount = Math.max(1, Math.ceil(slotCapacityBytes / chunkSizeBytes));
+      const compWire = slotCapacityBytes + chunkCount * AEAD_TAG_BYTES;
+      const totalBytes = pubEnd + 2 * KEY_COMMIT_BYTES + 2 * compWire;
+      const paddingBytes = Math.max(0, slotCapacityBytes - payloadEst.unpaddedInnerBytes);
+      return {
+        totalBytes,
+        paddingBytes,
+        slotCapacityBytes,
+        rawPayloadBytes: payloadEst.rawPayloadBytes,
+        hasPayload: payloadEst.hasPayload,
+      };
+    }
+
+    // Frozen GENV v1 estimator
     const paddingBytes = paddedFlag
       ? computeTargetPaddedSize(payloadEst.unpaddedInnerBytes) - payloadEst.unpaddedInnerBytes
       : 0;
@@ -458,20 +1137,179 @@ export function renderCreateView(session: AppSession): HTMLElement {
     return {
       totalBytes,
       paddingBytes,
+      slotCapacityBytes: totalInnerBytes,
       rawPayloadBytes: payloadEst.rawPayloadBytes,
       hasPayload: payloadEst.hasPayload,
     };
   };
 
-  const getActiveCarrierCapacity = (): number => {
-    if (!carrierInspection) return 0;
-    return lsbDepth === 2 ? carrierInspection.capacity2BitBytes : carrierInspection.capacity1BitBytes;
+  // --- Pre-embed Image Transform & Capacity Resolution ---
+  const resolvePreEmbedTransform = (): Result<{
+    readonly transform: ImageTransformOptions | undefined;
+    readonly outWidth: number;
+    readonly outHeight: number;
+    readonly hasCropOrResize: boolean;
+  }> => {
+    if (!carrierInspection) {
+      return {
+        ok: true,
+        value: { transform: undefined, outWidth: 1, outHeight: 1, hasCropOrResize: false },
+      };
+    }
+
+    const orient = carrierInspection.exifOrientation ?? 1;
+    const swap = orient >= 5 && orient <= 8;
+    let curW = swap ? carrierInspection.height : carrierInspection.width;
+    let curH = swap ? carrierInspection.width : carrierInspection.height;
+    let cropObj: ImageTransformOptions["crop"];
+
+    if (cropEnabled) {
+      const cx = parseNonNegInt(cropXInput.value);
+      const cy = parseNonNegInt(cropYInput.value);
+      const cwRes = parseOptionalPosInt(cropWInput.value);
+      const chRes = parseOptionalPosInt(cropHInput.value);
+      const cw = cwRes.empty ? null : cwRes.value;
+      const ch = chRes.empty ? null : chRes.value;
+      if (cx === null || cy === null || cw === null || ch === null) {
+        return {
+          ok: false,
+          error: {
+            code: "MALFORMED_CARRIER",
+            reason: "INVALID_CROP_BOUNDS",
+            message: "Crop coordinates must be valid non-negative X/Y and positive Width/Height integers.",
+          },
+        };
+      }
+      if (cx + cw > curW || cy + ch > curH) {
+        return {
+          ok: false,
+          error: {
+            code: "MALFORMED_CARRIER",
+            reason: "INVALID_CROP_BOUNDS",
+            message: `Crop rectangle (${cx},${cy} ${cw}×${ch}) exceeds oriented image bounds (${curW}×${curH}).`,
+          },
+        };
+      }
+      cropObj = { x: cx, y: cy, width: cw, height: ch };
+      curW = cw;
+      curH = ch;
+    }
+
+    const twRes = parseOptionalPosInt(resizeWidthInput.value);
+    const thRes = parseOptionalPosInt(resizeHeightInput.value);
+    if (!twRes.empty && twRes.value === null) {
+      return {
+        ok: false,
+        error: {
+          code: "MALFORMED_CARRIER",
+          reason: "INVALID_DIMENSIONS",
+          message: `Target width must be a positive integer between 1 and ${IMAGE_OPS_MAX_DIMENSION}.`,
+        },
+      };
+    }
+    if (!thRes.empty && thRes.value === null) {
+      return {
+        ok: false,
+        error: {
+          code: "MALFORMED_CARRIER",
+          reason: "INVALID_DIMENSIONS",
+          message: `Target height must be a positive integer between 1 and ${IMAGE_OPS_MAX_DIMENSION}.`,
+        },
+      };
+    }
+
+    const targetWidth = twRes.empty ? undefined : twRes.value!;
+    const targetHeight = thRes.empty ? undefined : thRes.value!;
+    let outWidth = curW;
+    let outHeight = curH;
+
+    if (targetWidth !== undefined || targetHeight !== undefined) {
+      const dimRes = resolveTargetDimensions(
+        curW,
+        curH,
+        targetWidth,
+        targetHeight,
+        preserveAspectRatio,
+      );
+      if (!dimRes.ok) return dimRes;
+      outWidth = dimRes.value.width;
+      outHeight = dimRes.value.height;
+    }
+
+    const hasCropOrResize = cropObj !== undefined || targetWidth !== undefined || targetHeight !== undefined;
+    const transform: ImageTransformOptions | undefined = hasCropOrResize
+      ? {
+          ...(targetWidth !== undefined ? { targetWidth } : {}),
+          ...(targetHeight !== undefined ? { targetHeight } : {}),
+          preserveAspectRatio,
+          ...(cropObj !== undefined ? { crop: cropObj } : {}),
+          applyExifOrientation: true,
+        }
+      : undefined;
+
+    return { ok: true, value: { transform, outWidth, outHeight, hasCropOrResize } };
+  };
+
+  const getEstimatedCarrierCapacity = (): {
+    readonly exact: boolean;
+    readonly bytes: number | null;
+    readonly label: string;
+  } => {
+    if (!carrierInspection) return { exact: false, bytes: null, label: "" };
+    const txRes = resolvePreEmbedTransform();
+    if (!txRes.ok) return { exact: false, bytes: null, label: "Invalid transform" };
+    const { outWidth, outHeight, hasCropOrResize } = txRes.value;
+    const sameFormat = carrierOutputFormat === carrierInspection.format;
+    const unchanged =
+      sameFormat &&
+      !hasCropOrResize &&
+      (carrierInspection.exifOrientation ?? 1) === 1 &&
+      (carrierOutputFormat !== "jpeg" || !jpegEncodingCustomized);
+
+    if (unchanged) {
+      if (carrierOutputFormat === "jpeg") {
+        return {
+          exact: true,
+          bytes: carrierInspection.capacityBytes.primary,
+          label: "1-bit Y-AC DCT (direct lossless path)",
+        };
+      }
+      const cap =
+        lsbDepth === 2 && carrierInspection.capacityBytes.extended !== undefined
+          ? carrierInspection.capacityBytes.extended
+          : carrierInspection.capacityBytes.primary;
+      return {
+        exact: true,
+        bytes: cap,
+        label: `${lsbDepth}-bit RGB LSB (${carrierOutputFormat.toUpperCase()})`,
+      };
+    }
+
+    if (carrierOutputFormat === "jpeg") {
+      return {
+        exact: false,
+        bytes: null,
+        label: "1-bit Y-AC DCT (computed after transcode/transform)",
+      };
+    }
+
+    const totalPx = outWidth * outHeight;
+    const estBytes =
+      totalPx <= 32
+        ? 0
+        : Math.min(MAX_STEGO_ENVELOPE_BYTES, Math.floor(((totalPx - 32) * 3 * lsbDepth) / 8));
+    return {
+      exact: false,
+      bytes: estBytes,
+      label: `Est. max ${lsbDepth}-bit LSB for ${outWidth}×${outHeight} ${carrierOutputFormat.toUpperCase()}`,
+    };
   };
 
   const maybeAutoAdjustPadding = (reason: "payload-changed" | "carrier-or-mode-changed"): void => {
     paddingAutoNoticeText = null;
-    const payloadEst = computePayloadEstimate();
+    if (protocolVersion === "v2") return; // v2 always uses fixed dual-compartment buckets
 
+    const payloadEst = computePayloadEstimate();
     if (reason === "payload-changed" && outputMode === "genv") {
       if (payloadEst.hasPayload && payloadEst.rawPayloadBytes <= SMALL_PADDING_DEFAULT_LIMIT_BYTES) {
         usePadding = true;
@@ -483,18 +1321,76 @@ export function renderCreateView(session: AppSession): HTMLElement {
     }
 
     if (outputMode === "png" && carrierInspection && usePadding) {
-      const cap = getActiveCarrierCapacity();
-      const paddedEst = estimateEnvelopeBytes(true).totalBytes;
-      const unpaddedEst = estimateEnvelopeBytes(false).totalBytes;
-      if (paddedEst > cap && unpaddedEst <= cap) {
-        usePadding = false;
-        paddingCheckbox.checked = false;
-        paddingAutoNoticeText =
-          `Size-bucket padding was automatically unchecked because the padded envelope ` +
-          `(${formatBytes(paddedEst)}) exceeds this PNG carrier's capacity (${formatBytes(cap)}), ` +
-          `while the unpadded envelope (${formatBytes(unpaddedEst)}) fits.`;
+      const capInfo = getEstimatedCarrierCapacity();
+      if (capInfo.bytes !== null && capInfo.bytes > 0) {
+        const paddedEst = estimateEnvelopeBytes(true).totalBytes;
+        const unpaddedEst = estimateEnvelopeBytes(false).totalBytes;
+        if (paddedEst > capInfo.bytes && unpaddedEst <= capInfo.bytes) {
+          usePadding = false;
+          paddingCheckbox.checked = false;
+          paddingAutoNoticeText =
+            `Size-bucket padding was automatically unchecked because the padded GENV v1 envelope ` +
+            `(${formatBytes(paddedEst)}) exceeds this carrier's capacity (${formatBytes(capInfo.bytes)}), ` +
+            `while the unpadded envelope (${formatBytes(unpaddedEst)}) fits.`;
+        }
       }
     }
+  };
+
+  const buildMetadataExportPlan = (): Result<MetadataExportPlan> => {
+    let dpi: number | undefined;
+    if (metadataMode === "profile-and-user") {
+      const rawDpi = metadataDpiInput.value.trim();
+      if (rawDpi.length > 0) {
+        const parsedDpi = Number(rawDpi);
+        if (!Number.isFinite(parsedDpi) || parsedDpi < 1 || parsedDpi > 65_535) {
+          return {
+            ok: false,
+            error: {
+              code: "MALFORMED_PAYLOAD",
+              reason: "INVALID_DPI",
+              message: "DPI must be a finite number between 1 and 65,535.",
+            },
+          };
+        }
+        dpi = Math.round(parsedDpi);
+      }
+    }
+
+    return {
+      ok: true,
+      value: {
+        mode: metadataMode,
+        ...(selectedProfileId !== "" ? { profileId: selectedProfileId } : {}),
+        ...(metadataMode === "profile-and-user" && userMetadataFields.length > 0
+          ? { userFields: [...userMetadataFields] }
+          : {}),
+        ...(dpi !== undefined ? { dpi } : {}),
+        ...(metadataMode === "profile-and-user"
+          ? {
+              includeColorSpace: metadataSrgbCheckbox.checked,
+              includeProfileIdentityLabels: metadataIdentityCheckbox.checked,
+            }
+          : {}),
+        ...(metadataMode === "preserve-genuine-raw" && confirmedSensitiveKeys.size > 0
+          ? { allowConfirmedSensitiveKeys: [...confirmedSensitiveKeys] }
+          : {}),
+        ...(customOutputFilename.trim().length > 0
+          ? { customFilename: customOutputFilename.trim() }
+          : {}),
+      },
+    };
+  };
+
+  const resolvePlannedCarrierFilename = (): string => {
+    const profileOrId: ProfileId = selectedProfileId !== "" ? selectedProfileId : "custom";
+    if (customOutputFilename.trim().length > 0) {
+      return generateProfileFilename(profileOrId, carrierOutputFormat, customOutputFilename.trim());
+    }
+    if (selectedProfileId !== "") {
+      return generateProfileFilename(selectedProfileId, carrierOutputFormat);
+    }
+    return `carrier${formatToExt(carrierOutputFormat)}`;
   };
 
   // =========================================================================
@@ -510,7 +1406,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
       el(
         "p",
         { class: "muted small" },
-        "Encrypt any file, multi-file archive, or secret note 100% locally — as a portable .genv container or concealed inside a lossless PNG carrier.",
+        "Create ephemeral deniable GENV v2 (or legacy v1) encrypted envelopes 100% locally — standalone .genv or embedded in PNG, JPEG, or BMP carriers.",
       ),
     ),
     el(
@@ -526,17 +1422,20 @@ export function renderCreateView(session: AppSession): HTMLElement {
   // =========================================================================
   const payloadModeLabelId = "create-payload-mode-label";
   const radioPayloadFile = el("input", {
+    id: "create-input-file",
     type: "radio",
     name: "create-payload-mode",
     value: "file",
     checked: true,
   });
   const radioPayloadArchive = el("input", {
+    id: "create-input-archive",
     type: "radio",
     name: "create-payload-mode",
     value: "archive",
   });
   const radioPayloadNote = el("input", {
+    id: "create-input-note",
     type: "radio",
     name: "create-payload-mode",
     value: "note",
@@ -549,9 +1448,9 @@ export function renderCreateView(session: AppSession): HTMLElement {
       role: "radiogroup",
       "aria-labelledby": payloadModeLabelId,
     },
-    el("label", { class: "radio-row" }, radioPayloadFile, "Single File"),
-    el("label", { class: "radio-row" }, radioPayloadArchive, "Multi-File Archive (GEAR)"),
-    el("label", { class: "radio-row" }, radioPayloadNote, "Encrypted Note"),
+    el("label", { class: "radio-row", for: "create-input-file" }, radioPayloadFile, "Single File"),
+    el("label", { class: "radio-row", for: "create-input-archive" }, radioPayloadArchive, "Multi-File Archive (GEAR)"),
+    el("label", { class: "radio-row", for: "create-input-note" }, radioPayloadNote, "Encrypted Note"),
   );
 
   const payloadFeedbackWrap = el("div", { class: "stack" });
@@ -562,7 +1461,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
   const singleDropzone = createDropzone({
     id: "create-single-file",
     label: "Choose a file to protect",
-    hint: "Any file type up to 64 MiB default (128 MiB protocol hard ceiling). Filenames stay encrypted inside the authenticated innerHeader.",
+    hint: "Up to 32 MiB per compartment in GENV v2 (up to 64 MiB in GENV v1). Filenames remain encrypted inside innerHeader.",
     multiple: false,
     onFiles: (files) => {
       void handleSingleFilePicked(files);
@@ -575,7 +1474,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
   const archiveDropzone = createDropzone({
     id: "create-archive-files",
     label: "Add files to multi-file archive (GEAR v1)",
-    hint: `Select up to ${MAX_ARCHIVE_FILES} files (${formatBytes(DEFAULT_MAX_PAYLOAD_BYTES)} total). Filenames must be unique (case-insensitive) and remain encrypted inside the envelope.`,
+    hint: `Select up to ${MAX_ARCHIVE_FILES} files (32 MiB GENV v2 / 64 MiB GENV v1). Filenames must be unique (case-insensitive) and remain encrypted.`,
     multiple: true,
     onFiles: (files) => {
       void handleArchiveFilesPicked(files);
@@ -583,7 +1482,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
   });
   const archivePanel = el("div", { class: "stack", hidden: true }, archiveDropzone.element, archiveListWrap);
 
-  // Encrypted Note panel
+  // Encrypted Note panel (FIRST <textarea> in DOM for v1 E2E compatibility!)
   const noteTextarea = el(
     "textarea",
     secretInputAttrs({
@@ -593,11 +1492,15 @@ export function renderCreateView(session: AppSession): HTMLElement {
       placeholder: "Write or paste a confidential note (UTF-8). Autocomplete and spellcheck are disabled.",
     }),
   );
-  const noteMetaStatus = el("div", {
-    class: "small muted",
-    role: "status",
-    "aria-live": "polite",
-  }, "0 characters (0 B) — Soft limit: 1 MiB, hard limit: 4 MiB.");
+  const noteMetaStatus = el(
+    "div",
+    {
+      class: "small muted",
+      role: "status",
+      "aria-live": "polite",
+    },
+    "0 characters (0 B) — Soft limit: 1 MiB, hard limit: 4 MiB.",
+  );
   const notePanel = el(
     "div",
     { class: "field", hidden: true },
@@ -609,7 +1512,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
   const safeMetadataNotice = createNotice(
     "info",
     "Private Metadata Handling",
-    "Original filenames and MIME types are stored exclusively inside the encrypted innerHeader and are never exposed in plaintext in the .genv outer header or PNG carrier.",
+    "Original filenames and MIME types are stored exclusively inside the encrypted innerHeader and are never exposed in plaintext in the .genv outer header or image carrier.",
   );
 
   const payloadCard = el(
@@ -637,16 +1540,18 @@ export function renderCreateView(session: AppSession): HTMLElement {
   );
 
   // =========================================================================
-  // CARD 2: OUTPUT MODE CARD
+  // CARD 2: OUTPUT MODE & MULTI-CARRIER CUSTOMIZATION CARD
   // =========================================================================
   const outputModeLabelId = "create-output-mode-label";
   const radioOutputGenv = el("input", {
+    id: "create-mode-standard",
     type: "radio",
     name: "create-output-mode",
     value: "genv",
     checked: true,
   });
   const radioOutputPng = el("input", {
+    id: "create-mode-stego",
     type: "radio",
     name: "create-output-mode",
     value: "png",
@@ -661,37 +1566,49 @@ export function renderCreateView(session: AppSession): HTMLElement {
     },
     el(
       "label",
-      { class: "radio-row" },
+      { class: "radio-row", for: "create-mode-standard" },
       radioOutputGenv,
       el(
         "span",
         undefined,
         el("strong", undefined, "Standard Encrypted Envelope (.genv)"),
-        " — Portable encrypted file; supports large files and archives up to 64 MiB.",
+        " — Portable encrypted file; supports large files and archives.",
       ),
     ),
     el(
       "label",
-      { class: "radio-row" },
+      { class: "radio-row", for: "create-mode-stego" },
       radioOutputPng,
       el(
         "span",
         undefined,
-        el("strong", undefined, "Concealed Inside PNG Image (.png)"),
-        " — Encrypts first, then embeds ciphertext into a lossless metadata-stripped PNG carrier (GES1).",
+        el("strong", undefined, "Concealed Inside Image Carrier (PNG / JPEG / BMP)"),
+        " — Encrypts first, then embeds ciphertext into PNG (GES1), JPEG (GEJ1 DCT), or BMP (GES1) with metadata scrubbing & export profiles.",
       ),
     ),
   );
 
+  // Carrier dropzone (preserves #create-png-carrier ID for v1 E2E!)
   const carrierDropzone = createDropzone({
     id: "create-png-carrier",
-    label: "Select lossless PNG carrier image",
-    hint: `PNG images only (up to ${formatBytes(APP_PNG_LIMITS.maxFileBytes)}, ${APP_PNG_LIMITS.maxWidth}×${APP_PNG_LIMITS.maxHeight}, 16 Mpx). All ancillary metadata chunks are stripped on export.`,
-    accept: "image/png,.png",
+    label: "Select carrier image (PNG, JPEG, or BMP)",
+    hint: `PNG (≤${formatBytes(APP_PNG_LIMITS.maxFileBytes)}), JPEG (≤${formatBytes(APP_JPEG_LIMITS.maxFileBytes)}), or BMP (≤${formatBytes(APP_BMP_LIMITS.maxFileBytes)}), up to ${APP_PNG_LIMITS.maxWidth}×${APP_PNG_LIMITS.maxHeight} (16 Mpx). Drag-drop, browse, or paste (Ctrl+V / Cmd+V).`,
+    accept: "image/png,image/jpeg,image/bmp,.png,.jpg,.jpeg,.bmp",
     multiple: false,
     onFiles: (files) => {
       void handleCarrierPicked(files);
     },
+  });
+
+  const pasteCarrierBtn = el(
+    "button",
+    { type: "button", id: "create-paste-carrier-btn", class: "btn" },
+    "Paste Carrier Image",
+  );
+  const pasteCarrierStatus = el("div", {
+    class: "small muted",
+    role: "status",
+    "aria-live": "polite",
   });
 
   const carrierStatusWrap = el("div", { class: "stack" });
@@ -705,7 +1622,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
     high: "90",
     optimum: "25",
     value: "0",
-    "aria-label": "Estimated PNG carrier capacity utilization",
+    "aria-label": "Estimated carrier capacity utilization",
   });
   const capacityBadgeWrap = el("div", { class: "row" });
   const capacityDetailText = el("div", {
@@ -726,7 +1643,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
         "div",
         { class: "row" },
         capacityBadgeWrap,
-        helpButton("help-size-capacity", "File-size and PNG carrier capacity limits", onHelp),
+        helpButton("help-size-capacity", "File-size and carrier capacity limits", onHelp),
       ),
     ),
     capacityMeter,
@@ -734,18 +1651,333 @@ export function renderCreateView(session: AppSession): HTMLElement {
     capacityWarningWrap,
   );
 
-  // Advanced PNG stego options (visible in Advanced Mode)
+  // --- Output Format & 35 Export Compatibility Profiles ---
+  const carrierFormatSelect = el(
+    "select",
+    { id: "create-carrier-format", class: "select" },
+    el("option", { value: "png", selected: true }, "PNG (Lossless, GES1)"),
+    el("option", { value: "jpeg" }, "JPEG (DCT AC, GEJ1)"),
+    el("option", { value: "bmp" }, "BMP (Lossless, GES1)"),
+  );
+
+  const exportProfileSelect = el(
+    "select",
+    { id: "create-export-profile", class: "select" },
+    el("option", { value: "", selected: true }, "None (Source defaults)"),
+    ...PROFILE_GROUP_ORDER.map((group) =>
+      el(
+        "optgroup",
+        { label: group.label },
+        ...getProfilesByCategory(group.category).map((prof) =>
+          el("option", { value: prof.id }, getProfileOptionLabel(prof)),
+        ),
+      ),
+    ),
+  );
+
+  const resolutionPresetSelect = el(
+    "select",
+    { id: "create-resolution-preset", class: "select" },
+    el("option", { value: "", selected: true }, "Keep current dimensions"),
+  );
+
+  const outputFilenameInput = el("input", {
+    id: "create-output-filename",
+    type: "text",
+    class: "input mono",
+    placeholder: "carrier.png (or profile pattern)",
+    autocomplete: "off",
+    spellcheck: "false",
+  });
+
+  const outputFilenamePreview = el("div", {
+    class: "small muted",
+    role: "status",
+    "aria-live": "polite",
+  });
+
+  const profileInfoWrap = el("div", { class: "stack" });
+
+  // --- Resize, Crop & Encoding Controls ---
+  const resizeWidthInput = el("input", {
+    id: "create-resize-width",
+    type: "number",
+    class: "input",
+    min: "1",
+    max: String(IMAGE_OPS_MAX_DIMENSION),
+    step: "1",
+    placeholder: "Auto / source width",
+    autocomplete: "off",
+  });
+  const resizeHeightInput = el("input", {
+    id: "create-resize-height",
+    type: "number",
+    class: "input",
+    min: "1",
+    max: String(IMAGE_OPS_MAX_DIMENSION),
+    step: "1",
+    placeholder: "Auto / source height",
+    autocomplete: "off",
+  });
+  const preserveAspectCheckbox = el("input", {
+    id: "create-preserve-aspect",
+    type: "checkbox",
+    checked: true,
+  });
+
+  const cropEnabledCheckbox = el("input", {
+    id: "create-crop-enabled",
+    type: "checkbox",
+  });
+  const cropXInput = el("input", {
+    id: "create-crop-x",
+    type: "number",
+    class: "input",
+    min: "0",
+    step: "1",
+    value: "0",
+    autocomplete: "off",
+  });
+  const cropYInput = el("input", {
+    id: "create-crop-y",
+    type: "number",
+    class: "input",
+    min: "0",
+    step: "1",
+    value: "0",
+    autocomplete: "off",
+  });
+  const cropWInput = el("input", {
+    id: "create-crop-width",
+    type: "number",
+    class: "input",
+    min: "1",
+    max: String(IMAGE_OPS_MAX_DIMENSION),
+    step: "1",
+    placeholder: "Crop width",
+    autocomplete: "off",
+  });
+  const cropHInput = el("input", {
+    id: "create-crop-height",
+    type: "number",
+    class: "input",
+    min: "1",
+    max: String(IMAGE_OPS_MAX_DIMENSION),
+    step: "1",
+    placeholder: "Crop height",
+    autocomplete: "off",
+  });
+
+  const cropFieldsWrap = el(
+    "div",
+    { class: "grid-2", hidden: true },
+    el("div", { class: "field" }, el("label", { for: "create-crop-x" }, "Crop X (px)"), cropXInput),
+    el("div", { class: "field" }, el("label", { for: "create-crop-y" }, "Crop Y (px)"), cropYInput),
+    el("div", { class: "field" }, el("label", { for: "create-crop-width" }, "Crop Width (px)"), cropWInput),
+    el("div", { class: "field" }, el("label", { for: "create-crop-height" }, "Crop Height (px)"), cropHInput),
+  );
+
+  const transformStatusWrap = el("div", { class: "stack", role: "status", "aria-live": "polite" });
+
+  // Format-specific encoding controls
+  const pngCompressionSelect = el(
+    "select",
+    { id: "create-png-compression", class: "select" },
+    el("option", { value: "0" }, "Level 0 (No compress)"),
+    el("option", { value: "3" }, "Level 3 (Fast)"),
+    el("option", { value: "6", selected: true }, "Level 6 (Default)"),
+    el("option", { value: "9" }, "Level 9 (Maximum)"),
+  );
+  const pngEncodingWrap = el(
+    "div",
+    { class: "field" },
+    el("label", { for: "create-png-compression" }, "PNG Compression Level"),
+    pngCompressionSelect,
+  );
+
+  const jpegQualityInput = el("input", {
+    id: "create-jpeg-quality",
+    type: "number",
+    class: "input",
+    min: "50",
+    max: "100",
+    step: "1",
+    value: "92",
+    autocomplete: "off",
+  });
+  const jpegSubsamplingSelect = el(
+    "select",
+    { id: "create-jpeg-subsampling", class: "select" },
+    el("option", { value: "4:2:0", selected: true }, "4:2:0 (Standard)"),
+    el("option", { value: "4:4:4" }, "4:4:4 (High detail)"),
+  );
+  const jpegEncodingWrap = el(
+    "div",
+    { class: "grid-2", hidden: true },
+    el("div", { class: "field" }, el("label", { for: "create-jpeg-quality" }, "JPEG Quality (50–100)"), jpegQualityInput),
+    el("div", { class: "field" }, el("label", { for: "create-jpeg-subsampling" }, "Chroma Subsampling"), jpegSubsamplingSelect),
+  );
+
+  const imageCustomizationBox = el(
+    "div",
+    { class: "card stack" },
+    el(
+      "div",
+      { class: "card-title-row" },
+      el("strong", undefined, "Image Customization & Export Profiles"),
+      createBadge("info", `${METADATA_PROFILES.length} Profiles`),
+    ),
+    el(
+      "div",
+      { class: "grid-2" },
+      el("div", { class: "field" }, el("label", { for: "create-carrier-format" }, "Output Image Format"), carrierFormatSelect),
+      el("div", { class: "field" }, el("label", { for: "create-export-profile" }, "Export Compatibility Profile"), exportProfileSelect),
+    ),
+    el(
+      "div",
+      { class: "grid-2" },
+      el("div", { class: "field" }, el("label", { for: "create-resolution-preset" }, "Resolution Preset"), resolutionPresetSelect),
+      el("div", { class: "field" }, el("label", { for: "create-output-filename" }, "Sanitized Output Filename"), outputFilenameInput, outputFilenamePreview),
+    ),
+    profileInfoWrap,
+    el(
+      "div",
+      { class: "grid-2" },
+      el("div", { class: "field" }, el("label", { for: "create-resize-width" }, "Target Width (px, optional)"), resizeWidthInput),
+      el("div", { class: "field" }, el("label", { for: "create-resize-height" }, "Target Height (px, optional)"), resizeHeightInput),
+    ),
+    el(
+      "div",
+      { class: "row" },
+      el("label", { class: "checkbox-row", for: "create-preserve-aspect" }, preserveAspectCheckbox, "Preserve aspect ratio"),
+      el("label", { class: "checkbox-row", for: "create-crop-enabled" }, cropEnabledCheckbox, "Crop before embed"),
+    ),
+    cropFieldsWrap,
+    transformStatusWrap,
+    pngEncodingWrap,
+    jpegEncodingWrap,
+  );
+
+  // --- Metadata Mode, Custom User Fields & Live Metadata Inspector ---
+  const metadataModeSelect = el(
+    "select",
+    { id: "create-metadata-mode", class: "select" },
+    el("option", { value: "strip-all", selected: true }, "Strip all (Safe Default)"),
+    el("option", { value: "preserve-safe" }, "Preserve safe (No GPS/IDs)"),
+    el("option", { value: "preserve-genuine-raw" }, "Preserve genuine (Warning)"),
+    el("option", { value: "profile-and-user" }, "Profile + User-Supplied"),
+  );
+
+  const metadataDpiInput = el("input", {
+    id: "create-metadata-dpi",
+    type: "number",
+    class: "input",
+    min: "1",
+    max: "65535",
+    step: "1",
+    placeholder: "Profile default / omit",
+    autocomplete: "off",
+  });
+  const metadataSrgbCheckbox = el("input", {
+    id: "create-metadata-srgb",
+    type: "checkbox",
+    checked: true,
+  });
+  const metadataIdentityCheckbox = el("input", {
+    id: "create-metadata-identity",
+    type: "checkbox",
+    checked: true,
+  });
+
+  const metaKeyInput = el("input", {
+    id: "create-meta-key",
+    type: "text",
+    class: "input mono",
+    placeholder: "e.g. Description, parameters, prompt",
+    autocomplete: "off",
+    spellcheck: "false",
+  });
+  const metaValueInput = el("input", {
+    id: "create-meta-value",
+    type: "text",
+    class: "input",
+    placeholder: "User-supplied text (<= 1,024 B)",
+    autocomplete: "off",
+    spellcheck: "false",
+  });
+  const metaAddBtn = el("button", { type: "button", id: "create-meta-add-btn", class: "btn" }, "Add Metadata Field");
+  const metaSuggestionsWrap = el("div", { class: "row" });
+  const metaValidationWrap = el("div", { class: "stack", role: "status", "aria-live": "polite" });
+  const metaListWrap = el("div", { class: "stack" });
+
+  const profileUserMetaWrap = el(
+    "div",
+    { class: "stack", hidden: true },
+    el(
+      "div",
+      { class: "grid-2" },
+      el("div", { class: "field" }, el("label", { for: "create-metadata-dpi" }, "Resolution DPI (optional)"), metadataDpiInput),
+      el(
+        "div",
+        { class: "stack" },
+        el("label", { class: "checkbox-row", for: "create-metadata-srgb" }, metadataSrgbCheckbox, "Include sRGB color space tag"),
+        el(
+          "label",
+          { class: "checkbox-row", for: "create-metadata-identity" },
+          metadataIdentityCheckbox,
+          "Include non-attesting Make/Software label",
+        ),
+      ),
+    ),
+    el("strong", { class: "small" }, `Custom User-Supplied Metadata Fields (max ${MAX_CUSTOM_METADATA_FIELDS})`),
+    metaSuggestionsWrap,
+    el(
+      "div",
+      { class: "grid-2" },
+      el("div", { class: "field" }, el("label", { for: "create-meta-key" }, "Field Key"), metaKeyInput),
+      el("div", { class: "field" }, el("label", { for: "create-meta-value" }, "Field Value"), metaValueInput),
+    ),
+    el("div", { class: "row" }, metaAddBtn),
+    metaValidationWrap,
+    metaListWrap,
+  );
+
+  const genuineRawConfirmWrap = el("div", { class: "stack", hidden: true });
+  const metadataInspectorWrap = el("div", { class: "stack" });
+
+  const metadataBox = el(
+    "div",
+    { class: "card stack" },
+    el(
+      "div",
+      { class: "card-title-row" },
+      el("strong", undefined, "Metadata Handling & Live Inspector"),
+      helpButton("help-metadata", "Metadata scrubbing and compatibility profiles", onHelp),
+    ),
+    el("div", { class: "field" }, el("label", { for: "create-metadata-mode" }, "Metadata Handling Mode"), metadataModeSelect),
+    genuineRawConfirmWrap,
+    profileUserMetaWrap,
+    metadataInspectorWrap,
+  );
+
+  // Advanced stego options (visible in Advanced Mode)
   const lsbDepthSelect = el(
     "select",
     { id: "create-lsb-depth", class: "select" },
-    el("option", { value: "1", selected: true }, "1-bit LSB (Default — lowest visual distortion)"),
-    el("option", { value: "2" }, "2-bit LSB (High capacity — 2× payload space)"),
+    el("option", { value: "1", selected: true }, "1-bit LSB (Default)"),
+    el("option", { value: "2" }, "2-bit LSB (2x capacity)"),
+  );
+  const lsbDepthField = el(
+    "div",
+    { class: "field" },
+    el("label", { for: "create-lsb-depth" }, "LSB Embedding Depth (PNG/BMP)"),
+    lsbDepthSelect,
   );
   const placementModeSelect = el(
     "select",
     { id: "create-placement-mode", class: "select" },
-    el("option", { value: "standard", selected: true }, "Standard Sequential Placement"),
-    el("option", { value: "keyed" }, "Keyed Placement (ChaCha20 sparse pixel permutation)"),
+    el("option", { value: "standard", selected: true }, "Standard Sequential"),
+    el("option", { value: "keyed" }, "Keyed (ChaCha20 sparse)"),
   );
   const placementKeyInput = el(
     "input",
@@ -786,8 +2018,8 @@ export function renderCreateView(session: AppSession): HTMLElement {
     el(
       "div",
       { class: "grid-2" },
-      el("div", { class: "field" }, el("label", { for: "create-lsb-depth" }, "LSB Embedding Depth"), lsbDepthSelect),
-      el("div", { class: "field" }, el("label", { for: "create-placement-mode" }, "Pixel Placement Mode"), placementModeSelect),
+      lsbDepthField,
+      el("div", { class: "field" }, el("label", { for: "create-placement-mode" }, "Placement Mode"), placementModeSelect),
     ),
     placementKeyWrap,
   );
@@ -796,7 +2028,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
     el(
       "p",
       undefined,
-      "Steganography hides ciphertext from casual inspection only — it does not guarantee undetectability against forensic steganalysis. Sharing the output PNG through social media, photo-compressing chat apps, resizing, JPEG/WebP conversion, or screenshots will permanently destroy the embedded envelope.",
+      "Steganography hides ciphertext from casual inspection only — it does not guarantee undetectability against statistical or forensic steganalysis. Sharing the output image through social media, photo-compressing chat apps, resizing, format re-saving, or screenshots will permanently destroy the embedded envelope.",
     ),
     el(
       "div",
@@ -810,8 +2042,11 @@ export function renderCreateView(session: AppSession): HTMLElement {
     "div",
     { class: "stack", hidden: true },
     carrierDropzone.element,
+    el("div", { class: "row" }, pasteCarrierBtn, pasteCarrierStatus),
     carrierStatusWrap,
     capacityBox,
+    imageCustomizationBox,
+    metadataBox,
     advancedStegoWrap,
     recompressionNotice,
   );
@@ -822,13 +2057,13 @@ export function renderCreateView(session: AppSession): HTMLElement {
     el(
       "div",
       { class: "card-title-row" },
-      el("h3", undefined, "2. Output Mode"),
+      el("h3", undefined, "2. Output Mode & Carrier"),
       el(
         "div",
         { class: "row" },
         helpButton("help-steganography", "What steganography does and does not protect", onHelp),
-        helpButton("help-hide-in-image", "How to hide an encrypted file inside a PNG image", onHelp),
-        helpButton("help-size-capacity", "File-size and PNG carrier capacity limits", onHelp),
+        helpButton("help-hide-in-image", "How to hide an encrypted file inside an image", onHelp),
+        helpButton("help-size-capacity", "File-size and carrier capacity limits", onHelp),
       ),
     ),
     el("div", { id: outputModeLabelId, class: "small muted" }, "Choose the output container format:"),
@@ -837,28 +2072,44 @@ export function renderCreateView(session: AppSession): HTMLElement {
   );
 
   // =========================================================================
-  // CARD 3: PROTECTION MODE CARD
+  // CARD 3: PROTECTION, DENIABLE DECOY & EXPIRATION CARD
   // =========================================================================
+  const protocolVersionSelect = el(
+    "select",
+    { id: "create-protocol-version", class: "select" },
+    el("option", { value: "v2", selected: true }, "GENV v2 (Deniable/Ephemeral)"),
+    el("option", { value: "v1" }, "GENV v1 (Legacy Portable)"),
+  );
+  const protocolLegacyNotice = createNotice(
+    "info",
+    "GENV v1 Legacy Portable Mode",
+    "Single-compartment portable container (no decoy compartment or expiration policy). Offers maximum single-volume carrier capacity and up to 64 MiB payloads.",
+  );
+  protocolLegacyNotice.hidden = true;
+
   const protModeLabelId = "create-prot-mode-label";
   const radioProtPassword = el("input", {
+    id: "create-prot-password",
     type: "radio",
     name: "create-prot-mode",
     value: "password",
     checked: true,
   });
   const radioProtRecipients = el("input", {
+    id: "create-prot-recipients",
     type: "radio",
     name: "create-prot-mode",
     value: "recipients",
   });
   const radioProtCombined = el("input", {
+    id: "create-prot-combined",
     type: "radio",
     name: "create-prot-mode",
     value: "combined",
   });
   const radioProtCombinedLabel = el(
     "label",
-    { class: "radio-row", hidden: !session.getState().advancedMode },
+    { class: "radio-row", for: "create-prot-combined", hidden: !session.getState().advancedMode },
     radioProtCombined,
     "Password + Recipient Key(s) (Combined)",
   );
@@ -870,12 +2121,12 @@ export function renderCreateView(session: AppSession): HTMLElement {
       role: "radiogroup",
       "aria-labelledby": protModeLabelId,
     },
-    el("label", { class: "radio-row" }, radioProtPassword, "Password (Argon2id)"),
-    el("label", { class: "radio-row" }, radioProtRecipients, "Recipient Public Key(s) (HPKE X25519)"),
+    el("label", { class: "radio-row", for: "create-prot-password" }, radioProtPassword, "Password (Argon2id)"),
+    el("label", { class: "radio-row", for: "create-prot-recipients" }, radioProtRecipients, "Recipient Public Key(s) (HPKE X25519)"),
     radioProtCombinedLabel,
   );
 
-  // Password section
+  // Primary Password section (preserves #create-pw & #create-pw-confirm for v1 E2E!)
   const pwField = createPasswordField({
     id: "create-pw",
     label: "Encryption Password",
@@ -912,17 +2163,17 @@ export function renderCreateView(session: AppSession): HTMLElement {
     el(
       "option",
       { value: "mobile-tor" },
-      `Mobile / Tor Safer (${Math.round(ARGON2_PRESETS["mobile-tor"].memoryKiB / 1024)} MiB, ${ARGON2_PRESETS["mobile-tor"].iterations} iterations — faster without JIT)`,
+      `Mobile / Tor (${Math.round(ARGON2_PRESETS["mobile-tor"].memoryKiB / 1024)} MiB, t=${ARGON2_PRESETS["mobile-tor"].iterations})`,
     ),
     el(
       "option",
       { value: "standard", selected: true },
-      `Standard (${Math.round(ARGON2_PRESETS.standard.memoryKiB / 1024)} MiB, ${ARGON2_PRESETS.standard.iterations} iterations — default)`,
+      `Standard (${Math.round(ARGON2_PRESETS.standard.memoryKiB / 1024)} MiB, t=${ARGON2_PRESETS.standard.iterations})`,
     ),
     el(
       "option",
       { value: "high" },
-      `High Security (${Math.round(ARGON2_PRESETS.high.memoryKiB / 1024)} MiB, ${ARGON2_PRESETS.high.iterations} iterations — stronger offline resistance)`,
+      `High (${Math.round(ARGON2_PRESETS.high.memoryKiB / 1024)} MiB, t=${ARGON2_PRESETS.high.iterations})`,
     ),
   );
 
@@ -950,16 +2201,12 @@ export function renderCreateView(session: AppSession): HTMLElement {
   // Recipient Key(s) section
   const recipientInput = el(
     "textarea",
-    {
+    secretInputAttrs({
       id: "create-recipient-input",
       class: "textarea mono",
       rows: "2",
-      autocomplete: "off",
-      spellcheck: "false",
-      autocorrect: "off",
-      autocapitalize: "off",
       placeholder: "Paste one or more gepub1... recipient public keys (separated by spaces or newlines)...",
-    },
+    }),
   );
   const addRecipientBtn = el("button", { type: "button", class: "btn" }, "Add Recipient Key(s)");
   const recipientInputStatus = el("div", {
@@ -1051,12 +2298,160 @@ export function renderCreateView(session: AppSession): HTMLElement {
     keypairDetails,
   );
 
+  // --- GENV v2 Optional Deniable Decoy Compartment ---
+  const decoyEnabledCheckbox = el("input", {
+    id: "create-decoy-enabled",
+    type: "checkbox",
+  });
+
+  const decoyHonestNotice = createNotice(
+    "info",
+    "Deniable Dual-Compartment Design & Honest Limits",
+    "GENV v2 produces identical fixed-size 2-compartment envelopes in single-message and decoy modes. It is NOT VeraCrypt-equivalent against two snapshots, original-cover comparison, or endpoint forensics.",
+  );
+
+  const radioDecoyNote = el("input", {
+    id: "create-decoy-mode-note",
+    type: "radio",
+    name: "create-decoy-payload-mode",
+    value: "decoy-note",
+    checked: true,
+  });
+  const radioDecoyFile = el("input", {
+    id: "create-decoy-mode-file",
+    type: "radio",
+    name: "create-decoy-payload-mode",
+    value: "decoy-file",
+  });
+
+  const decoyNoteTextarea = el(
+    "textarea",
+    secretInputAttrs({
+      id: "create-decoy-note-input",
+      class: "textarea",
+      rows: "4",
+      placeholder: "Write an independent decoy message revealed only when unlocked with the decoy password...",
+    }),
+  );
+  const decoyNotePanel = el(
+    "div",
+    { class: "field" },
+    el("label", { for: "create-decoy-note-input" }, "Decoy Note Content"),
+    decoyNoteTextarea,
+  );
+
+  const decoyFileSummaryWrap = el("div", { class: "stack" });
+  const decoyDropzone = createDropzone({
+    id: "create-decoy-file-input",
+    label: "Choose a decoy file (up to 32 MiB)",
+    hint: "Stored in the second independent compartment of the GENV v2 envelope.",
+    multiple: false,
+    onFiles: (files) => {
+      void handleDecoyFilePicked(files);
+    },
+  });
+  const decoyFilePanel = el("div", { class: "stack", hidden: true }, decoyDropzone.element, decoyFileSummaryWrap);
+
+  const decoyPwField = createPasswordField({
+    id: "create-decoy-password",
+    label: "Independent Decoy Password",
+    placeholder: "At least 8 characters, MUST differ from primary password...",
+    showStrength: true,
+    showGenerator: true,
+    helpAnchor: "help-passwords",
+    onHelp,
+    onChange: () => {
+      syncValidationState();
+    },
+  });
+  const decoyPwConfirmField = createPasswordField({
+    id: "create-decoy-password-confirm",
+    label: "Confirm Decoy Password",
+    placeholder: "Re-enter decoy password to confirm...",
+    showStrength: false,
+    showGenerator: false,
+    onChange: () => {
+      syncValidationState();
+    },
+  });
+
+  const decoyValidationWrap = el("div", {
+    class: "stack",
+    role: "status",
+    "aria-live": "polite",
+  });
+
+  const decoyPolicyControl = createExpirationPolicyControl({
+    prefix: "create-decoy",
+    title: "",
+    compact: true,
+    onChange: () => {
+      clearVerifiedOutput();
+      syncValidationState();
+    },
+  });
+
+  const decoyPolicyDetails = el(
+    "details",
+    { class: "card stack" },
+    el("summary", undefined, "Optional Decoy Compartment Expiration Policy (Independent)"),
+    decoyPolicyControl.element,
+  );
+
+  const decoyBodyWrap = el(
+    "div",
+    { class: "stack", hidden: true },
+    el(
+      "div",
+      { class: "row", role: "radiogroup", "aria-label": "Decoy payload type" },
+      el("label", { class: "radio-row", for: "create-decoy-mode-note" }, radioDecoyNote, "Decoy Note"),
+      el("label", { class: "radio-row", for: "create-decoy-mode-file" }, radioDecoyFile, "Decoy File"),
+    ),
+    decoyNotePanel,
+    decoyFilePanel,
+    decoyPwField.element,
+    decoyPwConfirmField.element,
+    decoyValidationWrap,
+    decoyPolicyDetails,
+  );
+
+  const decoySection = el(
+    "div",
+    { class: "card stack" },
+    el(
+      "div",
+      { class: "card-title-row" },
+      el("strong", undefined, "Optional Deniable Decoy Compartment (GENV v2)"),
+      createBadge("info", "2-Compartment Fixed Size"),
+    ),
+    decoyHonestNotice,
+    el(
+      "label",
+      { class: "checkbox-row", for: "create-decoy-enabled" },
+      decoyEnabledCheckbox,
+      "Include an independent decoy message or file with a separate password",
+    ),
+    decoyBodyWrap,
+  );
+
+  // --- GENV v2 Offline Expiration & Key-Binding Controls ---
+  const primaryPolicyControl = createExpirationPolicyControl({
+    prefix: "create",
+    title: "Offline Expiration & Local Key-Binding (GENV v2)",
+    onChange: () => {
+      clearVerifiedOutput();
+      syncValidationState();
+    },
+  });
+
+  const decoyDeviceBoundCaveatWrap = el("div", { class: "stack" });
+
   // Advanced Encryption Options (AEAD suite + Size-bucket padding)
   const aeadSelect = el(
     "select",
     { id: "create-aead", class: "select" },
-    el("option", { value: "xchacha20-poly1305", selected: true }, "XChaCha20-Poly1305 (Default — 192-bit nonce, constant-time pure-JS)"),
-    el("option", { value: "aes-256-gcm" }, "AES-256-GCM (NIST standard AEAD)"),
+    el("option", { value: "aes-256-gcm", selected: true }, "AES-256-GCM (v2 Default)"),
+    el("option", { value: "xchacha20-poly1305" }, "XChaCha20-Poly1305 (ARX)"),
   );
   const paddingCheckbox = el("input", {
     id: "create-padding",
@@ -1076,12 +2471,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
     el(
       "div",
       { class: "stack" },
-      el(
-        "div",
-        { class: "field" },
-        el("label", { for: "create-aead" }, "Payload AEAD Cipher Suite"),
-        aeadSelect,
-      ),
+      el("div", { class: "field" }, el("label", { for: "create-aead" }, "Payload AEAD Cipher Suite"), aeadSelect),
       el(
         "div",
         { class: "stack" },
@@ -1092,7 +2482,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
             "label",
             { class: "checkbox-row", for: "create-padding" },
             paddingCheckbox,
-            "Enable CSPRNG size-bucket padding (obscures exact plaintext size)",
+            "Enable CSPRNG size-bucket padding (always active in GENV v2)",
           ),
           helpButton("help-metadata", "Sharing files without exposing unnecessary metadata", onHelp),
         ),
@@ -1107,7 +2497,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
     el(
       "div",
       { class: "card-title-row" },
-      el("h3", undefined, "3. Protection Mode"),
+      el("h3", undefined, "3. Protection, Deniability & Expiration"),
       el(
         "div",
         { class: "row" },
@@ -1117,10 +2507,15 @@ export function renderCreateView(session: AppSession): HTMLElement {
         helpButton("help-fingerprints", "Key fingerprints and out-of-band verification", onHelp),
       ),
     ),
+    el("div", { class: "field" }, el("label", { for: "create-protocol-version" }, "Envelope Protocol Version"), protocolVersionSelect),
+    protocolLegacyNotice,
     el("div", { id: protModeLabelId, class: "small muted" }, "Choose how this envelope can be unlocked:"),
     protModeGroup,
     passwordSection,
     recipientSection,
+    decoySection,
+    primaryPolicyControl.element,
+    decoyDeviceBoundCaveatWrap,
     advancedEncryptionDetails,
   );
 
@@ -1166,8 +2561,10 @@ export function renderCreateView(session: AppSession): HTMLElement {
   // RENDERING & SYNC FUNCTIONS
   // =========================================================================
 
-  const maxAllowedRecipients = (): number =>
-    protectionMode === "combined" ? MAX_RECIPIENT_SLOTS - 1 : MAX_RECIPIENT_SLOTS;
+  const maxAllowedRecipients = (): number => {
+    if (protocolVersion === "v2") return GENV_V2_MAX_HPKE_SLOTS_PER_COMPARTMENT;
+    return protectionMode === "combined" ? MAX_RECIPIENT_SLOTS - 1 : MAX_RECIPIENT_SLOTS;
+  };
 
   const renderSingleFileSummary = (): void => {
     clearChildren(singleFileSummaryWrap);
@@ -1192,6 +2589,35 @@ export function renderCreateView(session: AppSession): HTMLElement {
           "Selected: ",
           el("strong", { class: "mono" }, singleFile.filename),
           ` (${formatBytes(singleFile.bytes.byteLength)}, ${singleFile.mimeType})`,
+        ),
+        removeBtn,
+      ),
+    );
+  };
+
+  const renderDecoyFileSummary = (): void => {
+    clearChildren(decoyFileSummaryWrap);
+    if (!decoyFile) return;
+
+    const removeBtn = el("button", { type: "button", class: "btn btn-danger" }, "Remove Decoy File");
+    removeBtn.addEventListener("click", () => {
+      wipeDecoyFile();
+      decoyDropzone.reset();
+      clearVerifiedOutput();
+      renderDecoyFileSummary();
+      syncAll();
+    });
+
+    decoyFileSummaryWrap.appendChild(
+      el(
+        "div",
+        { class: "notice notice-ok row" },
+        el(
+          "span",
+          undefined,
+          "Decoy file: ",
+          el("strong", { class: "mono" }, decoyFile.filename),
+          ` (${formatBytes(decoyFile.bytes.byteLength)}, ${decoyFile.mimeType})`,
         ),
         removeBtn,
       ),
@@ -1249,26 +2675,187 @@ export function renderCreateView(session: AppSession): HTMLElement {
         el(
           "tr",
           undefined,
-          el("td", { class: "mono" }, entry.filename),
-          el("td", { class: "small muted" }, `${formatBytes(entry.bytes.byteLength)} (${entry.mimeType})`),
-          el("td", undefined, rmBtn),
+          el("th", undefined, el("span", { class: "mono" }, entry.filename)),
+          el(
+            "td",
+            undefined,
+            el(
+              "div",
+              { class: "row" },
+              el("span", { class: "small muted" }, `${formatBytes(entry.bytes.byteLength)} (${entry.mimeType})`),
+              rmBtn,
+            ),
+          ),
         ),
       );
     });
 
     archiveListWrap.appendChild(summaryRow);
-    archiveListWrap.appendChild(
-      el(
-        "table",
-        { class: "kv-table" },
+    archiveListWrap.appendChild(el("table", { class: "kv-table" }, tbody));
+  };
+
+  const populateResolutionPresetsForProfile = (profile: CompatibilityProfile | undefined): void => {
+    clearChildren(resolutionPresetSelect);
+    resolutionPresetSelect.appendChild(
+      el("option", { value: "", selected: true }, "Keep current dimensions"),
+    );
+    if (!profile) return;
+    for (const preset of profile.resolutionPresets) {
+      resolutionPresetSelect.appendChild(
+        el("option", { value: `${preset.width}x${preset.height}` }, shortOptionLabel(preset.label, 30)),
+      );
+    }
+  };
+
+  const renderProfileInfo = (): void => {
+    clearChildren(profileInfoWrap);
+    clearChildren(metaSuggestionsWrap);
+
+    const plannedName = resolvePlannedCarrierFilename();
+    outputFilenamePreview.textContent = `Sanitized export filename: ${plannedName}`;
+
+    if (selectedProfileId === "") return;
+    const profile = getCompatibilityProfile(selectedProfileId);
+
+    if (profile.uiWarning) {
+      profileInfoWrap.appendChild(
+        createNotice("warn", "Platform Recompression Warning", profile.uiWarning),
+      );
+    }
+
+    profileInfoWrap.appendChild(
+      createNotice("info", `${profile.label} Profile`, [
+        el("p", undefined, `${profile.metadataPreset.notes}. Reference: ${profile.publicReference}.`),
+        el("p", { class: "small muted" }, profile.nonFabricationDisclosure),
+      ]),
+    );
+
+    const suggested = profile.metadataPreset.suggestedTextKeys ?? [];
+    if (suggested.length > 0) {
+      metaSuggestionsWrap.appendChild(el("span", { class: "small muted" }, "Suggested keys:"));
+      for (const keyName of suggested) {
+        const chipBtn = el("button", { type: "button", class: "btn" }, `+ ${keyName}`);
+        chipBtn.addEventListener("click", () => {
+          metaKeyInput.value = keyName;
+          metaValueInput.focus();
+        });
+        metaSuggestionsWrap.appendChild(chipBtn);
+      }
+    }
+  };
+
+  const renderUserMetadataList = (): void => {
+    clearChildren(metaListWrap);
+    if (userMetadataFields.length === 0) {
+      metaListWrap.appendChild(el("div", { class: "small muted" }, "No custom user metadata fields added."));
+      return;
+    }
+
+    const tbody = el("tbody");
+    userMetadataFields.forEach((entry, idx) => {
+      const rmBtn = el(
+        "button",
+        { type: "button", class: "btn btn-danger", "aria-label": `Remove metadata field ${entry.key}` },
+        "Remove",
+      );
+      rmBtn.addEventListener("click", () => {
+        userMetadataFields.splice(idx, 1);
+        clearVerifiedOutput();
+        renderUserMetadataList();
+        syncValidationState();
+      });
+      tbody.appendChild(
         el(
-          "thead",
+          "tr",
           undefined,
-          el("tr", undefined, el("th", undefined, "Encrypted Filename"), el("th", undefined, "Size / Type"), el("th", undefined, "Action")),
+          el("th", undefined, el("span", { class: "mono" }, entry.key)),
+          el(
+            "td",
+            undefined,
+            el("div", { class: "row" }, el("span", { class: "mono small" }, entry.value), rmBtn),
+          ),
         ),
-        tbody,
+      );
+    });
+    metaListWrap.appendChild(el("table", { class: "kv-table" }, tbody));
+  };
+
+  const renderGenuineRawSensitiveToggles = (): void => {
+    clearChildren(genuineRawConfirmWrap);
+    if (metadataMode !== "preserve-genuine-raw") {
+      genuineRawConfirmWrap.hidden = true;
+      return;
+    }
+    genuineRawConfirmWrap.hidden = false;
+
+    genuineRawConfirmWrap.appendChild(
+      createNotice(
+        "warn",
+        "Privacy Warning — Preserve Genuine Metadata",
+        "Preserving genuine source metadata can expose camera models, software, and workflow details. GPS coordinates, serial numbers, MakerNotes, and thumbnails remain stripped unless an emittable text field (Author/Artist/Copyright) is individually confirmed below.",
       ),
     );
+
+    if (!carrierInspection) return;
+    const emittableSensitive = carrierInspection.metadataSummary.filter(
+      (f) => f.sensitive && CONFIRMED_SENSITIVE_EMITTABLE_KEYS.has(f.key),
+    );
+    if (emittableSensitive.length === 0) return;
+
+    const listWrap = el("div", { class: "stack" }, el("strong", { class: "small" }, "Confirm Individual Sensitive Text Fields:"));
+    for (const field of emittableSensitive) {
+      const cb = el("input", {
+        type: "checkbox",
+        checked: confirmedSensitiveKeys.has(field.key),
+      });
+      cb.addEventListener("change", () => {
+        if (cb.checked) confirmedSensitiveKeys.add(field.key);
+        else confirmedSensitiveKeys.delete(field.key);
+        clearVerifiedOutput();
+        syncValidationState();
+      });
+      listWrap.appendChild(
+        el("label", { class: "checkbox-row" }, cb, el("span", { class: "mono small" }, `${field.key}: ${field.value}`)),
+      );
+    }
+    genuineRawConfirmWrap.appendChild(listWrap);
+  };
+
+  const renderLiveMetadataInspector = (): { readonly planError: GhostEnvelopeError | null } => {
+    clearChildren(metadataInspectorWrap);
+
+    const planOptRes = buildMetadataExportPlan();
+    if (!planOptRes.ok) {
+      metadataInspectorWrap.appendChild(createErrorNotice(planOptRes.error, onHelp));
+      return { planError: planOptRes.error };
+    }
+
+    const txRes = resolvePreEmbedTransform();
+    const outW = txRes.ok ? txRes.value.outWidth : (carrierInspection?.width ?? 1024);
+    const outH = txRes.ok ? txRes.value.outHeight : (carrierInspection?.height ?? 1024);
+    const sourceFields: readonly MetadataField[] = carrierInspection?.metadataSummary ?? [];
+
+    const planned = planMetadataExport(sourceFields, {
+      ...planOptRes.value,
+      targetFormat: carrierOutputFormat,
+      outputWidth: outW,
+      outputHeight: outH,
+    });
+    if (!planned.ok) {
+      metadataInspectorWrap.appendChild(createErrorNotice(planned.error, onHelp));
+      return { planError: planned.error };
+    }
+
+    metadataInspectorWrap.appendChild(
+      renderMetadataInspector(planned.value.diff, planned.value.warnings, {
+        title: "Pre-Embed Metadata Inspector",
+        subtitle: carrierInspection
+          ? `Live preview for ${carrierOutputFormat.toUpperCase()} export (${outW} × ${outH} px).`
+          : `Live preview for ${carrierOutputFormat.toUpperCase()} export (select a carrier to inspect source fields).`,
+        disclosureNotice: planned.value.disclosureNotice,
+      }),
+    );
+    return { planError: null };
   };
 
   const renderCarrierStatus = (): void => {
@@ -1276,7 +2863,11 @@ export function renderCreateView(session: AppSession): HTMLElement {
 
     if (carrierInspecting) {
       carrierStatusWrap.appendChild(
-        createNotice("info", "Inspecting PNG Carrier", "Decoding and checking PNG structure & opaque-pixel capacity locally in Web Worker..."),
+        createNotice(
+          "info",
+          "Inspecting Carrier Image",
+          "Decoding and checking image structure, capacity, and source metadata locally in Web Worker...",
+        ),
       );
       return;
     }
@@ -1289,40 +2880,55 @@ export function renderCreateView(session: AppSession): HTMLElement {
     if (!carrierInspection) return;
 
     const info = carrierInspection;
-    const totalPixels = info.width * info.height;
-    const opaquePct = totalPixels > 0 ? ((info.eligiblePixels / totalPixels) * 100).toFixed(1) : "0.0";
-    const chunkSummary =
-      info.ancillaryChunks.length === 0
-        ? "None detected (clean PNG)"
-        : info.ancillaryChunks
-            .map((c) => `${c.type} (${formatBytes(c.byteLength)})`)
-            .join(", ");
+    const fmtUpper = info.format.toUpperCase();
+    const sensitiveCount = info.metadataSummary.filter((f) => f.sensitive).length;
+    const metaSummaryText =
+      info.metadataSummary.length === 0
+        ? "None detected"
+        : `${info.metadataSummary.length} field${info.metadataSummary.length === 1 ? "" : "s"}${sensitiveCount > 0 ? ` (${sensitiveCount} sensitive)` : ""}`;
 
-    const table = el(
-      "table",
-      { class: "kv-table" },
-      el(
-        "tbody",
-        undefined,
+    const rows: HTMLTableRowElement[] = [
+      buildKvRow(
+        "Carrier Dimensions",
+        `${info.width} × ${info.height} px (${info.colorSummary}, ${info.bitDepth}-bit)`,
+      ),
+      buildKvRow("Source Format & Size", `${fmtUpper} (${formatBytes(info.fileBytes)})`),
+    ];
+
+    if (info.exifOrientation !== undefined && info.exifOrientation !== 1) {
+      rows.push(
         buildKvRow(
-          "Carrier Dimensions",
-          `${info.width} × ${info.height} px (${PNG_COLOR_TYPE_LABELS[info.colorType]}, ${info.bitDepth}-bit${info.interlaced ? ", Adam7 interlaced" : ""})`,
+          "EXIF Orientation",
+          `Orientation ${info.exifOrientation} (normalized to 1 before embed)`,
         ),
+      );
+    }
+
+    if (info.format === "jpeg") {
+      rows.push(
         buildKvRow(
-          "Eligible Opaque Pixels",
-          `${info.eligiblePixels.toLocaleString()} / ${totalPixels.toLocaleString()} (${opaquePct}%) — transparent pixels untouched`,
+          "JPEG DCT AC Capacity (GEJ1)",
+          `${formatBytes(info.capacityBytes.primary)} (${info.capacityBytes.primary.toLocaleString()} B)`,
         ),
+      );
+    } else {
+      rows.push(
         buildKvRow(
           "1-bit LSB Capacity (Default)",
-          `${formatBytes(info.capacity1BitBytes)} (${info.capacity1BitBytes.toLocaleString()} B)`,
+          `${formatBytes(info.capacityBytes.primary)} (${info.capacityBytes.primary.toLocaleString()} B)`,
         ),
-        buildKvRow(
-          "2-bit LSB Capacity (High)",
-          `${formatBytes(info.capacity2BitBytes)} (${info.capacity2BitBytes.toLocaleString()} B)`,
-        ),
-        buildKvRow("Ancillary Chunks to Strip", chunkSummary),
-      ),
-    );
+      );
+      if (info.capacityBytes.extended !== undefined) {
+        rows.push(
+          buildKvRow(
+            "2-bit LSB Capacity (High)",
+            `${formatBytes(info.capacityBytes.extended)} (${info.capacityBytes.extended.toLocaleString()} B)`,
+          ),
+        );
+      }
+    }
+
+    rows.push(buildKvRow("Source Metadata Detected", metaSummaryText));
 
     const removeCarrierBtn = el("button", { type: "button", class: "btn btn-danger" }, "Remove Carrier");
     removeCarrierBtn.addEventListener("click", () => {
@@ -1330,32 +2936,28 @@ export function renderCreateView(session: AppSession): HTMLElement {
       carrierDropzone.reset();
       clearVerifiedOutput();
       renderCarrierStatus();
+      renderGenuineRawSensitiveToggles();
       syncAll();
     });
 
-    carrierStatusWrap.appendChild(
+    const cardChildren: (HTMLElement | null)[] = [
       el(
         "div",
-        { class: "card stack" },
-        el(
-          "div",
-          { class: "card-title-row" },
-          el("div", { class: "row" }, createBadge("ok", "Valid PNG Carrier"), el("strong", undefined, "Carrier Inspection")),
-          removeCarrierBtn,
-        ),
-        table,
+        { class: "card-title-row" },
+        el("div", { class: "row" }, createBadge("ok", `Valid ${fmtUpper} Carrier`), el("strong", undefined, "Carrier Inspection")),
+        removeCarrierBtn,
       ),
-    );
+      carrierPreviewUrl
+        ? el("img", {
+            class: "preview-img",
+            src: carrierPreviewUrl,
+            alt: `Selected ${fmtUpper} carrier preview`,
+          })
+        : null,
+      el("table", { class: "kv-table" }, el("tbody", undefined, ...rows)),
+    ];
 
-    if (info.hasStandardStegoHeader) {
-      carrierStatusWrap.appendChild(
-        createNotice(
-          "warn",
-          "Existing Embedded Header Detected",
-          "This PNG already appears to contain a GES1 steganographic header. Embedding a new envelope will overwrite its least-significant bits.",
-        ),
-      );
-    }
+    carrierStatusWrap.appendChild(el("div", { class: "card stack" }, ...cardChildren));
   };
 
   const renderCapacityMeter = (): { readonly capacityExceeded: boolean } => {
@@ -1363,27 +2965,36 @@ export function renderCreateView(session: AppSession): HTMLElement {
     clearChildren(capacityWarningWrap);
 
     const est = estimateEnvelopeBytes(usePadding);
-    const activeCap = getActiveCarrierCapacity();
+    const capInfo = getEstimatedCarrierCapacity();
 
     if (!carrierInspection) {
       capacityMeter.value = 0;
-      capacityBadgeWrap.appendChild(createBadge("info", "Awaiting PNG"));
+      capacityBadgeWrap.appendChild(createBadge("info", "Awaiting Image"));
       capacityDetailText.textContent =
-        `Estimated encrypted envelope size: ${formatBytes(est.totalBytes)} (${est.totalBytes.toLocaleString()} B` +
-        `${est.paddingBytes > 0 ? `, includes ${formatBytes(est.paddingBytes)} padding` : ", unpadded"}). Select a PNG carrier to compute exact capacity.`;
+        `Estimated ${protocolVersion.toUpperCase()} envelope size: ${formatBytes(est.totalBytes)} ` +
+        `(${est.totalBytes.toLocaleString()} B). Select a PNG, JPEG, or BMP carrier to compute capacity.`;
       return { capacityExceeded: false };
     }
 
+    if (capInfo.bytes === null) {
+      capacityMeter.value = 0;
+      capacityBadgeWrap.appendChild(createBadge("info", "Transcode Estimate"));
+      capacityDetailText.textContent =
+        `Estimated ${protocolVersion.toUpperCase()} envelope: ${formatBytes(est.totalBytes)} ` +
+        `(${est.totalBytes.toLocaleString()} B). ${capInfo.label}. Exact fit is verified before export.`;
+      return { capacityExceeded: false };
+    }
+
+    const activeCap = capInfo.bytes;
     if (activeCap <= 0) {
       capacityMeter.value = 100;
-      capacityBadgeWrap.appendChild(createBadge("error", "No Opaque Capacity"));
-      capacityDetailText.textContent =
-        `Carrier has 0 usable payload bytes at ${lsbDepth}-bit LSB (requires > 32 opaque pixels).`;
+      capacityBadgeWrap.appendChild(createBadge("error", "No Usable Capacity"));
+      capacityDetailText.textContent = `Carrier has 0 usable payload bytes (${capInfo.label}).`;
       capacityWarningWrap.appendChild(
         createNotice(
           "error",
-          "CAPACITY_EXCEEDED — No Usable Opaque Pixels",
-          "This PNG carrier does not have enough fully opaque pixels (alpha = 255) to hold a GhostEnvelope. Select a larger opaque PNG or switch to Standard (.genv) mode.",
+          "CAPACITY_EXCEEDED — No Usable Capacity",
+          "This carrier image has insufficient eligible pixels or DCT coefficients to hold a GhostEnvelope. Select a larger image or switch to Standard (.genv) mode.",
         ),
       );
       return { capacityExceeded: true };
@@ -1396,21 +3007,32 @@ export function renderCreateView(session: AppSession): HTMLElement {
       capacityBadgeWrap.appendChild(createBadge("error", `CAPACITY_EXCEEDED (${pct.toFixed(1)}%)`));
       capacityDetailText.textContent =
         `Estimated envelope: ${formatBytes(est.totalBytes)} (${est.totalBytes.toLocaleString()} B) exceeds ` +
-        `${lsbDepth}-bit carrier capacity: ${formatBytes(activeCap)} (${activeCap.toLocaleString()} B).`;
+        `${capInfo.label}: ${formatBytes(activeCap)} (${activeCap.toLocaleString()} B).`;
 
       const hints: string[] = [
-        `Required: ${est.totalBytes.toLocaleString()} B; available at ${lsbDepth}-bit LSB: ${activeCap.toLocaleString()} B. GhostEnvelope never truncates encrypted payloads.`,
+        `Required: ${est.totalBytes.toLocaleString()} B; available: ${activeCap.toLocaleString()} B. GhostEnvelope never truncates encrypted payloads.`,
       ];
-      const unpaddedEst = estimateEnvelopeBytes(false).totalBytes;
-      if (usePadding && unpaddedEst <= activeCap) {
-        hints.push("Unchecking size-bucket padding will allow this payload to fit.");
-      }
-      if (lsbDepth === 1 && est.totalBytes <= carrierInspection.capacity2BitBytes) {
+      if (protocolVersion === "v2") {
         hints.push(
-          `Switching to 2-bit LSB in Advanced mode provides ${formatBytes(carrierInspection.capacity2BitBytes)}, which fits this envelope.`,
+          "GENV v2 reserves 2 equal compartments; try a larger carrier, 2-bit LSB (PNG/BMP), GENV v1 Legacy mode for single-volume capacity, or Standard (.genv).",
         );
+      } else {
+        const unpaddedEst = estimateEnvelopeBytes(false).totalBytes;
+        if (usePadding && unpaddedEst <= activeCap) {
+          hints.push("Unchecking size-bucket padding will allow this payload to fit.");
+        }
+        if (
+          carrierOutputFormat !== "jpeg" &&
+          lsbDepth === 1 &&
+          carrierInspection.capacityBytes.extended !== undefined &&
+          est.totalBytes <= carrierInspection.capacityBytes.extended
+        ) {
+          hints.push(
+            `Switching to 2-bit LSB in Advanced mode provides ${formatBytes(carrierInspection.capacityBytes.extended)}, which fits this envelope.`,
+          );
+        }
+        hints.push("Or choose a larger carrier or switch to Standard Encrypted Envelope (.genv).");
       }
-      hints.push("Or choose a larger PNG carrier or switch to Standard Encrypted Envelope (.genv).");
 
       capacityWarningWrap.appendChild(
         createNotice("error", "CAPACITY_EXCEEDED — Carrier Too Small", hints.join(" ")),
@@ -1425,9 +3047,8 @@ export function renderCreateView(session: AppSession): HTMLElement {
     }
 
     capacityDetailText.textContent =
-      `Estimated envelope: ${formatBytes(est.totalBytes)} (${est.totalBytes.toLocaleString()} B` +
-      `${est.paddingBytes > 0 ? `, includes ${formatBytes(est.paddingBytes)} padding` : ", unpadded"}) ` +
-      `of ${formatBytes(activeCap)} (${activeCap.toLocaleString()} B) at ${lsbDepth}-bit LSB.`;
+      `Estimated envelope: ${formatBytes(est.totalBytes)} (${est.totalBytes.toLocaleString()} B) ` +
+      `of ${formatBytes(activeCap)} (${activeCap.toLocaleString()} B) — ${capInfo.label}.`;
 
     if (paddingAutoNoticeText) {
       capacityWarningWrap.appendChild(
@@ -1466,7 +3087,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
         createNotice(
           "error",
           "Too Many Recipient Slots",
-          `Combined Password + Recipient mode allows at most ${maxSlots} recipient public keys (16 total slots including the password slot). Remove ${addedRecipients.length - maxSlots} key(s) to continue.`,
+          `${protocolVersion === "v2" ? "GENV v2 supports" : "This mode allows"} at most ${maxSlots} recipient public keys. Remove ${addedRecipients.length - maxSlots} key(s) to continue.`,
         ),
       );
     }
@@ -1507,8 +3128,8 @@ export function renderCreateView(session: AppSession): HTMLElement {
             undefined,
             el("div", { class: "mono" }, rec.fingerprint),
             el("div", { class: "mono small muted" }, rec.encoded),
+            el("div", { class: "row" }, rmBtn),
           ),
-          el("td", undefined, rmBtn),
         ),
       );
     });
@@ -1604,7 +3225,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
 
     const copyPubBtn = el("button", { type: "button", class: "btn" }, "Copy Public Key");
     copyPubBtn.addEventListener("click", () => {
-      void copyTextToClipboard(kp.publicKeyEncoded).then((copied) => {
+      void copyTextWithFallback(kp.publicKeyEncoded).then((copied) => {
         keypairCopyStatus.textContent = copied
           ? "Public key (gepub1...) copied to clipboard."
           : "Clipboard unavailable — select and copy the public key manually.";
@@ -1653,7 +3274,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
       privInput.value = kp.privateKeyEncoded;
       const copyPrivBtn = el("button", { type: "button", class: "btn btn-danger" }, "Copy Private Key");
       copyPrivBtn.addEventListener("click", () => {
-        void copyTextToClipboard(kp.privateKeyEncoded).then((copied) => {
+        void copyTextWithFallback(kp.privateKeyEncoded).then((copied) => {
           keypairCopyStatus.textContent = copied
             ? "Private key (gesec1...) copied to clipboard. Clear your clipboard after saving it safely."
             : "Clipboard unavailable — select and copy the private key manually.";
@@ -1731,10 +3352,13 @@ export function renderCreateView(session: AppSession): HTMLElement {
   const syncValidationState = (): void => {
     clearChildren(payloadFeedbackWrap);
     clearChildren(pwValidationWrap);
+    clearChildren(decoyValidationWrap);
+    clearChildren(decoyDeviceBoundCaveatWrap);
+    clearChildren(transformStatusWrap);
 
     const blockers: string[] = [];
 
-    // 1. Payload checks
+    // 1. Primary Payload checks
     const payloadEst = computePayloadEstimate();
     if (!payloadEst.hasPayload) {
       if (payloadMode === "file") blockers.push("Select a file to encrypt.");
@@ -1748,20 +3372,58 @@ export function renderCreateView(session: AppSession): HTMLElement {
       payloadFeedbackWrap.appendChild(createNotice("warn", "Large Note Notice", payloadEst.payloadWarning));
     }
 
-    // 2. Output / PNG carrier checks
+    // 2. Envelope size & padding summary
     const est = estimateEnvelopeBytes(usePadding);
-    paddingStatusText.textContent = usePadding
-      ? `Active: adds ${formatBytes(est.paddingBytes)} (${est.paddingBytes.toLocaleString()} B) CSPRNG padding → estimated .genv size ${formatBytes(est.totalBytes)}.`
-      : `Disabled: estimated .genv size ${formatBytes(est.totalBytes)} (${est.totalBytes.toLocaleString()} B).`;
+    if (protocolVersion === "v2") {
+      paddingStatusText.textContent =
+        `GENV v2 always uses fixed dual-compartment CSPRNG buckets (${formatBytes(est.slotCapacityBytes)}/compartment → est. total ${formatBytes(est.totalBytes)}).`;
+    } else {
+      paddingStatusText.textContent = usePadding
+        ? `Active: adds ${formatBytes(est.paddingBytes)} (${est.paddingBytes.toLocaleString()} B) CSPRNG padding → estimated .genv size ${formatBytes(est.totalBytes)}.`
+        : `Disabled: estimated .genv size ${formatBytes(est.totalBytes)} (${est.totalBytes.toLocaleString()} B).`;
+    }
 
+    // 3. Multi-Carrier checks (when carrier output mode is active)
     if (outputMode === "png") {
+      const txRes = resolvePreEmbedTransform();
+      if (!txRes.ok) {
+        transformStatusWrap.appendChild(createErrorNotice(txRes.error, onHelp));
+        blockers.push(txRes.error.message);
+      } else if (carrierInspection && txRes.value.hasCropOrResize) {
+        transformStatusWrap.appendChild(
+          el(
+            "div",
+            { class: "small muted" },
+            `Post-transform output dimensions: ${txRes.value.outWidth} × ${txRes.value.outHeight} px (${(
+              (txRes.value.outWidth * txRes.value.outHeight) /
+              1_000_000
+            ).toFixed(2)} Mpx / ${(IMAGE_OPS_MAX_PIXELS / 1_000_000).toFixed(0)} Mpx max).`,
+          ),
+        );
+      }
+
+      if (carrierOutputFormat === "jpeg") {
+        const q = Number(jpegQualityInput.value);
+        if (!Number.isSafeInteger(q) || q < 50 || q > 100) {
+          transformStatusWrap.appendChild(
+            createNotice("error", "Invalid JPEG Quality", "JPEG quality must be an integer between 50 and 100."),
+          );
+          blockers.push("JPEG quality must be an integer between 50 and 100.");
+        }
+      }
+
+      const metaInspect = renderLiveMetadataInspector();
+      if (metaInspect.planError) {
+        blockers.push(metaInspect.planError.message);
+      }
+
       const capState = renderCapacityMeter();
       if (carrierInspecting) {
-        blockers.push("Wait for PNG carrier inspection to finish.");
-      } else if (!carrierPngBytes || !carrierInspection || carrierInspectError) {
-        blockers.push("Select a valid lossless PNG carrier image.");
+        blockers.push("Wait for carrier image inspection to finish.");
+      } else if (!carrierBytes || !carrierInspection || carrierInspectError) {
+        blockers.push("Select or paste a valid PNG, JPEG, or BMP carrier image.");
       } else if (capState.capacityExceeded) {
-        blockers.push("Envelope exceeds PNG carrier capacity (CAPACITY_EXCEEDED).");
+        blockers.push("Envelope exceeds carrier capacity (CAPACITY_EXCEEDED).");
       }
 
       if (placementMode === "keyed") {
@@ -1772,15 +3434,18 @@ export function renderCreateView(session: AppSession): HTMLElement {
           wipeBytes(keyCheck.value);
         }
       }
+
+      outputFilenamePreview.textContent = `Sanitized export filename: ${resolvePlannedCarrierFilename()}`;
     }
 
-    // 3. Protection checks
+    // 4. Primary Protection checks
+    let primaryPwBytesForCompare: Uint8Array | null = null;
     if (protectionMode === "password" || protectionMode === "combined") {
       const pw = pwField.getValue();
       const pwConfirm = pwConfirmField.getValue();
       const pwRes = validatePasswordBytes(pw, { enforceCreateMinimum: true });
       if (pwRes.ok) {
-        wipeBytes(pwRes.value);
+        primaryPwBytesForCompare = pwRes.value;
       }
 
       if (pw.length === 0) {
@@ -1823,9 +3488,88 @@ export function renderCreateView(session: AppSession): HTMLElement {
       }
     }
 
-    // 4. Action button state & label
+    // 5. GENV v2 Decoy & Expiration checks
+    if (protocolVersion === "v2") {
+      const primaryPolicyRes = primaryPolicyControl.buildConfig();
+      if (!primaryPolicyRes.ok) {
+        blockers.push(primaryPolicyRes.error.message);
+      }
+
+      if (decoyEnabled) {
+        const decoyEst = computeDecoyPayloadEstimate();
+        if (!decoyEst.hasPayload) {
+          blockers.push(decoyPayloadMode === "note" ? "Enter text for the decoy note." : "Select a decoy file.");
+        } else if (decoyEst.payloadError) {
+          decoyValidationWrap.appendChild(createNotice("error", "Decoy Payload Error", decoyEst.payloadError));
+          blockers.push(decoyEst.payloadError);
+        }
+
+        const dpw = decoyPwField.getValue();
+        const dpwConfirm = decoyPwConfirmField.getValue();
+        const dpwRes = validatePasswordBytes(dpw, { enforceCreateMinimum: true });
+
+        if (dpw.length === 0) {
+          blockers.push(`Enter an independent decoy password (at least ${ARGON2_BOUNDS.MIN_CREATE_PASSWORD_CODE_POINTS} characters).`);
+        } else if (!dpwRes.ok) {
+          decoyValidationWrap.appendChild(createNotice("error", "Decoy Password Invalid", dpwRes.error.message));
+          blockers.push(dpwRes.error.message);
+        } else {
+          const sameAsPrimary =
+            primaryPwBytesForCompare !== null &&
+            primaryPwBytesForCompare.byteLength === dpwRes.value.byteLength &&
+            constantTimeEqual(primaryPwBytesForCompare, dpwRes.value);
+          wipeBytes(dpwRes.value);
+
+          if (sameAsPrimary) {
+            decoyValidationWrap.appendChild(
+              createNotice(
+                "error",
+                "Identical Passwords Forbidden",
+                "The decoy password MUST be distinct from the primary encryption password.",
+              ),
+            );
+            blockers.push("Decoy password must differ from primary password.");
+          } else if (dpwConfirm.length === 0) {
+            decoyValidationWrap.appendChild(el("div", { class: "small muted" }, "Re-enter your decoy password to confirm."));
+            blockers.push("Confirm your decoy password.");
+          } else if (dpw !== dpwConfirm) {
+            decoyValidationWrap.appendChild(
+              createNotice("error", "Decoy Password Mismatch", "Confirmation decoy password does not match."),
+            );
+            blockers.push("Decoy passwords do not match.");
+          } else {
+            decoyValidationWrap.appendChild(
+              el("div", { class: "small" }, createBadge("ok", "Decoy Password Distinct & Confirmed")),
+            );
+          }
+        }
+
+        const decoyPolicyRes = decoyPolicyControl.buildConfig();
+        if (!decoyPolicyRes.ok) {
+          blockers.push(`Decoy policy: ${decoyPolicyRes.error.message}`);
+        }
+
+        if (primaryPolicyControl.isDeviceBoundSelected() || decoyPolicyControl.isDeviceBoundSelected()) {
+          decoyDeviceBoundCaveatWrap.appendChild(
+            createNotice(
+              "warn",
+              "Deniability + Device-Binding Caveat",
+              "Deleting a local DWK destroys payload recoverability, not offline password verification of the slot wrap. For post-deletion coerced-password deniability, keep hidden compartments password-portable or withhold the hidden password.",
+            ),
+          );
+        }
+      }
+    }
+
+    if (primaryPwBytesForCompare) {
+      wipeBytes(primaryPwBytesForCompare);
+    }
+
+    // 6. Action button state & label
     submitBtn.textContent =
-      outputMode === "png" ? "Encrypt & Embed in PNG" : "Encrypt & Create Envelope";
+      outputMode === "png"
+        ? `Encrypt & Embed in ${carrierOutputFormat.toUpperCase()}`
+        : "Encrypt & Create Envelope";
 
     const busy = progress.isRunning() || backupBusy;
     submitBtn.disabled = busy || blockers.length > 0;
@@ -1837,10 +3581,11 @@ export function renderCreateView(session: AppSession): HTMLElement {
     } else {
       const modeSummary =
         outputMode === "png"
-          ? `Concealed PNG (${lsbDepth}-bit LSB, ${placementMode})`
-          : "Standard .genv envelope";
+          ? `Concealed ${carrierOutputFormat.toUpperCase()} (${carrierOutputFormat === "jpeg" ? "GEJ1 DCT" : `${lsbDepth}-bit LSB`}, ${placementMode})`
+          : `Standard ${protocolVersion.toUpperCase()} .genv envelope`;
+      const decoyTag = protocolVersion === "v2" && decoyEnabled ? " + Decoy" : "";
       readinessStatus.textContent =
-        `Ready to create ${modeSummary} (~${formatBytes(est.totalBytes)}) using ${formatAeadName(aeadSuite)}.`;
+        `Ready to create ${modeSummary}${decoyTag} (~${formatBytes(est.totalBytes)}) using ${formatAeadName(aeadSuite)}.`;
     }
 
     syncBackupButtonState();
@@ -1852,6 +3597,25 @@ export function renderCreateView(session: AppSession): HTMLElement {
     notePanel.hidden = payloadMode !== "note";
 
     pngModePanel.hidden = outputMode !== "png";
+    pngEncodingWrap.hidden = carrierOutputFormat !== "png";
+    jpegEncodingWrap.hidden = carrierOutputFormat !== "jpeg";
+    lsbDepthField.hidden = carrierOutputFormat === "jpeg";
+    cropFieldsWrap.hidden = !cropEnabled;
+    profileUserMetaWrap.hidden = metadataMode !== "profile-and-user";
+    genuineRawConfirmWrap.hidden = metadataMode !== "preserve-genuine-raw";
+
+    const isV2 = protocolVersion === "v2";
+    protocolLegacyNotice.hidden = isV2;
+    decoySection.hidden = !isV2;
+    primaryPolicyControl.element.hidden = !isV2;
+    decoyBodyWrap.hidden = !isV2 || !decoyEnabled;
+    decoyNotePanel.hidden = decoyPayloadMode !== "note";
+    decoyFilePanel.hidden = decoyPayloadMode !== "file";
+
+    paddingCheckbox.disabled = isV2;
+    if (isV2) {
+      paddingCheckbox.checked = true;
+    }
 
     passwordSection.hidden = protectionMode === "recipients";
     recipientSection.hidden = protectionMode === "password";
@@ -1895,7 +3659,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
   };
 
   // =========================================================================
-  // EVENT HANDLERS
+  // FILE & CLIPBOARD EVENT HANDLERS
   // =========================================================================
 
   const handleSingleFilePicked = async (files: File[]): Promise<void> => {
@@ -1906,7 +3670,8 @@ export function renderCreateView(session: AppSession): HTMLElement {
     clearChildren(payloadEventNoticeWrap);
     clearVerifiedOutput();
 
-    if (file.size > DEFAULT_MAX_PAYLOAD_BYTES) {
+    const maxAllowed = DEFAULT_MAX_PAYLOAD_BYTES;
+    if (file.size > maxAllowed) {
       wipeSingleFile();
       singleDropzone.reset();
       renderSingleFileSummary();
@@ -1914,7 +3679,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
         createNotice(
           "error",
           "File Too Large",
-          `Selected file (${formatBytes(file.size)}) exceeds the ${formatBytes(DEFAULT_MAX_PAYLOAD_BYTES)} browser payload limit (128 MiB protocol hard ceiling).`,
+          `Selected file (${formatBytes(file.size)}) exceeds the ${formatBytes(maxAllowed)} browser payload limit.`,
         ),
       );
       syncValidationState();
@@ -1924,8 +3689,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
     const myPayloadGen = ++payloadReadGen;
     const myClearGen = clearGeneration;
     try {
-      const buf = await file.arrayBuffer();
-      const bytes = new Uint8Array(buf);
+      const bytes = await readFileAsBytes(file);
       if (myPayloadGen !== payloadReadGen || myClearGen !== clearGeneration || payloadMode !== "file") {
         wipeBytes(bytes);
         return;
@@ -1952,6 +3716,60 @@ export function renderCreateView(session: AppSession): HTMLElement {
       clearChildren(payloadEventNoticeWrap);
       payloadEventNoticeWrap.appendChild(
         createNotice("error", "File Read Failed", "Could not read the selected file locally."),
+      );
+    }
+  };
+
+  const handleDecoyFilePicked = async (files: File[]): Promise<void> => {
+    const file = files[0];
+    if (!file) return;
+
+    clearChildren(actionErrorWrap);
+    clearVerifiedOutput();
+
+    if (file.size > GENV_V2_MAX_SLOT_CAPACITY_BYTES) {
+      wipeDecoyFile();
+      decoyDropzone.reset();
+      renderDecoyFileSummary();
+      decoyValidationWrap.appendChild(
+        createNotice(
+          "error",
+          "Decoy File Too Large",
+          `Selected decoy file (${formatBytes(file.size)}) exceeds the 32 MiB GENV v2 compartment ceiling.`,
+        ),
+      );
+      syncValidationState();
+      return;
+    }
+
+    const myDecoyGen = ++decoyReadGen;
+    const myClearGen = clearGeneration;
+    try {
+      const bytes = await readFileAsBytes(file);
+      if (myDecoyGen !== decoyReadGen || myClearGen !== clearGeneration || !decoyEnabled || decoyPayloadMode !== "file") {
+        wipeBytes(bytes);
+        return;
+      }
+      if (decoyFile) {
+        session.releaseSecretBuffer(decoyFile.bytes);
+        decoyFile = null;
+      }
+      session.trackSecretBuffer(bytes);
+      const safeName = isValidEnvelopeFilename(file.name, false)
+        ? file.name
+        : sanitizeFilename(file.name, "decoy.bin");
+      decoyFile = {
+        filename: safeName,
+        mimeType: sanitizeMimeType(file.type),
+        bytes,
+      };
+      decoyDropzone.setSelectedFiles([{ name: decoyFile.filename, size: decoyFile.bytes.byteLength }]);
+      renderDecoyFileSummary();
+      syncAll();
+    } catch {
+      if (myDecoyGen !== decoyReadGen || myClearGen !== clearGeneration) return;
+      decoyValidationWrap.appendChild(
+        createNotice("error", "Decoy File Read Failed", "Could not read the selected decoy file locally."),
       );
     }
   };
@@ -2025,8 +3843,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
     const newlyLoaded: LoadedFile[] = [];
     try {
       for (const item of preparedMeta) {
-        const buf = await item.file.arrayBuffer();
-        const bytes = new Uint8Array(buf);
+        const bytes = await readFileAsBytes(item.file);
         if (myPayloadGen !== payloadReadGen || myClearGen !== clearGeneration || payloadMode !== "archive") {
           wipeBytes(bytes);
           for (const loaded of newlyLoaded) wipeBytes(loaded.bytes);
@@ -2077,12 +3894,12 @@ export function renderCreateView(session: AppSession): HTMLElement {
     clearVerifiedOutput();
     wipeCarrier();
 
-    if (file.size > APP_PNG_LIMITS.maxFileBytes) {
+    if (file.size > MAX_ANY_CARRIER_FILE_BYTES) {
       carrierDropzone.reset();
       carrierInspectError = {
         code: "RESOURCE_LIMIT",
         reason: "FILE_TOO_LARGE",
-        message: `PNG carrier (${formatBytes(file.size)}) exceeds the ${formatBytes(APP_PNG_LIMITS.maxFileBytes)} maximum file size limit.`,
+        message: `Carrier file (${formatBytes(file.size)}) exceeds the ${formatBytes(MAX_ANY_CARRIER_FILE_BYTES)} maximum carrier limit.`,
       };
       renderCarrierStatus();
       syncAll();
@@ -2098,8 +3915,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
     try {
       let rawBytes: Uint8Array;
       try {
-        const buf = await file.arrayBuffer();
-        rawBytes = new Uint8Array(buf);
+        rawBytes = await readFileAsBytes(file);
       } catch {
         if (myCarrierGen !== carrierGen || myClearGen !== clearGeneration) return;
         carrierInspecting = false;
@@ -2107,7 +3923,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
         carrierInspectError = {
           code: "MALFORMED_CARRIER",
           reason: "CARRIER_READ_FAILED",
-          message: "Could not read the selected PNG carrier file locally.",
+          message: "Could not read the selected carrier file locally.",
         };
         renderCarrierStatus();
         syncAll();
@@ -2125,19 +3941,34 @@ export function renderCreateView(session: AppSession): HTMLElement {
         return;
       }
 
+      const detectedFmt = detectCarrierFormat(rawBytes);
+      if (detectedFmt !== null && rawBytes.byteLength > formatToMaxFileBytes(detectedFmt)) {
+        wipeBytes(rawBytes);
+        carrierDropzone.reset();
+        carrierInspecting = false;
+        carrierInspectError = {
+          code: "RESOURCE_LIMIT",
+          reason: "FILE_TOO_LARGE",
+          message: `${detectedFmt.toUpperCase()} carrier (${formatBytes(rawBytes.byteLength)}) exceeds the ${formatBytes(formatToMaxFileBytes(detectedFmt))} format limit.`,
+        };
+        renderCarrierStatus();
+        syncAll();
+        return;
+      }
+
       session.trackSecretBuffer(rawBytes);
-      carrierPngBytes = rawBytes;
+      carrierBytes = rawBytes;
       const abortCtrl = new AbortController();
       carrierInspectAbort = abortCtrl;
 
-      const res = await workerClient.inspectPngCarrier(rawBytes, {
+      const res = await workerClient.inspectCarrier(rawBytes, {
         signal: abortCtrl.signal,
       });
 
       if (myCarrierGen !== carrierGen || myClearGen !== clearGeneration || abortCtrl.signal.aborted) {
-        if (carrierPngBytes === rawBytes) {
-          session.releaseSecretBuffer(carrierPngBytes);
-          carrierPngBytes = null;
+        if (carrierBytes === rawBytes) {
+          session.releaseSecretBuffer(carrierBytes);
+          carrierBytes = null;
         } else {
           wipeBytes(rawBytes);
         }
@@ -2148,8 +3979,8 @@ export function renderCreateView(session: AppSession): HTMLElement {
       carrierInspecting = false;
 
       if (!res.ok) {
-        session.releaseSecretBuffer(carrierPngBytes);
-        carrierPngBytes = null;
+        session.releaseSecretBuffer(carrierBytes);
+        carrierBytes = null;
         carrierInspection = null;
         carrierInspectError = res.error;
         renderCarrierStatus();
@@ -2159,7 +3990,22 @@ export function renderCreateView(session: AppSession): HTMLElement {
 
       carrierInspection = res.value;
       carrierInspectError = null;
+      confirmedSensitiveKeys = new Set<string>();
+      revokeCarrierPreview();
+      carrierPreviewUrl = session.createTrackedObjectUrl(rawBytes, formatToMime(res.value.format));
+
+      // Default output format to the loaded carrier's format when no profile is overriding it.
+      if (selectedProfileId === "") {
+        carrierOutputFormat = res.value.format;
+        carrierFormatSelect.value = res.value.format;
+        jpegEncodingCustomized = false;
+      }
+
+      carrierDropzone.setSelectedFiles([
+        { name: sanitizeFilename(file.name, `carrier${formatToExt(res.value.format)}`), size: rawBytes.byteLength },
+      ]);
       renderCarrierStatus();
+      renderGenuineRawSensitiveToggles();
       maybeAutoAdjustPadding("carrier-or-mode-changed");
       syncAll();
     } finally {
@@ -2252,6 +4098,33 @@ export function renderCreateView(session: AppSession): HTMLElement {
     }
   };
 
+  // --- Clipboard image paste listener (window-scoped, cleanly unsubscribed on Clear Session) ---
+  const onWindowPaste = (event: ClipboardEvent): void => {
+    if (session.getState().activeView !== "create" || outputMode !== "png") return;
+    const imgFile = extractImageFileFromClipboardEvent(event);
+    if (!imgFile) return;
+    event.preventDefault();
+    pasteCarrierStatus.textContent = `Pasted carrier image (${formatBytes(imgFile.size)}) from clipboard.`;
+    void handleCarrierPicked([imgFile]);
+  };
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("paste", onWindowPaste);
+    session.trackViewUnsubscribe(() => {
+      window.removeEventListener("paste", onWindowPaste);
+    });
+  }
+
+  pasteCarrierBtn.addEventListener("click", () => {
+    void readImageFromClipboardApi().then((res) => {
+      if ("error" in res) {
+        pasteCarrierStatus.textContent = res.error;
+        return;
+      }
+      pasteCarrierStatus.textContent = `Loaded ${res.file.name} (${formatBytes(res.file.size)}) from clipboard.`;
+      void handleCarrierPicked([res.file]);
+    });
+  });
+
   // --- Wire input & control events ---
   for (const radio of [radioPayloadFile, radioPayloadArchive, radioPayloadNote]) {
     radio.addEventListener("change", () => {
@@ -2294,6 +4167,202 @@ export function renderCreateView(session: AppSession): HTMLElement {
     });
   }
 
+  carrierFormatSelect.addEventListener("change", () => {
+    const val = carrierFormatSelect.value;
+    if (val === "png" || val === "jpeg" || val === "bmp") {
+      carrierOutputFormat = val;
+    }
+    if (selectedProfileId !== "" && !outputFilenameUserEdited) {
+      const generated = generateProfileFilename(selectedProfileId, carrierOutputFormat);
+      customOutputFilename = generated;
+      outputFilenameInput.value = generated;
+    }
+    clearVerifiedOutput();
+    maybeAutoAdjustPadding("carrier-or-mode-changed");
+    syncAll();
+  });
+
+  exportProfileSelect.addEventListener("change", () => {
+    const val = exportProfileSelect.value;
+    selectedProfileId = val === "" ? "" : (val as ProfileId);
+    if (selectedProfileId === "") {
+      populateResolutionPresetsForProfile(undefined);
+      if (!outputFilenameUserEdited) {
+        customOutputFilename = "";
+        outputFilenameInput.value = "";
+      }
+      metadataDpiInput.value = "";
+      renderProfileInfo();
+      clearVerifiedOutput();
+      syncAll();
+      return;
+    }
+
+    const profile = getCompatibilityProfile(selectedProfileId);
+    carrierOutputFormat = profile.defaultFormat;
+    carrierFormatSelect.value = profile.defaultFormat;
+
+    if (profile.defaultJpegQuality !== undefined) {
+      jpegQuality = profile.defaultJpegQuality;
+      jpegQualityInput.value = String(profile.defaultJpegQuality);
+      jpegEncodingCustomized = true;
+    }
+    if (profile.defaultJpegSubsampling !== undefined) {
+      jpegSubsampling = profile.defaultJpegSubsampling;
+      jpegSubsamplingSelect.value = profile.defaultJpegSubsampling;
+      jpegEncodingCustomized = true;
+    }
+    if (profile.defaultPngCompressionLevel !== undefined) {
+      pngCompressionLevel = profile.defaultPngCompressionLevel;
+      pngCompressionSelect.value = String(profile.defaultPngCompressionLevel);
+    }
+
+    populateResolutionPresetsForProfile(profile);
+    metadataDpiInput.value = profile.metadataPreset.dpi !== undefined ? String(profile.metadataPreset.dpi) : "";
+    metadataSrgbCheckbox.checked = profile.metadataPreset.colorSpace === "sRGB";
+    const generatedName = generateProfileFilename(profile, carrierOutputFormat);
+    customOutputFilename = generatedName;
+    outputFilenameInput.value = generatedName;
+    outputFilenameUserEdited = false;
+
+    renderProfileInfo();
+    clearVerifiedOutput();
+    maybeAutoAdjustPadding("carrier-or-mode-changed");
+    syncAll();
+  });
+
+  resolutionPresetSelect.addEventListener("change", () => {
+    const val = resolutionPresetSelect.value;
+    if (val === "") {
+      resizeWidthInput.value = "";
+      resizeHeightInput.value = "";
+    } else {
+      const [wStr, hStr] = val.split("x");
+      if (wStr && hStr) {
+        resizeWidthInput.value = wStr;
+        resizeHeightInput.value = hStr;
+      }
+    }
+    clearVerifiedOutput();
+    syncValidationState();
+  });
+
+  outputFilenameInput.addEventListener("input", () => {
+    customOutputFilename = outputFilenameInput.value;
+    outputFilenameUserEdited = customOutputFilename.trim().length > 0;
+    outputFilenamePreview.textContent = `Sanitized export filename: ${resolvePlannedCarrierFilename()}`;
+  });
+
+  resizeWidthInput.addEventListener("input", () => {
+    resolutionPresetSelect.value = "";
+    clearVerifiedOutput();
+    syncValidationState();
+  });
+  resizeHeightInput.addEventListener("input", () => {
+    resolutionPresetSelect.value = "";
+    clearVerifiedOutput();
+    syncValidationState();
+  });
+  preserveAspectCheckbox.addEventListener("change", () => {
+    preserveAspectRatio = preserveAspectCheckbox.checked;
+    clearVerifiedOutput();
+    syncValidationState();
+  });
+  cropEnabledCheckbox.addEventListener("change", () => {
+    cropEnabled = cropEnabledCheckbox.checked;
+    if (cropEnabled && carrierInspection && cropWInput.value.trim().length === 0) {
+      const orient = carrierInspection.exifOrientation ?? 1;
+      const swap = orient >= 5 && orient <= 8;
+      cropWInput.value = String(swap ? carrierInspection.height : carrierInspection.width);
+      cropHInput.value = String(swap ? carrierInspection.width : carrierInspection.height);
+    }
+    clearVerifiedOutput();
+    syncAll();
+  });
+  for (const inp of [cropXInput, cropYInput, cropWInput, cropHInput]) {
+    inp.addEventListener("input", () => {
+      clearVerifiedOutput();
+      syncValidationState();
+    });
+  }
+
+  pngCompressionSelect.addEventListener("change", () => {
+    const n = Number(pngCompressionSelect.value);
+    if (n === 0 || n === 3 || n === 6 || n === 9) {
+      pngCompressionLevel = n;
+    }
+    clearVerifiedOutput();
+  });
+
+  jpegQualityInput.addEventListener("input", () => {
+    jpegEncodingCustomized = true;
+    const n = Number(jpegQualityInput.value);
+    if (Number.isSafeInteger(n) && n >= 50 && n <= 100) {
+      jpegQuality = n;
+    }
+    clearVerifiedOutput();
+    syncValidationState();
+  });
+
+  jpegSubsamplingSelect.addEventListener("change", () => {
+    jpegEncodingCustomized = true;
+    jpegSubsampling = jpegSubsamplingSelect.value === "4:4:4" ? "4:4:4" : "4:2:0";
+    clearVerifiedOutput();
+    syncValidationState();
+  });
+
+  metadataModeSelect.addEventListener("change", () => {
+    metadataMode = metadataModeSelect.value as MetadataHandlingMode;
+    clearVerifiedOutput();
+    renderGenuineRawSensitiveToggles();
+    syncAll();
+  });
+
+  metadataDpiInput.addEventListener("input", () => {
+    clearVerifiedOutput();
+    syncValidationState();
+  });
+  metadataSrgbCheckbox.addEventListener("change", () => {
+    clearVerifiedOutput();
+    syncValidationState();
+  });
+  metadataIdentityCheckbox.addEventListener("change", () => {
+    clearVerifiedOutput();
+    syncValidationState();
+  });
+
+  metaAddBtn.addEventListener("click", () => {
+    clearChildren(metaValidationWrap);
+    if (userMetadataFields.length >= MAX_CUSTOM_METADATA_FIELDS) {
+      metaValidationWrap.appendChild(
+        createNotice("error", "Field Limit Reached", `At most ${MAX_CUSTOM_METADATA_FIELDS} custom metadata fields are allowed.`),
+      );
+      return;
+    }
+    const candidate: UserMetadataEntry = {
+      key: metaKeyInput.value,
+      value: metaValueInput.value,
+    };
+    const res = validateCustomMetadataEntry(candidate);
+    if (!res.ok) {
+      metaValidationWrap.appendChild(createErrorNotice(res.error, onHelp));
+      return;
+    }
+    const norm = res.value.key.toLowerCase();
+    if (userMetadataFields.some((f) => f.key.toLowerCase() === norm)) {
+      metaValidationWrap.appendChild(
+        createNotice("error", "Duplicate Key", `Metadata key "${res.value.key}" is already added.`),
+      );
+      return;
+    }
+    userMetadataFields.push(res.value);
+    metaKeyInput.value = "";
+    metaValueInput.value = "";
+    clearVerifiedOutput();
+    renderUserMetadataList();
+    syncValidationState();
+  });
+
   lsbDepthSelect.addEventListener("change", () => {
     lsbDepth = lsbDepthSelect.value === "2" ? 2 : 1;
     clearVerifiedOutput();
@@ -2322,6 +4391,42 @@ export function renderCreateView(session: AppSession): HTMLElement {
     placementKeyToggleBtn.textContent = reveal ? "Hide" : "Show";
   });
 
+  protocolVersionSelect.addEventListener("change", () => {
+    protocolVersion = protocolVersionSelect.value === "v1" ? "v1" : "v2";
+    if (!aeadUserSelected) {
+      aeadSuite = protocolVersion === "v2" ? "aes-256-gcm" : "xchacha20-poly1305";
+      aeadSelect.value = aeadSuite;
+    }
+    clearChildren(actionErrorWrap);
+    clearVerifiedOutput();
+    renderRecipientList();
+    maybeAutoAdjustPadding("carrier-or-mode-changed");
+    syncAll();
+  });
+
+  decoyEnabledCheckbox.addEventListener("change", () => {
+    decoyEnabled = decoyEnabledCheckbox.checked;
+    clearChildren(actionErrorWrap);
+    clearVerifiedOutput();
+    syncAll();
+  });
+
+  for (const radio of [radioDecoyNote, radioDecoyFile]) {
+    radio.addEventListener("change", () => {
+      if (!radio.checked) return;
+      decoyReadGen++;
+      decoyPayloadMode = radio.value === "decoy-file" ? "file" : "note";
+      clearVerifiedOutput();
+      syncAll();
+    });
+  }
+
+  decoyNoteTextarea.addEventListener("input", () => {
+    decoyNoteText = decoyNoteTextarea.value;
+    clearVerifiedOutput();
+    syncValidationState();
+  });
+
   for (const radio of [radioProtPassword, radioProtRecipients, radioProtCombined]) {
     radio.addEventListener("change", () => {
       if (!radio.checked) return;
@@ -2344,12 +4449,17 @@ export function renderCreateView(session: AppSession): HTMLElement {
   });
 
   aeadSelect.addEventListener("change", () => {
+    aeadUserSelected = true;
     aeadSuite = aeadSelect.value === "aes-256-gcm" ? "aes-256-gcm" : "xchacha20-poly1305";
     clearVerifiedOutput();
     syncValidationState();
   });
 
   paddingCheckbox.addEventListener("change", () => {
+    if (protocolVersion === "v2") {
+      paddingCheckbox.checked = true;
+      return;
+    }
     usePadding = paddingCheckbox.checked;
     paddingAutoNoticeText = null;
     clearVerifiedOutput();
@@ -2502,10 +4612,11 @@ export function renderCreateView(session: AppSession): HTMLElement {
   };
 
   // =========================================================================
-  // MAIN SEAL + VERIFY (+ OPTIONAL PNG EMBED) WORKFLOW
+  // REQUEST BUILDERS (GENV v1 & GENV v2 DENIABLE)
   // =========================================================================
-  const buildSealRequest = (): Result<SealRequest> => {
+  const buildV1SealRequest = (): Result<{ readonly req: SealRequest; readonly ownedBuffers: Uint8Array[] }> => {
     const recipients: RecipientSpec[] = [];
+    const ownedBuffers: Uint8Array[] = [];
     const activePreset: Argon2Preset = session.getState().advancedMode ? argon2Preset : "standard";
 
     if (protectionMode === "password" || protectionMode === "combined") {
@@ -2548,23 +4659,22 @@ export function renderCreateView(session: AppSession): HTMLElement {
       if (!singleFile) {
         return {
           ok: false,
-          error: {
-            code: "MALFORMED_PAYLOAD",
-            reason: "MISSING_FILE",
-            message: "Select a file to encrypt first.",
-          },
+          error: { code: "MALFORMED_PAYLOAD", reason: "MISSING_FILE", message: "Select a file to encrypt first." },
         };
       }
       return {
         ok: true,
         value: {
-          kind: "file",
-          payload: singleFile.bytes,
-          filename: singleFile.filename,
-          mimeType: singleFile.mimeType,
-          aead: aeadSuite,
-          padding: usePadding,
-          recipients,
+          req: {
+            kind: "file",
+            payload: singleFile.bytes,
+            filename: singleFile.filename,
+            mimeType: singleFile.mimeType,
+            aead: aeadSuite,
+            padding: usePadding,
+            recipients,
+          },
+          ownedBuffers,
         },
       };
     }
@@ -2573,11 +4683,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
       if (archiveFiles.length === 0) {
         return {
           ok: false,
-          error: {
-            code: "MALFORMED_PAYLOAD",
-            reason: "EMPTY_ARCHIVE",
-            message: "Add at least one file to the multi-file archive.",
-          },
+          error: { code: "MALFORMED_PAYLOAD", reason: "EMPTY_ARCHIVE", message: "Add at least one file to the archive." },
         };
       }
       const entries: ArchiveFileEntry[] = archiveFiles.map((f) => ({
@@ -2588,39 +4694,350 @@ export function renderCreateView(session: AppSession): HTMLElement {
       return {
         ok: true,
         value: {
-          kind: "archive",
-          archiveEntries: entries,
-          aead: aeadSuite,
-          padding: usePadding,
-          recipients,
+          req: {
+            kind: "archive",
+            archiveEntries: entries,
+            aead: aeadSuite,
+            padding: usePadding,
+            recipients,
+          },
+          ownedBuffers,
         },
       };
     }
 
-    // Encrypted note
     const noteBytes = encodeUtf8Strict(noteText);
     if (noteBytes === null || noteBytes.byteLength === 0) {
       return {
         ok: false,
-        error: {
-          code: "MALFORMED_PAYLOAD",
-          reason: "INVALID_NOTE_UTF8",
-          message: "Enter a non-empty valid UTF-8 note.",
-        },
+        error: { code: "MALFORMED_PAYLOAD", reason: "INVALID_NOTE_UTF8", message: "Enter a non-empty valid UTF-8 note." },
       };
     }
+    ownedBuffers.push(noteBytes);
     return {
       ok: true,
       value: {
+        req: {
+          kind: "note",
+          payload: noteBytes,
+          filename: "note.txt",
+          mimeType: "text/plain",
+          aead: aeadSuite,
+          padding: usePadding,
+          recipients,
+        },
+        ownedBuffers,
+      },
+    };
+  };
+
+  const buildV2DeniableRequest = (): Result<{ readonly req: SealDeniableRequest; readonly ownedBuffers: Uint8Array[] }> => {
+    const ownedBuffers: Uint8Array[] = [];
+    const activePreset: Argon2Preset = session.getState().advancedMode ? argon2Preset : "standard";
+    const nowMs = Date.now();
+
+    let primaryPw: string | undefined;
+    let primaryPwBytes: Uint8Array | null = null;
+    if (protectionMode === "password" || protectionMode === "combined") {
+      const pw = pwField.getValue();
+      const pwConfirm = pwConfirmField.getValue();
+      const pwRes = validatePasswordBytes(pw, { enforceCreateMinimum: true });
+      if (!pwRes.ok) return pwRes;
+      primaryPwBytes = pwRes.value;
+      if (pw !== pwConfirm) {
+        wipeBytes(primaryPwBytes);
+        return {
+          ok: false,
+          error: {
+            code: "INVALID_KEY",
+            reason: "PASSWORD_MISMATCH",
+            message: "Confirmation password does not match encryption password.",
+          },
+        };
+      }
+      primaryPw = pw;
+    }
+
+    let primaryPubKeys: Uint8Array[] | undefined;
+    if (protectionMode === "recipients" || protectionMode === "combined") {
+      if (addedRecipients.length === 0 || addedRecipients.length > GENV_V2_MAX_HPKE_SLOTS_PER_COMPARTMENT) {
+        wipeBytes(primaryPwBytes ?? undefined);
+        return {
+          ok: false,
+          error: {
+            code: "INVALID_KEY",
+            reason: "INVALID_RECIPIENT_COUNT",
+            message: `GENV v2 supports between 1 and ${GENV_V2_MAX_HPKE_SLOTS_PER_COMPARTMENT} recipient public keys.`,
+          },
+        };
+      }
+      primaryPubKeys = addedRecipients.map((r) => r.publicKey);
+    }
+
+    const primaryPolicyRes = primaryPolicyControl.buildConfig(nowMs);
+    if (!primaryPolicyRes.ok) {
+      wipeBytes(primaryPwBytes ?? undefined);
+      return primaryPolicyRes;
+    }
+
+    let primaryComp: DeniableCompartmentRequest;
+    if (payloadMode === "file") {
+      if (!singleFile) {
+        wipeBytes(primaryPwBytes ?? undefined);
+        return {
+          ok: false,
+          error: { code: "MALFORMED_PAYLOAD", reason: "MISSING_FILE", message: "Select a file to encrypt first." },
+        };
+      }
+      primaryComp = {
+        kind: "file",
+        payload: singleFile.bytes,
+        filename: singleFile.filename,
+        mimeType: singleFile.mimeType,
+        ...(primaryPw !== undefined ? { password: primaryPw } : {}),
+        ...(primaryPubKeys !== undefined ? { x25519PublicKeys: primaryPubKeys } : {}),
+        ...(primaryPolicyRes.value !== undefined ? { policy: primaryPolicyRes.value } : {}),
+      };
+    } else if (payloadMode === "archive") {
+      if (archiveFiles.length === 0) {
+        wipeBytes(primaryPwBytes ?? undefined);
+        return {
+          ok: false,
+          error: { code: "MALFORMED_PAYLOAD", reason: "EMPTY_ARCHIVE", message: "Add at least one file to the archive." },
+        };
+      }
+      primaryComp = {
+        kind: "archive",
+        archiveEntries: archiveFiles.map((f) => ({
+          filename: f.filename,
+          mimeType: f.mimeType,
+          bytes: f.bytes,
+        })),
+        ...(primaryPw !== undefined ? { password: primaryPw } : {}),
+        ...(primaryPubKeys !== undefined ? { x25519PublicKeys: primaryPubKeys } : {}),
+        ...(primaryPolicyRes.value !== undefined ? { policy: primaryPolicyRes.value } : {}),
+      };
+    } else {
+      const noteBytes = encodeUtf8Strict(noteText);
+      if (noteBytes === null || noteBytes.byteLength === 0) {
+        wipeBytes(primaryPwBytes ?? undefined);
+        return {
+          ok: false,
+          error: { code: "MALFORMED_PAYLOAD", reason: "INVALID_NOTE_UTF8", message: "Enter a non-empty valid UTF-8 note." },
+        };
+      }
+      ownedBuffers.push(noteBytes);
+      primaryComp = {
         kind: "note",
         payload: noteBytes,
         filename: "note.txt",
         mimeType: "text/plain",
-        aead: aeadSuite,
-        padding: usePadding,
-        recipients,
+        ...(primaryPw !== undefined ? { password: primaryPw } : {}),
+        ...(primaryPubKeys !== undefined ? { x25519PublicKeys: primaryPubKeys } : {}),
+        ...(primaryPolicyRes.value !== undefined ? { policy: primaryPolicyRes.value } : {}),
+      };
+    }
+
+    let decoyComp: DeniableCompartmentRequest | undefined;
+    if (decoyEnabled) {
+      const dpw = decoyPwField.getValue();
+      const dpwConfirm = decoyPwConfirmField.getValue();
+      const dpwRes = validatePasswordBytes(dpw, { enforceCreateMinimum: true });
+      if (!dpwRes.ok) {
+        wipeBytes(primaryPwBytes ?? undefined);
+        for (const b of ownedBuffers) wipeBytes(b);
+        return dpwRes;
+      }
+      const samePw =
+        primaryPwBytes !== null &&
+        primaryPwBytes.byteLength === dpwRes.value.byteLength &&
+        constantTimeEqual(primaryPwBytes, dpwRes.value);
+      wipeBytes(dpwRes.value);
+      if (samePw) {
+        wipeBytes(primaryPwBytes ?? undefined);
+        for (const b of ownedBuffers) wipeBytes(b);
+        return {
+          ok: false,
+          error: {
+            code: "INVALID_KEY",
+            reason: "IDENTICAL_COMPARTMENT_PASSWORDS",
+            message: "Primary and decoy passwords must be distinct.",
+          },
+        };
+      }
+      if (dpw !== dpwConfirm) {
+        wipeBytes(primaryPwBytes ?? undefined);
+        for (const b of ownedBuffers) wipeBytes(b);
+        return {
+          ok: false,
+          error: {
+            code: "INVALID_KEY",
+            reason: "PASSWORD_MISMATCH",
+            message: "Confirmation decoy password does not match.",
+          },
+        };
+      }
+
+      const decoyPolicyRes = decoyPolicyControl.buildConfig(nowMs);
+      if (!decoyPolicyRes.ok) {
+        wipeBytes(primaryPwBytes ?? undefined);
+        for (const b of ownedBuffers) wipeBytes(b);
+        return decoyPolicyRes;
+      }
+
+      if (decoyPayloadMode === "file") {
+        if (!decoyFile) {
+          wipeBytes(primaryPwBytes ?? undefined);
+          for (const b of ownedBuffers) wipeBytes(b);
+          return {
+            ok: false,
+            error: { code: "MALFORMED_PAYLOAD", reason: "MISSING_FILE", message: "Select a decoy file first." },
+          };
+        }
+        decoyComp = {
+          kind: "file",
+          payload: decoyFile.bytes,
+          filename: decoyFile.filename,
+          mimeType: decoyFile.mimeType,
+          password: dpw,
+          ...(decoyPolicyRes.value !== undefined ? { policy: decoyPolicyRes.value } : {}),
+        };
+      } else {
+        const dNoteBytes = encodeUtf8Strict(decoyNoteText);
+        if (dNoteBytes === null || dNoteBytes.byteLength === 0) {
+          wipeBytes(primaryPwBytes ?? undefined);
+          for (const b of ownedBuffers) wipeBytes(b);
+          return {
+            ok: false,
+            error: { code: "MALFORMED_PAYLOAD", reason: "INVALID_NOTE_UTF8", message: "Enter a non-empty valid UTF-8 decoy note." },
+          };
+        }
+        ownedBuffers.push(dNoteBytes);
+        decoyComp = {
+          kind: "note",
+          payload: dNoteBytes,
+          filename: "note.txt",
+          mimeType: "text/plain",
+          password: dpw,
+          ...(decoyPolicyRes.value !== undefined ? { policy: decoyPolicyRes.value } : {}),
+        };
+      }
+    }
+
+    wipeBytes(primaryPwBytes ?? undefined);
+
+    return {
+      ok: true,
+      value: {
+        req: {
+          primary: primaryComp,
+          ...(decoyComp !== undefined ? { decoy: decoyComp } : {}),
+          aead: aeadSuite,
+          kdfPreset: activePreset,
+          nowMs,
+        },
+        ownedBuffers,
       },
     };
+  };
+
+  // --- Local Policy Registration (fail-closed, zero storage writes when never/timestamp-only) ---
+  const commitSealedPolicies = (
+    sealed: SealedDeniableEnvelope,
+  ): Result<RegisteredPolicySummary | null> => {
+    const registeredIds: string[] = [];
+    const registeredDeviceIds: string[] = [];
+    let persistentDeviceKeys = 0;
+    let sessionOnlyKeys = 0;
+    let portableLedgers = 0;
+
+    const rollback = (): void => {
+      for (const id of registeredDeviceIds) {
+        session.policyManager.deleteDeviceKey(id);
+      }
+    };
+
+    try {
+      // 1. Register every device-bound (persistent or session-only) compartment DWK
+      for (const reg of sealed.deviceKeyRegistrations) {
+        const res = session.policyManager.registerSealedPolicy({
+          policyIdHex: reg.policyIdHex,
+          deviceKey: reg.deviceKey,
+          expiresAtMs: reg.expiresAtMs,
+          maxExtractions: reg.maxExtractions,
+          isDeviceBound: true,
+          expireOnSessionEnd: reg.expireOnSessionEnd,
+        });
+        if (!res.ok) {
+          rollback();
+          return res;
+        }
+        registeredIds.push(reg.policyIdHex);
+        registeredDeviceIds.push(reg.policyIdHex);
+        if (reg.expireOnSessionEnd) sessionOnlyKeys++;
+        else persistentDeviceKeys++;
+      }
+
+      // 2. Register any portable policy with maxExtractions > 0 (zero storage access for never/timestamp-only!)
+      const deviceBoundIdSet = new Set(sealed.deviceKeyRegistrations.map((r) => r.policyIdHex));
+      for (const pol of sealed.createdPolicies as readonly AuthenticatedEnvelopePolicy[]) {
+        if (pol.isDeviceBound || deviceBoundIdSet.has(pol.policyIdHex)) continue;
+        if (pol.maxExtractions <= 0) continue;
+        const res = session.policyManager.registerSealedPolicy({
+          policyIdHex: pol.policyIdHex,
+          expiresAtMs: pol.expiresAtMs,
+          maxExtractions: pol.maxExtractions,
+          isDeviceBound: false,
+          expireOnSessionEnd: false,
+        });
+        if (!res.ok) {
+          rollback();
+          return res;
+        }
+        registeredIds.push(pol.policyIdHex);
+        portableLedgers++;
+      }
+
+      if (registeredIds.length === 0) {
+        return { ok: true, value: null };
+      }
+
+      return {
+        ok: true,
+        value: {
+          count: registeredIds.length,
+          persistentDeviceKeys,
+          sessionOnlyKeys,
+          portableLedgers,
+          policyIds: registeredIds,
+        },
+      };
+    } finally {
+      for (const reg of sealed.deviceKeyRegistrations) {
+        wipeBytes(reg.deviceKey);
+      }
+    }
+  };
+
+  // =========================================================================
+  // VERIFIED OUTPUT RESULT RENDERING
+  // =========================================================================
+  const renderPolicyRegistrationRow = (summary: RegisteredPolicySummary | null): HTMLTableRowElement | null => {
+    if (!summary) return null;
+    const parts: string[] = [];
+    if (summary.persistentDeviceKeys > 0) {
+      parts.push(`${summary.persistentDeviceKeys} persistent local DWK${summary.persistentDeviceKeys === 1 ? "" : "s"}`);
+    }
+    if (summary.sessionOnlyKeys > 0) {
+      parts.push(`${summary.sessionOnlyKeys} session-only RAM key${summary.sessionOnlyKeys === 1 ? "" : "s"}`);
+    }
+    if (summary.portableLedgers > 0) {
+      parts.push(`${summary.portableLedgers} local extraction ledger${summary.portableLedgers === 1 ? "" : "s"}`);
+    }
+    return buildKvRow(
+      "Local Policy State",
+      `${parts.join(", ")} (Policy ID: ${summary.policyIds.map((id) => id.slice(0, 12) + "…").join(", ")})`,
+    );
   };
 
   const renderVerifiedResult = (): void => {
@@ -2638,9 +5055,21 @@ export function renderCreateView(session: AppSession): HTMLElement {
       { class: "row" },
       createBadge(
         "ok",
-        output.kind === "png" ? "Verified Local Round-Trip" : "Structurally Verified (GENV v1)",
+        output.kind === "carrier"
+          ? "Verified Local Round-Trip"
+          : `Structurally Verified (GENV v${output.inspection.version})`,
       ),
-      createBadge("info", output.kind === "png" ? "GES1 PNG Carrier" : "GENV v1 Envelope"),
+      createBadge(
+        "info",
+        output.kind === "carrier"
+          ? `${output.format.toUpperCase()} (${output.format === "jpeg" ? "GEJ1" : "GES1"}) Carrier`
+          : output.inspection.version === 2
+            ? "GENV v2 Deniable"
+            : "GENV v1 Envelope",
+      ),
+      output.kind === "carrier"
+        ? createBadge("info", `GENV v${output.envelopeVersion}`)
+        : null,
     );
 
     const card = el("div", { class: "card stack" }, badgesRow);
@@ -2657,7 +5086,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
       }
       if (insp.recipientKeySlotCount > 0) {
         slotDescParts.push(
-          `${insp.recipientKeySlotCount} X25519 HPKE recipient slot${insp.recipientKeySlotCount === 1 ? "" : "s"}`,
+          `${insp.recipientKeySlotCount} X25519 HPKE slot${insp.recipientKeySlotCount === 1 ? "" : "s"}${insp.version === 2 ? "/compartment" : ""}`,
         );
       }
 
@@ -2665,32 +5094,30 @@ export function renderCreateView(session: AppSession): HTMLElement {
         createNotice(
           "ok",
           "Envelope Created & Structurally Verified Locally",
-          "The sealed GENV v1 container passed full local framing verification in the Web Worker and is ready for explicit download.",
+          `The sealed GENV v${insp.version} container passed full local framing verification in the Web Worker and is ready for explicit download.`,
         ),
       );
 
-      card.appendChild(
-        el(
-          "table",
-          { class: "kv-table" },
-          el(
-            "tbody",
-            undefined,
-            buildKvRow("Format Version", `GENV v${insp.version}`),
-            buildKvRow("AEAD Cipher Suite", formatAeadName(insp.aead)),
-            buildKvRow("Protection Slots", slotDescParts.join(" + ")),
-            buildKvRow("Size-Bucket Padding", insp.padded ? "Enabled (CSPRNG)" : "Disabled"),
-            buildKvRow(
-              "Authenticated Chunks",
-              `${insp.chunkCount} chunk${insp.chunkCount === 1 ? "" : "s"} (${formatBytes(insp.chunkSizeBytes)} chunk size)`,
-            ),
-            buildKvRow(
-              "Total Output Size",
-              `${formatBytes(output.bytes.byteLength)} (${output.bytes.byteLength.toLocaleString()} B)`,
-            ),
-          ),
+      const policyRow = renderPolicyRegistrationRow(output.policySummary);
+      const rows: (HTMLTableRowElement | null)[] = [
+        buildKvRow("Format Version", `GENV v${insp.version}${insp.deniableFormat ? " (Fixed 2-Compartment)" : ""}`),
+        buildKvRow("AEAD Cipher Suite", formatAeadName(insp.aead)),
+        buildKvRow("Protection Slots", slotDescParts.join(" + ")),
+        insp.slotCapacityBytes !== undefined
+          ? buildKvRow("Compartment Bucket", `${formatBytes(insp.slotCapacityBytes)} per compartment (CSPRNG padded)`)
+          : buildKvRow("Size-Bucket Padding", insp.padded ? "Enabled (CSPRNG)" : "Disabled"),
+        buildKvRow(
+          "Authenticated Chunks",
+          `${insp.chunkCount} chunk${insp.chunkCount === 1 ? "" : "s"}${insp.version === 2 ? "/compartment" : ""} (${formatBytes(insp.chunkSizeBytes)} chunk size)`,
         ),
-      );
+        policyRow,
+        buildKvRow(
+          "Total Output Size",
+          `${formatBytes(output.bytes.byteLength)} (${output.bytes.byteLength.toLocaleString()} B)`,
+        ),
+      ];
+
+      card.appendChild(el("table", { class: "kv-table" }, el("tbody", undefined, ...rows)));
 
       // Optional local SVG QR export toggle for compact .genv outputs
       const compactB64 = bytesToBase64Url(output.bytes);
@@ -2736,26 +5163,32 @@ export function renderCreateView(session: AppSession): HTMLElement {
           el(
             "p",
             { class: "small muted" },
-            `Envelope is ${output.bytes.byteLength} B (${compactB64.length} base64url chars, above the ${MAX_QR_CHAR_LENGTH}-byte local QR capacity). Download the .genv file below.`,
+            `Envelope is ${output.bytes.byteLength} B (${compactB64.length} base64url chars, above the ${MAX_QR_CHAR_LENGTH}-char local QR capacity). Download the .genv file below.`,
           ),
         );
       }
     } else {
       const res = output.embedResult;
-      const psnrText = Number.isFinite(res.psnrDb)
-        ? `${res.psnrDb.toFixed(2)} dB`
-        : "∞ dB (no channel values altered)";
-      const strippedText =
-        res.strippedChunks.length > 0
-          ? res.strippedChunks.join(", ")
-          : "None (source PNG had no ancillary chunks)";
+      const fmtUpper = output.format.toUpperCase();
+      const qualityLabel =
+        res.qualityMetric.kind === "psnr-db" ? "PSNR (Visual Fidelity)" : "Modified DCT Coefficients";
+      const qualityValue =
+        res.qualityMetric.kind === "psnr-db"
+          ? Number.isFinite(res.qualityMetric.value)
+            ? `${res.qualityMetric.value.toFixed(2)} dB`
+            : "∞ dB (no channel values altered)"
+          : `${res.qualityMetric.value.toLocaleString()} luminance AC coefficients`;
+
+      if (output.profileWarning) {
+        card.appendChild(createNotice("warn", "Platform Recompression Warning", output.profileWarning));
+      }
 
       card.appendChild(
         createNotice("warn", "Do Not Send Through Recompressing Platforms", [
           el(
             "p",
             undefined,
-            "Share this PNG only as an unmodified file/document attachment (e.g., email attachment, archive, USB, or lossless file transfer). Messaging apps, social media, resizing, or JPEG/WebP conversion will destroy the hidden envelope.",
+            `Share this ${fmtUpper} only as an unmodified file/document attachment (e.g., email attachment, archive, USB, or lossless file transfer). Messaging apps, social media, resizing, or format re-saving will destroy the hidden envelope.`,
           ),
           el(
             "div",
@@ -2775,63 +5208,62 @@ export function renderCreateView(session: AppSession): HTMLElement {
             el(
               "figure",
               { class: "stack" },
-              el("figcaption", { class: "small muted" }, "Original Carrier PNG"),
+              el("figcaption", { class: "small muted" }, "Original Source Carrier"),
               el("img", {
                 class: "preview-img",
                 src: originalPreviewUrl,
-                alt: "Original PNG carrier preview",
+                alt: "Original source carrier preview",
               }),
             ),
             el(
               "figure",
               { class: "stack" },
-              el("figcaption", { class: "small muted" }, "Concealed Output PNG (Metadata Stripped)"),
+              el("figcaption", { class: "small muted" }, `Concealed Output ${fmtUpper}`),
               el("img", {
                 class: "preview-img",
                 src: outputPreviewUrl,
-                alt: "Concealed output PNG preview",
+                alt: `Concealed output ${fmtUpper} preview`,
               }),
             ),
           ),
         );
       }
 
-      card.appendChild(
-        el(
-          "table",
-          { class: "kv-table" },
-          el(
-            "tbody",
-            undefined,
-            buildKvRow("Local Round-Trip Verification", "Passed (re-decoded, extracted, and byte-compared)"),
-            buildKvRow(
-              "Dimensions & Eligible Pixels",
-              `${res.width} × ${res.height} px (${res.eligiblePixels.toLocaleString()} opaque pixels)`,
-            ),
-            buildKvRow("PSNR (Visual Fidelity)", psnrText),
-            buildKvRow(
-              "Capacity Utilization",
-              `${res.utilizationPercent.toFixed(2)}% (${formatBytes(res.capacityUsedBytes)} / ${formatBytes(res.capacityMaxBytes)})`,
-            ),
-            buildKvRow(
-              "Modified RGB Channels",
-              `${res.modifiedChannels.toLocaleString()} / ${res.totalEligibleChannels.toLocaleString()}`,
-            ),
-            buildKvRow(
-              "Stego Settings",
-              `${output.lsbDepth}-bit LSB • ${output.placement === "keyed" ? "Keyed placement (placement key required to open)" : "Standard placement"}`,
-            ),
-            buildKvRow("Stripped Ancillary Chunks", strippedText),
-            buildKvRow(
-              "Output PNG File Size",
-              `${formatBytes(output.bytes.byteLength)} (${output.bytes.byteLength.toLocaleString()} B)`,
-            ),
-          ),
+      const policyRow = renderPolicyRegistrationRow(output.policySummary);
+      const stegoSummary =
+        output.format === "jpeg"
+          ? `GEJ1 1-bit Y-AC DCT • ${output.placement === "keyed" ? "Keyed placement (placement key required to open)" : "Standard placement"}`
+          : `GES1 ${output.lsbDepth}-bit RGB LSB • ${output.placement === "keyed" ? "Keyed placement (placement key required to open)" : "Standard placement"}`;
+
+      const rows: (HTMLTableRowElement | null)[] = [
+        buildKvRow("Local Round-Trip Verification", "Passed (re-decoded, extracted, and constant-time verified)"),
+        buildKvRow("Output Format & Dimensions", `${fmtUpper} • ${res.width} × ${res.height} px`),
+        buildKvRow(qualityLabel, qualityValue),
+        buildKvRow(
+          "Capacity Utilization",
+          `${res.utilizationPercent.toFixed(2)}% (${formatBytes(res.embeddedBytes)} / ${formatBytes(res.maxCapacityBytes)})`,
         ),
+        buildKvRow("Stego Settings", stegoSummary),
+        policyRow,
+        buildKvRow(
+          `Output ${fmtUpper} File Size`,
+          `${formatBytes(output.bytes.byteLength)} (${output.bytes.byteLength.toLocaleString()} B)`,
+        ),
+      ];
+
+      card.appendChild(el("table", { class: "kv-table" }, el("tbody", undefined, ...rows)));
+
+      // Post-embed Metadata Inspector showing verified output metadata diff & warnings
+      card.appendChild(
+        renderMetadataInspector(res.metadataDiff, res.metadataWarnings, {
+          title: "Verified Output Metadata Diff",
+          subtitle: `Exact field-level metadata audit applied to the exported ${fmtUpper} file.`,
+          disclosureNotice: NON_FABRICATION_NOTICE,
+        }),
       );
     }
 
-    // Explicit neutral filename & confirmation-gated download
+    // Explicit sanitized filename & confirmation-gated download
     const filenameInput = el("input", {
       id: "create-download-filename",
       type: "text",
@@ -2847,10 +5279,13 @@ export function renderCreateView(session: AppSession): HTMLElement {
     );
 
     const resolveDownloadName = (): string => {
+      if (output.kind === "carrier") {
+        const profId: ProfileId = selectedProfileId !== "" ? selectedProfileId : "custom";
+        return generateProfileFilename(profId, output.format, filenameInput.value.trim() || output.defaultFilename);
+      }
       const sanitized = sanitizeFilename(filenameInput.value, output.defaultFilename);
-      const expectedExt = output.kind === "png" ? ".png" : ".genv";
-      if (!sanitized.toLowerCase().endsWith(expectedExt)) {
-        return sanitizeFilename(`${sanitized}${expectedExt}`, output.defaultFilename);
+      if (!sanitized.toLowerCase().endsWith(".genv")) {
+        return sanitizeFilename(`${sanitized}.genv`, output.defaultFilename);
       }
       return sanitized;
     };
@@ -2872,11 +5307,11 @@ export function renderCreateView(session: AppSession): HTMLElement {
         const details: string[] = [
           `Filename: ${safeName}`,
           `File Size: ${formatBytes(output.bytes.byteLength)} (${output.bytes.byteLength.toLocaleString()} B)`,
-          "Recovery Notice: GhostEnvelope cannot recover lost passwords, private keys, or placement keys.",
+          "Recovery Notice: GhostEnvelope cannot recover lost passwords, private keys, deleted local device keys, or placement keys.",
         ];
-        if (output.kind === "png") {
+        if (output.kind === "carrier") {
           details.push(
-            "Carrier Notice: Share as an unmodified file — recompression or resizing destroys embedded data.",
+            "Carrier Notice: Share as an unmodified file/document — recompression or resizing destroys embedded data.",
           );
         }
 
@@ -2890,7 +5325,8 @@ export function renderCreateView(session: AppSession): HTMLElement {
 
         if (!confirmed || verifiedOutput !== output) return;
 
-        const mime = output.kind === "png" ? "image/png" : "application/octet-stream";
+        const mime =
+          output.kind === "carrier" ? formatToMime(output.format) : "application/octet-stream";
         triggerLocalDownload(output.bytes, safeName, mime, session);
       })();
     });
@@ -2899,7 +5335,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
       el(
         "div",
         { class: "field" },
-        el("label", { for: "create-download-filename" }, "Download Filename (Neutral Default)"),
+        el("label", { for: "create-download-filename" }, "Download Filename (Sanitized)"),
         filenameInput,
         sanitizedPreview,
       ),
@@ -2909,101 +5345,216 @@ export function renderCreateView(session: AppSession): HTMLElement {
     resultWrap.appendChild(card);
   };
 
+  // =========================================================================
+  // MAIN SEAL + VERIFY (+ OPTIONAL MULTI-CARRIER EMBED) + POLICY COMMIT
+  // =========================================================================
   const handleCreateEnvelope = async (): Promise<void> => {
     if (progress.isRunning() || backupBusy) return;
     clearChildren(actionErrorWrap);
     clearVerifiedOutput();
 
-    const reqRes = buildSealRequest();
-    if (!reqRes.ok) {
-      actionErrorWrap.appendChild(createErrorNotice(reqRes.error, onHelp));
-      return;
-    }
-
-    const sealReq = reqRes.value;
-    const ownsNoteBuffer = payloadMode === "note" && sealReq.payload !== undefined;
+    const targetProtocol = protocolVersion;
     const targetOutputMode = outputMode;
+    const targetCarrierFormat = carrierOutputFormat;
     const targetLsbDepth = lsbDepth;
     const targetPlacement = placementMode;
     const targetPlacementKey = placementMode === "keyed" ? placementKeyInput.value : undefined;
+    const targetDecoyIncluded = targetProtocol === "v2" && decoyEnabled;
+    const targetProfileWarning =
+      selectedProfileId !== "" ? getCompatibilityProfile(selectedProfileId).uiWarning : undefined;
+    const targetDefaultCarrierFilename = resolvePlannedCarrierFilename();
 
-    if (targetOutputMode === "png" && (!carrierPngBytes || !carrierInspection)) {
-      if (ownsNoteBuffer) wipeBytes(sealReq.payload);
-      actionErrorWrap.appendChild(
-        createNotice("error", "PNG Carrier Required", "Select a valid lossless PNG carrier image first."),
-      );
-      return;
+    // Pre-validate carrier options before paying Argon2id cost
+    let carrierExportOpts: CarrierExportOptions | undefined;
+    if (targetOutputMode === "png") {
+      if (!carrierBytes || !carrierInspection) {
+        actionErrorWrap.appendChild(
+          createNotice("error", "Carrier Required", "Select or paste a valid PNG, JPEG, or BMP carrier image first."),
+        );
+        return;
+      }
+      const txRes = resolvePreEmbedTransform();
+      if (!txRes.ok) {
+        actionErrorWrap.appendChild(createErrorNotice(txRes.error, onHelp));
+        return;
+      }
+      const metaPlanRes = buildMetadataExportPlan();
+      if (!metaPlanRes.ok) {
+        actionErrorWrap.appendChild(createErrorNotice(metaPlanRes.error, onHelp));
+        return;
+      }
+      if (targetCarrierFormat === "jpeg") {
+        const parsedQ = Number(jpegQualityInput.value);
+        if (!Number.isSafeInteger(parsedQ) || parsedQ < 50 || parsedQ > 100) {
+          actionErrorWrap.appendChild(
+            createNotice("error", "Invalid JPEG Quality", "JPEG quality must be an integer between 50 and 100."),
+          );
+          return;
+        }
+        jpegQuality = parsedQ;
+      }
+      const includeJpegParams =
+        targetCarrierFormat === "jpeg" &&
+        (carrierInspection.format !== "jpeg" || txRes.value.hasCropOrResize || jpegEncodingCustomized);
+
+      carrierExportOpts = {
+        format: targetCarrierFormat,
+        ...(targetCarrierFormat !== "jpeg" ? { lsbDepth: targetLsbDepth } : {}),
+        ...(targetPlacement === "keyed" ? { placementKey: targetPlacementKey } : {}),
+        ...(targetCarrierFormat === "png" ? { pngCompressionLevel } : {}),
+        ...(includeJpegParams ? { jpegQuality, jpegSubsampling } : {}),
+        ...(txRes.value.transform !== undefined ? { transform: txRes.value.transform } : {}),
+        metadataPlan: metaPlanRes.value,
+      };
+    }
+
+    const ownedNoteBuffers: Uint8Array[] = [];
+    let v1Req: SealRequest | undefined;
+    let v2Req: SealDeniableRequest | undefined;
+
+    if (targetProtocol === "v2") {
+      const reqRes = buildV2DeniableRequest();
+      if (!reqRes.ok) {
+        actionErrorWrap.appendChild(createErrorNotice(reqRes.error, onHelp));
+        return;
+      }
+      v2Req = reqRes.value.req;
+      ownedNoteBuffers.push(...reqRes.value.ownedBuffers);
+    } else {
+      const reqRes = buildV1SealRequest();
+      if (!reqRes.ok) {
+        actionErrorWrap.appendChild(createErrorNotice(reqRes.error, onHelp));
+        return;
+      }
+      v1Req = reqRes.value.req;
+      ownedNoteBuffers.push(...reqRes.value.ownedBuffers);
     }
 
     const myClearGen = clearGeneration;
     const myPayloadGen = payloadReadGen;
+    const myDecoyGen = decoyReadGen;
     const myCarrierGen = carrierGen;
     const isStale = (): boolean =>
       myClearGen !== clearGeneration ||
       myPayloadGen !== payloadReadGen ||
+      (targetDecoyIncluded && myDecoyGen !== decoyReadGen) ||
       (targetOutputMode === "png" && myCarrierGen !== carrierGen);
 
     const signal = progress.start(
       targetOutputMode === "png"
-        ? "Step 1/2 — Encrypting payload locally..."
-        : "Encrypting payload locally...",
+        ? `Step 1/2 — Encrypting ${targetProtocol.toUpperCase()} payload locally...`
+        : `Encrypting ${targetProtocol.toUpperCase()} payload locally...`,
     );
     syncValidationState();
 
     let sealedBytes: Uint8Array | undefined;
+    let sealedDeniableResult: SealedDeniableEnvelope | undefined;
+
+    const wipePendingDeviceKeys = (): void => {
+      if (!sealedDeniableResult) return;
+      for (const reg of sealedDeniableResult.deviceKeyRegistrations) {
+        wipeBytes(reg.deviceKey);
+      }
+    };
+
     try {
-      // Step 1: Seal GENV v1 envelope in dedicated crypto Web Worker.
-      const sealRes = await workerClient.sealEnvelope(sealReq, {
-        signal,
-        onProgress: (pct, stage) => {
-          if (targetOutputMode === "png") {
-            progress.update(Math.round(pct * 0.55), friendlySealStage(stage, "Step 1/2 — "));
-          } else {
-            progress.update(Math.round(pct * 0.9), friendlySealStage(stage, ""));
+      // Step 1: Seal envelope in dedicated crypto Web Worker
+      if (targetProtocol === "v2" && v2Req) {
+        const sealRes = await workerClient.sealDeniable(v2Req, {
+          signal,
+          onProgress: (pct, stage) => {
+            if (targetOutputMode === "png") {
+              progress.update(Math.round(pct * 0.55), friendlySealStage(stage, "Step 1/2 — "));
+            } else {
+              progress.update(Math.round(pct * 0.9), friendlySealStage(stage, ""));
+            }
+          },
+        });
+
+        for (const buf of ownedNoteBuffers) wipeBytes(buf);
+        ownedNoteBuffers.length = 0;
+
+        if (isStale()) {
+          if (sealRes.ok) {
+            wipeBytes(sealRes.value.bytes);
+            for (const reg of sealRes.value.deviceKeyRegistrations) wipeBytes(reg.deviceKey);
           }
-        },
-      });
-
-      if (ownsNoteBuffer) {
-        wipeBytes(sealReq.payload);
-      }
-
-      if (isStale()) {
-        if (sealRes.ok) wipeBytes(sealRes.value);
-        return;
-      }
-
-      if (!sealRes.ok) {
-        progress.finish();
-        if (sealRes.error.code === "CANCELLED") {
-          actionErrorWrap.appendChild(
-            createNotice("info", "Operation Cancelled", "Encryption was cancelled and the local worker was terminated."),
-          );
-        } else {
-          actionErrorWrap.appendChild(createErrorNotice(sealRes.error, onHelp));
+          return;
         }
-        return;
+
+        if (!sealRes.ok) {
+          progress.finish();
+          if (sealRes.error.code === "CANCELLED") {
+            actionErrorWrap.appendChild(
+              createNotice("info", "Operation Cancelled", "Encryption was cancelled and the local worker was terminated."),
+            );
+          } else {
+            actionErrorWrap.appendChild(createErrorNotice(sealRes.error, onHelp));
+          }
+          return;
+        }
+
+        sealedDeniableResult = sealRes.value;
+        sealedBytes = sealRes.value.bytes;
+      } else if (v1Req) {
+        const sealRes = await workerClient.sealEnvelope(v1Req, {
+          signal,
+          onProgress: (pct, stage) => {
+            if (targetOutputMode === "png") {
+              progress.update(Math.round(pct * 0.55), friendlySealStage(stage, "Step 1/2 — "));
+            } else {
+              progress.update(Math.round(pct * 0.9), friendlySealStage(stage, ""));
+            }
+          },
+        });
+
+        for (const buf of ownedNoteBuffers) wipeBytes(buf);
+        ownedNoteBuffers.length = 0;
+
+        if (isStale()) {
+          if (sealRes.ok) wipeBytes(sealRes.value);
+          return;
+        }
+
+        if (!sealRes.ok) {
+          progress.finish();
+          if (sealRes.error.code === "CANCELLED") {
+            actionErrorWrap.appendChild(
+              createNotice("info", "Operation Cancelled", "Encryption was cancelled and the local worker was terminated."),
+            );
+          } else {
+            actionErrorWrap.appendChild(createErrorNotice(sealRes.error, onHelp));
+          }
+          return;
+        }
+
+        sealedBytes = sealRes.value;
       }
 
-      sealedBytes = sealRes.value;
-      if (signal.aborted) {
-        wipeBytes(sealedBytes);
+      if (!sealedBytes || signal.aborted) {
+        if (sealedBytes) wipeBytes(sealedBytes);
+        sealedBytes = undefined;
+        wipePendingDeviceKeys();
         progress.finish();
         return;
       }
 
-      // Step 2a: Standard .genv mode -> verify envelope framing in worker.
+      // Step 2a: Standard .genv mode -> verify outer framing in worker, then commit opt-in local policies
       if (targetOutputMode === "genv") {
         progress.update(95, "Verifying sealed envelope structure locally...");
         const inspectRes = await workerClient.inspectEnvelope(sealedBytes, { signal });
 
         if (isStale()) {
           wipeBytes(sealedBytes);
+          sealedBytes = undefined;
+          wipePendingDeviceKeys();
           return;
         }
 
         if (!inspectRes.ok) {
           wipeBytes(sealedBytes);
+          sealedBytes = undefined;
+          wipePendingDeviceKeys();
           progress.finish();
           if (inspectRes.error.code === "CANCELLED") {
             actionErrorWrap.appendChild(
@@ -3015,6 +5566,21 @@ export function renderCreateView(session: AppSession): HTMLElement {
           return;
         }
 
+        // Fail-closed local policy registration (never exposes download if STORAGE_UNAVAILABLE!)
+        let policySummary: RegisteredPolicySummary | null = null;
+        if (sealedDeniableResult) {
+          const commitRes = commitSealedPolicies(sealedDeniableResult);
+          sealedDeniableResult = undefined;
+          if (!commitRes.ok) {
+            wipeBytes(sealedBytes);
+            sealedBytes = undefined;
+            progress.finish();
+            actionErrorWrap.appendChild(createErrorNotice(commitRes.error, onHelp));
+            return;
+          }
+          policySummary = commitRes.value;
+        }
+
         progress.finish("Envelope encrypted and verified.");
         session.trackSecretBuffer(sealedBytes);
         verifiedOutput = {
@@ -3022,49 +5588,52 @@ export function renderCreateView(session: AppSession): HTMLElement {
           bytes: sealedBytes,
           inspection: inspectRes.value,
           defaultFilename: "envelope.genv",
+          decoyIncluded: targetDecoyIncluded,
+          policySummary,
         };
         sealedBytes = undefined;
         renderVerifiedResult();
         return;
       }
 
-      // Step 2b: Concealed PNG mode -> embed sealed GENV into carrier + mandatory round-trip verify.
-      if (!carrierPngBytes) {
+      // Step 2b: Multi-Carrier mode -> embed sealed envelope via workerClient.embedCarrier + round-trip verify
+      if (!carrierBytes || !carrierInspection || !carrierExportOpts) {
         wipeBytes(sealedBytes);
+        sealedBytes = undefined;
+        wipePendingDeviceKeys();
         progress.finish();
         actionErrorWrap.appendChild(
-          createNotice("error", "Carrier Missing", "PNG carrier is no longer loaded."),
+          createNotice("error", "Carrier Missing", "Carrier image is no longer loaded."),
         );
         return;
       }
 
-      progress.update(58, "Step 2/2 — Embedding encrypted envelope into PNG carrier...");
-      const embedOpts: StegoEmbedOptions =
-        targetPlacement === "keyed"
-          ? { lsbDepth: targetLsbDepth, placement: "keyed", placementKey: targetPlacementKey }
-          : { lsbDepth: targetLsbDepth, placement: "standard" };
+      const sourceCarrierFormat = carrierInspection.format;
+      progress.update(58, `Step 2/2 — Embedding encrypted envelope into ${targetCarrierFormat.toUpperCase()} carrier...`);
 
-      const embedRes = await workerClient.embedInPng(carrierPngBytes, sealedBytes, embedOpts, {
+      const embedRes = await workerClient.embedCarrier(carrierBytes, sealedBytes, carrierExportOpts, {
         signal,
         onProgress: (pct, stage) => {
-          progress.update(55 + Math.round(pct * 0.45), friendlyStegoStage(stage));
+          progress.update(55 + Math.round(pct * 0.45), friendlyCarrierStage(stage, targetCarrierFormat));
         },
       });
 
-      // Sealed intermediate envelope is no longer needed once embedding completes.
+      // Intermediate raw .genv bytes are no longer needed once embedding finishes
       wipeBytes(sealedBytes);
       sealedBytes = undefined;
 
       if (isStale()) {
-        if (embedRes.ok) wipeBytes(embedRes.value.outputPng);
+        if (embedRes.ok) wipeBytes(embedRes.value.outputBytes);
+        wipePendingDeviceKeys();
         return;
       }
 
       if (!embedRes.ok) {
+        wipePendingDeviceKeys();
         progress.finish();
         if (embedRes.error.code === "CANCELLED") {
           actionErrorWrap.appendChild(
-            createNotice("info", "Operation Cancelled", "PNG embedding was cancelled and the local worker was terminated."),
+            createNotice("info", "Operation Cancelled", "Carrier embedding was cancelled and the local worker was terminated."),
           );
         } else {
           actionErrorWrap.appendChild(createErrorNotice(embedRes.error, onHelp));
@@ -3072,29 +5641,52 @@ export function renderCreateView(session: AppSession): HTMLElement {
         return;
       }
 
-      progress.finish("PNG embedded and round-trip verified.");
-      revokePreviews();
-      if (carrierPngBytes) {
-        originalPreviewUrl = session.createTrackedObjectUrl(carrierPngBytes, "image/png");
+      // Fail-closed local policy registration AFTER carrier embed succeeds (zero orphan keys!)
+      let policySummary: RegisteredPolicySummary | null = null;
+      if (sealedDeniableResult) {
+        const commitRes = commitSealedPolicies(sealedDeniableResult);
+        sealedDeniableResult = undefined;
+        if (!commitRes.ok) {
+          wipeBytes(embedRes.value.outputBytes);
+          progress.finish();
+          actionErrorWrap.appendChild(createErrorNotice(commitRes.error, onHelp));
+          return;
+        }
+        policySummary = commitRes.value;
       }
-      outputPreviewUrl = session.createTrackedObjectUrl(embedRes.value.outputPng, "image/png");
 
-      session.trackSecretBuffer(embedRes.value.outputPng);
+      progress.finish(`${targetCarrierFormat.toUpperCase()} embedded and round-trip verified.`);
+      revokeOutputPreviews();
+      if (carrierBytes) {
+        originalPreviewUrl = session.createTrackedObjectUrl(carrierBytes, formatToMime(sourceCarrierFormat));
+      }
+      outputPreviewUrl = session.createTrackedObjectUrl(
+        embedRes.value.outputBytes,
+        formatToMime(embedRes.value.format),
+      );
+
+      session.trackSecretBuffer(embedRes.value.outputBytes);
       verifiedOutput = {
-        kind: "png",
-        bytes: embedRes.value.outputPng,
+        kind: "carrier",
+        format: embedRes.value.format,
+        envelopeVersion: targetProtocol === "v2" ? 2 : 1,
+        bytes: embedRes.value.outputBytes,
         embedResult: embedRes.value,
         lsbDepth: targetLsbDepth,
         placement: targetPlacement,
-        defaultFilename: "carrier.png",
+        defaultFilename: targetDefaultCarrierFilename,
+        decoyIncluded: targetDecoyIncluded,
+        profileWarning: targetProfileWarning,
+        policySummary,
       };
       renderVerifiedResult();
     } finally {
       if (sealedBytes) {
         wipeBytes(sealedBytes);
       }
-      if (ownsNoteBuffer) {
-        wipeBytes(sealReq.payload);
+      wipePendingDeviceKeys();
+      for (const buf of ownedNoteBuffers) {
+        wipeBytes(buf);
       }
       progress.finish();
       syncValidationState();
@@ -3124,23 +5716,47 @@ export function renderCreateView(session: AppSession): HTMLElement {
 
       wipeSingleFile();
       wipeArchiveFiles();
+      wipeDecoyFile();
       wipeCarrier();
       wipeGeneratedKeyPair();
       clearVerifiedOutput();
 
       // Reset modes and form controls
+      protocolVersion = "v2";
       payloadMode = "file";
       outputMode = "genv";
       protectionMode = "password";
-      aeadSuite = "xchacha20-poly1305";
+      aeadSuite = "aes-256-gcm";
+      aeadUserSelected = false;
       argon2Preset = "standard";
       usePadding = true;
       paddingAutoNoticeText = null;
+
+      decoyEnabled = false;
+      decoyPayloadMode = "note";
+      decoyNoteText = "";
+
+      carrierOutputFormat = "png";
+      selectedProfileId = "";
+      customOutputFilename = "";
+      outputFilenameUserEdited = false;
       lsbDepth = 1;
       placementMode = "standard";
+      pngCompressionLevel = 6;
+      jpegQuality = 92;
+      jpegSubsampling = "4:2:0";
+      jpegEncodingCustomized = false;
+      preserveAspectRatio = true;
+      cropEnabled = false;
+
+      metadataMode = "strip-all";
+      userMetadataFields = [];
+      confirmedSensitiveKeys = new Set<string>();
+
       noteText = "";
       addedRecipients = [];
 
+      protocolVersionSelect.value = "v2";
       radioPayloadFile.checked = true;
       radioPayloadArchive.checked = false;
       radioPayloadNote.checked = false;
@@ -3149,15 +5765,53 @@ export function renderCreateView(session: AppSession): HTMLElement {
       radioProtPassword.checked = true;
       radioProtRecipients.checked = false;
       radioProtCombined.checked = false;
+      decoyEnabledCheckbox.checked = false;
+      radioDecoyNote.checked = true;
+      radioDecoyFile.checked = false;
 
       singleDropzone.reset();
       archiveDropzone.reset();
+      decoyDropzone.reset();
       carrierDropzone.reset();
       noteTextarea.value = "";
+      decoyNoteTextarea.value = "";
       noteMetaStatus.textContent = "0 characters (0 B) — Soft limit: 1 MiB, hard limit: 4 MiB.";
+      pasteCarrierStatus.textContent = "";
+
+      carrierFormatSelect.value = "png";
+      exportProfileSelect.value = "";
+      populateResolutionPresetsForProfile(undefined);
+      outputFilenameInput.value = "";
+      resizeWidthInput.value = "";
+      resizeHeightInput.value = "";
+      preserveAspectCheckbox.checked = true;
+      cropEnabledCheckbox.checked = false;
+      cropXInput.value = "0";
+      cropYInput.value = "0";
+      cropWInput.value = "";
+      cropHInput.value = "";
+      pngCompressionSelect.value = "6";
+      jpegQualityInput.value = "92";
+      jpegSubsamplingSelect.value = "4:2:0";
+
+      metadataModeSelect.value = "strip-all";
+      metadataDpiInput.value = "";
+      metadataSrgbCheckbox.checked = true;
+      metadataIdentityCheckbox.checked = true;
+      metaKeyInput.value = "";
+      metaValueInput.value = "";
+      clearChildren(metaValidationWrap);
+      clearChildren(profileInfoWrap);
+      clearChildren(metaSuggestionsWrap);
 
       pwField.clear();
       pwConfirmField.clear();
+      decoyPwField.clear();
+      decoyPwConfirmField.clear();
+      primaryPolicyControl.reset();
+      decoyPolicyControl.reset();
+      decoyPolicyDetails.open = false;
+
       recipientInput.value = "";
       clearChildren(recipientInputStatus);
 
@@ -3175,16 +5829,19 @@ export function renderCreateView(session: AppSession): HTMLElement {
       placementKeyToggleBtn.textContent = "Show";
 
       argon2PresetSelect.value = "standard";
-      aeadSelect.value = "xchacha20-poly1305";
+      aeadSelect.value = "aes-256-gcm";
       paddingCheckbox.checked = true;
       advancedEncryptionDetails.open = session.getState().advancedMode;
 
       clearChildren(singleFileSummaryWrap);
+      clearChildren(decoyFileSummaryWrap);
       clearChildren(archiveListWrap);
       clearChildren(carrierStatusWrap);
       clearChildren(actionErrorWrap);
       clearChildren(payloadEventNoticeWrap);
       clearChildren(payloadFeedbackWrap);
+      renderUserMetadataList();
+      renderGenuineRawSensitiveToggles();
       renderRecipientList();
       renderGeneratedKeyPair();
       syncAll();
@@ -3192,6 +5849,8 @@ export function renderCreateView(session: AppSession): HTMLElement {
   );
 
   // Initial render pass
+  renderProfileInfo();
+  renderUserMetadataList();
   renderRecipientList();
   renderGeneratedKeyPair();
   syncAll();

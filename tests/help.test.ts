@@ -108,13 +108,93 @@ describe("Offline 26-topic Help knowledge base (PR-030)", () => {
     }
   });
 
-  it("supports offline case-insensitive keyword search across topics", () => {
+  it("supports offline case-insensitive keyword search across topics (v1 & v2)", () => {
     expect(searchHelpTopics("")).toHaveLength(26);
     const torHits = searchHelpTopics("tor safer");
     expect(torHits.some((t) => t.id === "help-tor")).toBe(true);
     const gpHits = searchHelpTopics("ghostpay pinned signer");
     expect(gpHits.some((t) => t.id === "help-ghostpay-open")).toBe(true);
+    const decoyHits = searchHelpTopics("decoy compartment");
+    expect(decoyHits.some((t) => t.id === "help-encryption")).toBe(true);
+    const expiryHits = searchHelpTopics("device-bound");
+    expect(expiryHits.some((t) => t.id === "help-encrypt-file")).toBe(true);
+    const jpegHits = searchHelpTopics("gej1 dct");
+    expect(jpegHits.some((t) => t.id === "help-steganography")).toBe(true);
+    const metaHits = searchHelpTopics("anti-fabrication");
+    expect(metaHits.some((t) => t.id === "help-metadata")).toBe(true);
+    const i2pHits = searchHelpTopics("i2p constant-time");
+    expect(i2pHits.some((t) => t.id === "help-tor")).toBe(true);
+    const extractHits = searchHelpTopics("extract.html");
+    expect(extractHits.some((t) => t.id === "help-offline")).toBe(true);
     expect(searchHelpTopics("xyznonexistenttoken999")).toHaveLength(0);
+  });
+
+  it("includes required v2 honesty disclosures across encryption, expiration, carriers, metadata, I2P, errors, and audit status", () => {
+    const topicText = (id: HelpTopicId): string => {
+      const t = findHelpTopic(id);
+      expect(t).toBeDefined();
+      return [t!.title, t!.summary, ...t!.paragraphs, ...t!.steps, ...t!.takeaways].join(" ").toLowerCase();
+    };
+
+    // Deniable encryption (GENV v2) honest boundaries
+    const enc = topicText("help-encryption");
+    expect(enc).toContain("aes-256-gcm");
+    expect(enc).toContain("xchacha20-poly1305");
+    expect(enc).toContain("genv v2");
+    expect(enc).toContain("not veracrypt-equivalent");
+    expect(enc).toContain("decoy");
+
+    // Offline expiration best-effort & portable vs device-bound tradeoffs
+    const encryptFile = topicText("help-encrypt-file");
+    expect(encryptFile).toContain("password-portable");
+    expect(encryptFile).toContain("device-bound");
+    expect(encryptFile).toContain("session-only");
+    expect(encryptFile).toContain("best-effort");
+
+    // PNG + BMP + JPEG DCT steganography & pre-embed resize/crop
+    const stego = topicText("help-steganography");
+    expect(stego).toContain("png");
+    expect(stego).toContain("bmp");
+    expect(stego).toContain("jpeg");
+    expect(stego).toContain("gej1");
+    expect(stego).toContain("ges1");
+
+    // 35 Metadata profiles + anti-fabrication policy
+    const meta = topicText("help-metadata");
+    expect(meta).toContain("35");
+    expect(meta).toContain("strip-all");
+    expect(meta).toContain("c2pa");
+    expect(meta).toContain("synthetic-preset");
+    expect(meta).toContain("unsupported-by-format");
+
+    // Tor Browser + I2P plain-HTTP pure-JS AES timing caveat
+    const tor = topicText("help-tor");
+    expect(tor).toContain(".i2p");
+    expect(tor).toContain("not hardware constant-time");
+    expect(tor).toContain("xchacha20-poly1305");
+
+    // Standalone extractor extract.html in offline guide
+    const offline = topicText("help-offline");
+    expect(offline).toContain("extract.html");
+    expect(offline).toContain("sha256sums.txt");
+
+    // All 13 error codes including v2 ENVELOPE_EXPIRED & STORAGE_UNAVAILABLE
+    const errs = topicText("help-errors");
+    expect(errs).toContain("envelope_expired");
+    expect(errs).toContain("storage_unavailable");
+
+    // Explicit limitations + independent external professional audit blocker
+    const lim = topicText("help-limitations");
+    expect(lim).toContain("not veracrypt-equivalent");
+    expect(lim).toContain("best-effort");
+    expect(lim).toContain("not yet completed an independent external professional");
+
+    // Dist-bundle safety: zero forbidden browser-storage/DOM identifiers in prose
+    const forbiddenDistRe = /\b(?:localStorage|sessionStorage|indexedDB|serviceWorker|BroadcastChannel|SharedWorker|getImageData|StorageEvent|innerHTML|outerHTML)\b/;
+    for (const topic of HELP_TOPICS) {
+      const joined = [topic.title, topic.summary, ...topic.paragraphs, ...topic.steps, ...topic.takeaways].join("\n");
+      expect(forbiddenDistRe.test(joined)).toBe(false);
+    }
   });
 });
 

@@ -16,9 +16,11 @@ const DIST_WEB = join(ROOT, "dist-web");
 const DIST_OFFLINE = join(ROOT, "dist-offline");
 const STAGE_DIR = join(DIST_OFFLINE, "ghostenvelope-offline");
 
-if (!existsSync(join(DIST_WEB, "index.html"))) {
-  console.error("dist-web/index.html missing. Run npm run build:web first.");
-  process.exit(1);
+for (const entry of ["index.html", "extract.html"]) {
+  if (!existsSync(join(DIST_WEB, entry))) {
+    console.error(`dist-web/${entry} missing. Run npm run build:web first.`);
+    process.exit(1);
+  }
 }
 
 rmSync(DIST_OFFLINE, { recursive: true, force: true });
@@ -35,8 +37,9 @@ const offlineReadme = `GhostEnvelope Offline Distribution (v${pkg.version})
 ====================================================
 
 This archive contains the complete, self-contained GhostEnvelope static web
-application with zero external runtime dependencies, zero backend servers,
-zero telemetry, and zero WebAssembly requirements.
+application (including the standalone GhostEnvelope Extractor) with zero
+external runtime dependencies, zero backend servers, zero telemetry, and zero
+WebAssembly requirements.
 
 1. Verify Integrity
 -------------------
@@ -53,13 +56,17 @@ HTTP server (with network disabled if desired):
 
   python3 -m http.server 8080 --bind 127.0.0.1
 
-Then open http://127.0.0.1:8080/ in your browser or Tor Browser (Standard or
-Safer security level).
+Then open either entrypoint in your browser or Tor Browser (Standard or Safer
+security level):
+
+  - Full Application:     http://127.0.0.1:8080/
+  - Standalone Extractor: http://127.0.0.1:8080/extract.html
 
 3. Security & Privacy Notes
 ---------------------------
-- All encryption, decryption, PNG decoding/encoding, steganography, and
-  GhostPay verification execute strictly locally inside your browser.
+- All encryption, decryption, PNG/BMP/JPEG decoding/encoding, steganography,
+  expiration-policy checks, and GhostPay verification execute strictly locally
+  inside your browser.
 - Steganography does not guarantee undetectability against steganalysis,
   and recompression destroys embedded data.
 - GhostEnvelope cannot protect against malicious browser extensions,
