@@ -51,6 +51,7 @@ import {
   clearChildren,
   el,
   helpButton,
+  readFileAsBytes,
   secretInputAttrs,
   triggerLocalDownload,
 } from "../dom.js";
@@ -1447,7 +1448,7 @@ export function renderOpenView(session: AppSession): HTMLElement {
 
     let bytes: Uint8Array;
     try {
-      bytes = new Uint8Array(await file.arrayBuffer());
+      bytes = await readFileAsBytes(file);
     } catch {
       if (seq !== jobSeq) return;
       importStatusArea.appendChild(

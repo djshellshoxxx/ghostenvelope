@@ -97,3 +97,29 @@ export function triggerLocalDownload(
     setTimeout(() => URL.revokeObjectURL(url), 10_000);
   }
 }
+
+/**
+ * Read a local File into a fresh Uint8Array, falling back to FileReader when
+ * Blob.prototype.arrayBuffer() fails (e.g. strict/offline WebKit environments).
+ */
+export async function readFileAsBytes(file: File): Promise<Uint8Array> {
+  if (typeof file.arrayBuffer === "function") {
+    try {
+      return new Uint8Array(await file.arrayBuffer());
+    } catch {
+      // Fall through to FileReader fallback.
+    }
+  }
+  return new Promise<Uint8Array>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(reader.error ?? new Error("File read failed"));
+    reader.onload = () => {
+      if (reader.result instanceof ArrayBuffer) {
+        resolve(new Uint8Array(reader.result));
+      } else {
+        reject(new Error("Unexpected FileReader result"));
+      }
+    };
+    reader.readAsArrayBuffer(file);
+  });
+}

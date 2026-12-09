@@ -338,9 +338,15 @@ async function runSuiteForBrowser(browserName, browser, serverInfo, fixtureDir, 
     `Downloaded stego PNG invalid magic (${stegoPngBytes.length} B)`,
   );
 
-  // NOW DISABLE NETWORK COMPLETELY (true browser offline mode) on torContext to verify offline PNG extract + HPKE decrypt!
+  // NOW BLOCK ALL NETWORK COMPLETELY on torPage to verify offline PNG extract + HPKE decrypt!
+  // On Chromium and Firefox we enable both browser-level setOffline(true) and HTTP/HTTPS route aborts.
+  // On Playwright Linux WebKit (WPE), setOffline(true) blocks local <input type="file"> IPC reads inside
+  // WebKit's NetworkProcess, so we abort all http(s) network routes and assert 0 HTTP server hits.
   torOffline = true;
-  await torContext.setOffline(true);
+  await torPage.route(/^https?:\/\//i, (route) => route.abort());
+  if (browserName !== "webkit") {
+    await torContext.setOffline(true);
+  }
   const hitsBeforeOffline = serverInfo.getHitCount();
 
   await torPage.locator('button.nav-btn[data-view="open"]').click();
