@@ -60,8 +60,8 @@ const typedArrayTagGetter = Object.getOwnPropertyDescriptor(
 )?.get;
 
 /**
- * Cross-realm safe Uint8Array brand check (rejects non-Uint8Array and buffers
- * backed by SharedArrayBuffer across realms).
+ * Cross-realm safe Uint8Array brand check. Callers refusing SharedArrayBuffer
+ * backing stores must also check `isSharedBuffer(value)`.
  */
 export function isUint8Array(value: unknown): value is Uint8Array {
   if (!ArrayBuffer.isView(value)) return false;

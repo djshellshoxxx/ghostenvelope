@@ -1,0 +1,89 @@
+GhostEnvelope Third-Party Runtime Dependency Licenses
+=====================================================
+
+GhostEnvelope bundles exactly four audited, permissive-licensed runtime
+dependencies. Zero UI frameworks, zero telemetry SDKs, zero remote fonts, and
+zero copyleft (GPL/AGPL) dependencies are included in the production bundle.
+
+--------------------------------------------------------------------------------
+1. pako@3.0.3
+   License: MIT AND Zlib
+   Repository: https://github.com/nodeca/pako
+   Copyright (C) 2014-2026 by Vitaly Puzrin and Andrei Tuputcyn
+
+   MIT License:
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+   The above copyright notice and this permission notice shall be included in
+   all copies or substantial portions of the Software.
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+
+   Zlib License (derived from zlib by Jean-loup Gailly and Mark Adler):
+   This software is provided 'as-is', without any express or implied warranty.
+   In no event will the authors be held liable for any damages arising from the
+   use of this software. Permission is granted to anyone to use this software
+   for any purpose, including commercial applications, and to alter it and
+   redistribute it freely, subject to the following restrictions:
+   1. The origin of this software must not be misrepresented.
+   2. Altered source versions must be plainly marked as such.
+   3. This notice may not be removed or altered from any source distribution.
+
+--------------------------------------------------------------------------------
+2. @noble/hashes@2.5.0
+   License: MIT
+   Repository: https://github.com/paulmillr/noble-hashes
+   Copyright (c) 2022 Paul Miller (https://paulmillr.com)
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+   The above copyright notice and this permission notice shall be included in
+   all copies or substantial portions of the Software.
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+
+--------------------------------------------------------------------------------
+3. @noble/ciphers@2.5.0
+   License: MIT
+   Repository: https://github.com/paulmillr/noble-ciphers
+   Copyright (c) 2023 Paul Miller (https://paulmillr.com)
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+   The above copyright notice and this permission notice shall be included in
+   all copies or substantial portions of the Software.
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+
+--------------------------------------------------------------------------------
+4. @noble/curves@2.5.0
+   License: MIT
+   Repository: https://github.com/paulmillr/noble-curves
+   Copyright (c) 2022 Paul Miller (https://paulmillr.com)
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+   The above copyright notice and this permission notice shall be included in
+   all copies or substantial portions of the Software.
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.

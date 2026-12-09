@@ -1,0 +1,1456 @@
+import vm from "node:vm";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { gcm } from "@noble/ciphers/aes.js";
+import { secp256k1 } from "@noble/curves/secp256k1.js";
+import { scrypt } from "@noble/hashes/scrypt.js";
+
+import {
+  ARGON2_PRESETS,
+  GEKB_V1_BYTES,
+  GENV_MAGIC,
+} from "../src/shared/index.js";
+import { generateKeyPair } from "../src/crypto/index.js";
+import {
+  bytesToHex,
+  canonicalize,
+  encodeBase64Url,
+  hexToBytes,
+  invoiceDigest,
+  invoiceDigestHex,
+  receiptDigest,
+  type InvoiceV1,
+  type ReceiptPayload,
+  type SignedReceipt,
+} from "../src/ghostpay/index.js";
+import { encodeRgba8ToPng } from "../src/png/index.js";
+import {
+  CRYPTO_BASE_TIMEOUT_MS,
+  CRYPTO_MAX_TIMEOUT_MS,
+  PNG_EMBED_DEFAULT_TIMEOUT_MS,
+  PNG_EMBED_MAX_TIMEOUT_MS,
+  PNG_EXTRACT_DEFAULT_TIMEOUT_MS,
+  PNG_EXTRACT_MAX_TIMEOUT_MS,
+  PNG_INSPECT_DEFAULT_TIMEOUT_MS,
+  PNG_INSPECT_MAX_TIMEOUT_MS,
+  computeCryptoTimeoutMs,
+  createWorkerClient,
+  sanitizeProgressEvent,
+  sanitizeWorkerError,
+  workerClient,
+  type CryptoWorkerEvent,
+  type CryptoWorkerRequest,
+  type StegoWorkerEvent,
+  type StegoWorkerRequest,
+  type WorkerLike,
+  type WorkerMessageScope,
+} from "../src/workers/index.js";
+import { attachCryptoWorker, handleCryptoWorkerMessage } from "../src/workers/crypto-worker.js";
+import { attachStegoWorker, handleStegoWorkerMessage } from "../src/workers/stego-worker.js";
+import { chunk, makePng } from "./fixtures.js";
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+// --- Synthetic GhostPay fixtures (tests only; src/ghostpay never signs) ---
+
+const SIGNER_SK = hexToBytes("11".repeat(32));
+const SIGNER_PUB = bytesToHex(secp256k1.getPublicKey(SIGNER_SK, true));
+const SPEND_PUB = bytesToHex(secp256k1.getPublicKey(hexToBytes("33".repeat(32)), true));
+const VIEW_PUB = bytesToHex(secp256k1.getPublicKey(hexToBytes("44".repeat(32)), true));
+const VALID_META_ADDRESS = `st:eth:0x${SPEND_PUB}${VIEW_PUB}`;
+const SEPOLIA_USDC = "0x1c7d4b196cb0c7b01d743fbc6116a902379c7238";
+
+function signDigestLowS(digest: Uint8Array, sk: Uint8Array): string {
+  return bytesToHex(secp256k1.sign(digest, sk, { prehash: false, lowS: true, format: "compact" }));
+}
+
+function makeTestInvoice(): InvoiceV1 {
+  return {
+    v: 1,
+    chainId: 11155111,
+    schemeId: 1,
+    metaAddress: VALID_META_ADDRESS,
+    nonce: "0123456789abcdef0123456789abcdef",
+    fiat: { currency: "USD", minorUnits: "2500" },
+    token: SEPOLIA_USDC,
+    amountPolicy: { mode: "fixed_token", tokenAmount: "25000000" },
+    quote: {
+      source: "coingecko:v3",
+      timestamp: 1_750_000_000,
+      expiresAt: 1_750_000_600,
+      maxSlippageBps: 50,
+    },
+    expiresAt: 1_750_003_600,
+    lineItems: [{ description: "Security review", quantity: "1", unitMinorUnits: "2500" }],
+    tax: { rateBps: 0, minorUnits: "0" },
+    feePolicy: "payer_pays",
+    memo: "Worker test invoice",
+    signer: SIGNER_PUB,
+  };
+}
+
+function makeNoneFragment(invoice: InvoiceV1): string {
+  const sig = signDigestLowS(invoiceDigest(invoice), SIGNER_SK);
+  const canonicalPayload = canonicalize({ alg: "none", inv: invoice, sig });
+  return `#gpi=v1.${encodeBase64Url(enc.encode(canonicalPayload))}`;
+}
+
+function writeU64BE(out: Uint8Array, offset: number, value: number): void {
+  new DataView(out.buffer, out.byteOffset, out.byteLength).setBigUint64(offset, BigInt(value), false);
+}
+
+function writeU32BE(out: Uint8Array, offset: number, value: number): void {
+  new DataView(out.buffer, out.byteOffset, out.byteLength).setUint32(offset, value >>> 0, false);
+}
+
+function makePasswordGcmFragment(invoice: InvoiceV1, passphrase: string, N = 32_768): string {
+  const sig = signDigestLowS(invoiceDigest(invoice), SIGNER_SK);
+  const r = 8;
+  const p = 1;
+  const saltBytes = hexToBytes("cc".repeat(16));
+  const nonceBytes = hexToBytes("dd".repeat(12));
+  const pwBytes = enc.encode(passphrase.normalize("NFKC"));
+  const keyBytes = scrypt(pwBytes, saltBytes, { N, r, p, dkLen: 32 });
+
+  const aad = new Uint8Array(77);
+  aad.set(enc.encode("GPI1-PW\0"), 0);
+  writeU64BE(aad, 8, invoice.chainId);
+  aad.set(hexToBytes(invoice.signer), 16);
+  writeU32BE(aad, 49, N);
+  writeU32BE(aad, 53, r);
+  writeU32BE(aad, 57, p);
+  aad.set(saltBytes, 61);
+
+  const innerBytes = enc.encode(canonicalize({ inv: invoice, sig }));
+  const ctBytes = gcm(keyBytes, nonceBytes, aad).encrypt(innerBytes);
+
+  const envelope = {
+    alg: "A256GCM-PW",
+    chainId: invoice.chainId,
+    signer: invoice.signer,
+    kdf: { N, r, p, s: encodeBase64Url(saltBytes) },
+    enc: { n: encodeBase64Url(nonceBytes), c: encodeBase64Url(ctBytes) },
+  };
+  return `#gpi=v1.${encodeBase64Url(enc.encode(canonicalize(envelope)))}`;
+}
+
+function makeSignedReceipt(invoice: InvoiceV1): SignedReceipt {
+  const payload: ReceiptPayload = {
+    version: 1,
+    invoiceDigest: invoiceDigestHex(invoice),
+    chainId: invoice.chainId,
+    txHash: `0x${"ab".repeat(32)}`,
+    stealthAddress: `0x${"cd".repeat(20)}`,
+    asset: invoice.token,
+    amountMinorUnits: "25000000",
+    issuedAt: 1_750_000_120,
+    signerPublicKey: SIGNER_PUB,
+  };
+  const signature = signDigestLowS(receiptDigest(payload), SIGNER_SK);
+  return { ...payload, signature };
+}
+
+function makeCarrierPng(width = 32, height = 32, addTextChunk = false): Uint8Array {
+  const rgba = new Uint8Array(width * height * 4);
+  for (let i = 0; i < width * height; i++) {
+    rgba[i * 4] = (i * 17) & 0xff;
+    rgba[i * 4 + 1] = (i * 31 + 40) & 0xff;
+    rgba[i * 4 + 2] = (i * 53 + 90) & 0xff;
+    rgba[i * 4 + 3] = 255;
+  }
+  const encoded = encodeRgba8ToPng(width, height, rgba);
+  if (!encoded.ok) throw new Error("Failed to create synthetic PNG carrier");
+  if (!addTextChunk) return encoded.value;
+
+  // Insert an uncompressed tEXt chunk right before IEND to verify inspection & stripping.
+  const base = encoded.value;
+  const iendStart = base.length - 12;
+  const textChunk = chunk("tEXt", enc.encode("Author\0Secret Camera"));
+  const out = new Uint8Array(base.length + textChunk.length);
+  out.set(base.subarray(0, iendStart), 0);
+  out.set(textChunk, iendStart);
+  out.set(base.subarray(iendStart), iendStart + textChunk.length);
+  return out;
+}
+
+// --- Deterministic Worker Double with Real structuredClone + Transfer Semantics ---
+
+class RealLogicWorkerDouble<TReq, TEvent> implements WorkerLike {
+  onmessage: ((event: MessageEvent<unknown>) => void) | null = null;
+  onerror: ((event: ErrorEvent) => void) | null = null;
+  onmessageerror: ((event: MessageEvent<unknown>) => void) | null = null;
+
+  terminated = 0;
+  lastReceivedRequest: TReq | undefined;
+  inputTransfersDetached = false;
+  outputTransferCounts: number[] = [];
+  private readonly pendingDeliveries: Array<() => void> = [];
+  private readonly scope: WorkerMessageScope<TReq, TEvent>;
+  private readonly autoRun: boolean;
+  private readonly failPost: boolean;
+
+  constructor(
+    attach: (scope: WorkerMessageScope<TReq, TEvent>) => void,
+    options?: { readonly autoRun?: boolean; readonly failPost?: boolean },
+  ) {
+    this.autoRun = options?.autoRun ?? true;
+    this.failPost = options?.failPost ?? false;
+
+    this.scope = {
+      onmessage: null,
+      postMessage: (message: TEvent, transfer?: Transferable[]) => {
+        if (this.terminated > 0) return;
+        const transferList = transfer ?? [];
+        this.outputTransferCounts.push(transferList.length);
+        // Real structuredClone + transfer from worker -> main thread!
+        const cloned = structuredClone(message, { transfer: transferList });
+        queueMicrotask(() => {
+          if (this.terminated > 0) return;
+          this.onmessage?.({ data: cloned } as MessageEvent<unknown>);
+        });
+      },
+    };
+    attach(this.scope);
+  }
+
+  postMessage(message: unknown, transfer?: Transferable[]): void {
+    if (this.failPost) {
+      throw new Error("synthetic private postMessage error");
+    }
+    const transferList = transfer ?? [];
+    // Real structuredClone + transfer from main thread -> worker!
+    const cloned = structuredClone(message, { transfer: transferList }) as TReq;
+    this.inputTransfersDetached = transferList.every(
+      (item) => item instanceof ArrayBuffer && item.byteLength === 0,
+    );
+    this.lastReceivedRequest = cloned;
+
+    const deliver = (): void => {
+      if (this.terminated > 0) return;
+      this.scope.onmessage?.({ data: cloned } as MessageEvent<TReq>);
+    };
+
+    if (this.autoRun) {
+      queueMicrotask(deliver);
+    } else {
+      this.pendingDeliveries.push(deliver);
+    }
+  }
+
+  flush(): void {
+    while (this.pendingDeliveries.length > 0) {
+      const fn = this.pendingDeliveries.shift()!;
+      fn();
+    }
+  }
+
+  terminate(): void {
+    this.terminated++;
+  }
+}
+
+class ControlledMockWorker implements WorkerLike {
+  onmessage: ((event: MessageEvent<unknown>) => void) | null = null;
+  onerror: ((event: ErrorEvent) => void) | null = null;
+  onmessageerror: ((event: MessageEvent<unknown>) => void) | null = null;
+  terminated = 0;
+  posted: unknown;
+  transfers: Transferable[] | undefined;
+
+  constructor(private readonly failPost = false) {}
+
+  postMessage(message: unknown, transfer?: Transferable[]): void {
+    if (this.failPost) throw new Error("synthetic private postMessage failure");
+    this.transfers = transfer;
+    this.posted = structuredClone(message, { transfer: transfer ?? [] });
+  }
+
+  terminate(): void {
+    this.terminated++;
+  }
+
+  sendRaw(data: unknown): void {
+    this.onmessage?.({ data } as MessageEvent<unknown>);
+  }
+}
+
+function createRealTestHarness(opts?: { autoRun?: boolean }) {
+  const cryptoWorkers: Array<RealLogicWorkerDouble<CryptoWorkerRequest, CryptoWorkerEvent>> = [];
+  const stegoWorkers: Array<RealLogicWorkerDouble<StegoWorkerRequest, StegoWorkerEvent>> = [];
+
+  const client = createWorkerClient({
+    createCryptoWorker: () => {
+      const w = new RealLogicWorkerDouble(attachCryptoWorker, { autoRun: opts?.autoRun ?? true });
+      cryptoWorkers.push(w);
+      return w;
+    },
+    createStegoWorker: () => {
+      const w = new RealLogicWorkerDouble(attachStegoWorker, { autoRun: opts?.autoRun ?? true });
+      stegoWorkers.push(w);
+      return w;
+    },
+  });
+
+  return { client, cryptoWorkers, stegoWorkers };
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+// ============================================================================
+// 1. Protocol Helpers: computeCryptoTimeoutMs, sanitizeWorkerError, sanitizeProgressEvent
+// ============================================================================
+
+describe("worker protocol helpers", () => {
+  it("computes KDF-scaled crypto timeouts with 60s base and 180s cap", () => {
+    expect(computeCryptoTimeoutMs()).toBe(CRYPTO_BASE_TIMEOUT_MS);
+    expect(computeCryptoTimeoutMs(60_000, ARGON2_PRESETS["mobile-tor"])).toBe(60_000);
+    expect(computeCryptoTimeoutMs(60_000, ARGON2_PRESETS.standard)).toBe(60_000);
+
+    const highMs = computeCryptoTimeoutMs(60_000, ARGON2_PRESETS.high);
+    expect(highMs).toBeGreaterThan(60_000);
+    expect(highMs).toBeLessThan(CRYPTO_MAX_TIMEOUT_MS);
+
+    expect(computeCryptoTimeoutMs(60_000, { memoryKiB: 131_072, iterations: 3 })).toBe(
+      CRYPTO_MAX_TIMEOUT_MS,
+    );
+    expect(computeCryptoTimeoutMs(60_000, { memoryKiB: 131_072, iterations: 6 })).toBe(
+      CRYPTO_MAX_TIMEOUT_MS,
+    );
+
+    // GhostPay scrypt N scaling
+    expect(computeCryptoTimeoutMs(60_000, { scryptN: 32_768 })).toBe(60_000);
+    expect(computeCryptoTimeoutMs(60_000, { scryptN: 65_536 })).toBe(120_000);
+    expect(computeCryptoTimeoutMs(60_000, { scryptN: 131_072 })).toBe(180_000);
+    expect(computeCryptoTimeoutMs(60_000, { scryptN: 1_048_576 })).toBe(180_000);
+
+    // Invalid baseMs falls back safely; excessive baseMs caps at 180s
+    expect(computeCryptoTimeoutMs(Number.NaN)).toBe(60_000);
+    expect(computeCryptoTimeoutMs(-5)).toBe(60_000);
+    expect(computeCryptoTimeoutMs(500_000)).toBe(180_000);
+  });
+
+  it("sanitizes arbitrary errors and drops untrusted message text and extra fields", () => {
+    const fromException = sanitizeWorkerError(new Error("leaked secret passphrase"));
+    expect(fromException.code).toBe("RESOURCE_LIMIT");
+    expect(fromException.reason).toBe("WORKER_FAILED");
+    expect(JSON.stringify(fromException)).not.toContain("leaked");
+
+    const fromSpoofed = sanitizeWorkerError({
+      code: "MALFORMED_CARRIER",
+      reason: "BAD_CRC",
+      message: "private secret text that must never survive",
+      offset: 42,
+      extra: "smuggled",
+    });
+    expect(fromSpoofed).toEqual({
+      code: "MALFORMED_CARRIER",
+      reason: "BAD_CRC",
+      message: expect.any(String),
+      offset: 42,
+    });
+    expect(JSON.stringify(fromSpoofed)).not.toContain("private");
+    expect(fromSpoofed).not.toHaveProperty("extra");
+
+    // AUTHENTICATION_FAILED is always normalized uniformly without offset
+    const authErr = sanitizeWorkerError({
+      code: "AUTHENTICATION_FAILED",
+      reason: "SPECIFIC_ORACLE_HINT",
+      message: "wrong slot #2",
+      offset: 12,
+    });
+    expect(authErr.code).toBe("AUTHENTICATION_FAILED");
+    expect(authErr.reason).toBe("AUTHENTICATION_FAILED");
+    expect(authErr.offset).toBeUndefined();
+    expect(JSON.stringify(authErr)).not.toContain("ORACLE");
+
+    // Invalid reason format is rejected
+    const badReason = sanitizeWorkerError({
+      code: "MALFORMED_ENVELOPE",
+      reason: "contains spaces or secret",
+      message: "nope",
+    });
+    expect(badReason.reason).toBe("WORKER_FAILED");
+  });
+
+  it("sanitizes and clamps progress events while dropping unknown stages", () => {
+    expect(sanitizeProgressEvent({ kind: "progress", percent: 42.6, stage: "kdf" })).toEqual({
+      kind: "progress",
+      percent: 43,
+      stage: "kdf",
+    });
+    expect(sanitizeProgressEvent({ kind: "progress", percent: 150, stage: "verifying" })).toEqual({
+      kind: "progress",
+      percent: 100,
+      stage: "verifying",
+    });
+    expect(sanitizeProgressEvent({ kind: "progress", percent: -10, stage: "decoding" })).toEqual({
+      kind: "progress",
+      percent: 0,
+      stage: "decoding",
+    });
+    expect(sanitizeProgressEvent({ kind: "progress", percent: 50, stage: "evil_stage" })).toBeNull();
+    expect(sanitizeProgressEvent({ kind: "progress", percent: Number.NaN, stage: "kdf" })).toBeNull();
+  });
+});
+
+// ============================================================================
+// 2. End-to-End Tests for ALL 9 GhostEnvelopeWorkerClient Methods
+// ============================================================================
+
+describe("all 9 GhostEnvelopeWorkerClient operations end-to-end", () => {
+  it("sealEnvelope, inspectEnvelope, and openEnvelope with password + progress + buffer wipe", async () => {
+    const { client, cryptoWorkers } = createRealTestHarness();
+    const plaintext = enc.encode("Top secret note across worker boundary");
+    const sealProgress: Array<{ percent: number; stage: string }> = [];
+
+    const sealed = await client.sealEnvelope(
+      {
+        kind: "note",
+        payload: plaintext,
+        filename: "secret.txt",
+        mimeType: "text/plain",
+        aead: "xchacha20-poly1305",
+        padding: true,
+        recipients: [{ type: "password", password: "correct horse battery staple", preset: "mobile-tor" }],
+      },
+      { onProgress: (percent, stage) => sealProgress.push({ percent, stage }) },
+    );
+
+    expect(sealed.ok).toBe(true);
+    if (!sealed.ok) return;
+    expect(Array.from(sealed.value.subarray(0, 4))).toEqual(Array.from(GENV_MAGIC));
+    // Caller's original buffer remained completely untouched!
+    expect(dec.decode(plaintext)).toBe("Top secret note across worker boundary");
+    // Worker transferred snapshot in, wiped worker-side input copy in finally, transferred output out, and terminated!
+    const sealWorker = cryptoWorkers[0]!;
+    expect(sealWorker.terminated).toBe(1);
+    expect(sealWorker.inputTransfersDetached).toBe(true);
+    expect(sealWorker.outputTransferCounts.at(-1)).toBe(1);
+    const workerReq = sealWorker.lastReceivedRequest;
+    expect(workerReq?.op).toBe("sealEnvelope");
+    if (workerReq?.op === "sealEnvelope" && workerReq.req.payload) {
+      expect(workerReq.req.payload.every((b) => b === 0)).toBe(true);
+    }
+    // Progress included kdf and encrypt stages
+    expect(sealProgress.some((p) => p.stage === "kdf")).toBe(true);
+    expect(sealProgress.some((p) => p.stage === "encrypt" && p.percent === 100)).toBe(true);
+
+    // inspectEnvelope
+    const inspectProgress: Array<{ percent: number; stage: string }> = [];
+    const inspected = await client.inspectEnvelope(sealed.value, {
+      onProgress: (percent, stage) => inspectProgress.push({ percent, stage }),
+    });
+    expect(inspected.ok).toBe(true);
+    if (!inspected.ok) return;
+    expect(inspected.value.version).toBe(1);
+    expect(inspected.value.aead).toBe("xchacha20-poly1305");
+    expect(inspected.value.padded).toBe(true);
+    expect(inspected.value.hasPasswordSlot).toBe(true);
+    expect(inspected.value.passwordKdf).toEqual(ARGON2_PRESETS["mobile-tor"]);
+    expect(inspected.value.recipientKeySlotCount).toBe(0);
+    expect(inspectProgress.some((p) => p.stage === "inspect")).toBe(true);
+
+    // openEnvelope with right password
+    const openProgress: Array<{ percent: number; stage: string }> = [];
+    const opened = await client.openEnvelope(
+      sealed.value,
+      { type: "password", password: "correct horse battery staple" },
+      { onProgress: (percent, stage) => openProgress.push({ percent, stage }) },
+    );
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    expect(opened.value.authenticated).toBe(true);
+    expect(opened.value.kind).toBe("note");
+    expect(opened.value.filename).toBe("secret.txt");
+    expect(dec.decode(opened.value.payload)).toBe("Top secret note across worker boundary");
+    expect(openProgress.some((p) => p.stage === "kdf")).toBe(true);
+    expect(openProgress.some((p) => p.stage === "decrypt" && p.percent === 100)).toBe(true);
+
+    // openEnvelope with wrong password returns uniform AUTHENTICATION_FAILED
+    const wrong = await client.openEnvelope(sealed.value, {
+      type: "password",
+      password: "wrong password",
+    });
+    expect(wrong.ok).toBe(false);
+    if (!wrong.ok) {
+      expect(wrong.error.code).toBe("AUTHENTICATION_FAILED");
+      expect(wrong.error.reason).toBe("AUTHENTICATION_FAILED");
+    }
+  });
+
+  it("sealEnvelope and openEnvelope with X25519 HPKE + multi-file GEAR archive + AES-256-GCM", async () => {
+    const { client, cryptoWorkers } = createRealTestHarness();
+    const kp = generateKeyPair();
+    const fileA = enc.encode("alpha-content");
+    const fileB = enc.encode("beta-content");
+
+    const sealed = await client.sealEnvelope({
+      kind: "archive",
+      aead: "aes-256-gcm",
+      archiveEntries: [
+        { filename: "alpha.txt", mimeType: "text/plain", bytes: fileA },
+        { filename: "beta.bin", mimeType: "application/octet-stream", bytes: fileB },
+      ],
+      recipients: [{ type: "x25519", publicKey: kp.publicKey }],
+    });
+    expect(sealed.ok).toBe(true);
+    if (!sealed.ok) return;
+
+    const opened = await client.openEnvelope(sealed.value, {
+      type: "x25519",
+      privateKey: kp.privateKey,
+    });
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    expect(opened.value.kind).toBe("archive");
+    expect(opened.value.aead).toBe("aes-256-gcm");
+    expect(opened.value.archiveEntries).toHaveLength(2);
+    expect(dec.decode(opened.value.archiveEntries![0]!.bytes)).toBe("alpha-content");
+    expect(dec.decode(opened.value.archiveEntries![1]!.bytes)).toBe("beta-content");
+    // Caller privateKey untouched, worker-side copy wiped to zero!
+    expect(kp.privateKey.some((b) => b !== 0)).toBe(true);
+    const openWorker = cryptoWorkers.at(-1)!;
+    expect(openWorker.outputTransferCounts.at(-1)).toBe(3); // payload + 2 archive entries
+    const openReq = openWorker.lastReceivedRequest;
+    if (openReq?.op === "openEnvelope" && openReq.cred.type === "x25519") {
+      expect(openReq.cred.privateKey.every((b) => b === 0)).toBe(true);
+    }
+  });
+
+  it("exportKeyBackup and importKeyBackup round-trip with Argon2id progress and wipe", async () => {
+    const { client, cryptoWorkers } = createRealTestHarness();
+    const original = generateKeyPair();
+    const exportProgress: Array<{ percent: number; stage: string }> = [];
+    const importProgress: Array<{ percent: number; stage: string }> = [];
+
+    const exported = await client.exportKeyBackup(
+      original.privateKey,
+      "backup-secret-passphrase",
+      "mobile-tor",
+      { onProgress: (percent, stage) => exportProgress.push({ percent, stage }) },
+    );
+    expect(exported.ok).toBe(true);
+    if (!exported.ok) return;
+    expect(exported.value.byteLength).toBe(GEKB_V1_BYTES);
+    expect(exportProgress.some((p) => p.stage === "kdf")).toBe(true);
+    expect(exportProgress.some((p) => p.stage === "encrypt" && p.percent === 100)).toBe(true);
+    const exportReq = cryptoWorkers[0]!.lastReceivedRequest;
+    if (exportReq?.op === "exportKeyBackup") {
+      expect(exportReq.privateKey.every((b) => b === 0)).toBe(true);
+    }
+
+    const imported = await client.importKeyBackup(exported.value, "backup-secret-passphrase", {
+      onProgress: (percent, stage) => importProgress.push({ percent, stage }),
+    });
+    expect(imported.ok).toBe(true);
+    if (!imported.ok) return;
+    expect(imported.value.publicKeyEncoded).toBe(original.publicKeyEncoded);
+    expect(imported.value.privateKeyEncoded).toBe(original.privateKeyEncoded);
+    expect(imported.value.fingerprint).toBe(original.fingerprint);
+    expect(imported.value.privateKey).toEqual(original.privateKey);
+    expect(importProgress.some((p) => p.stage === "kdf")).toBe(true);
+    expect(importProgress.some((p) => p.stage === "decrypt" && p.percent === 100)).toBe(true);
+    expect(cryptoWorkers[1]!.outputTransferCounts.at(-1)).toBe(2); // publicKey + privateKey
+
+    const badImport = await client.importKeyBackup(exported.value, "wrong-passphrase");
+    expect(badImport.ok).toBe(false);
+    if (!badImport.ok) {
+      expect(badImport.error.code).toBe("AUTHENTICATION_FAILED");
+    }
+  });
+
+  it("inspectGhostPay handles none payment requests, A256GCM-PW locked & unlocked via scrypt, and signed receipts", async () => {
+    const { client } = createRealTestHarness();
+    const invoice = makeTestInvoice();
+
+    // 1. Plain #gpi=v1. payment request with pinned signer
+    const noneBytes = enc.encode(makeNoneFragment(invoice));
+    const noneRes = await client.inspectGhostPay(noneBytes, { pinnedSigner: SIGNER_PUB });
+    expect(noneRes.ok).toBe(true);
+    if (!noneRes.ok) return;
+    expect(noneRes.value.artifactType).toBe("payment-request");
+    expect(noneRes.value.trustStatus).toBe("trusted-pinned-signer");
+
+    // 2. A256GCM-PW without passphrase -> encrypted-passphrase-locked
+    const pwFragBytes = enc.encode(makePasswordGcmFragment(invoice, "merchant-passphrase-42"));
+    const lockedRes = await client.inspectGhostPay(pwFragBytes);
+    expect(lockedRes.ok).toBe(true);
+    if (!lockedRes.ok) return;
+    expect(lockedRes.value.trustStatus).toBe("encrypted-passphrase-locked");
+    if (lockedRes.value.trustStatus === "encrypted-passphrase-locked") {
+      expect(lockedRes.value.kdf).toEqual({ N: 32_768, r: 8, p: 1 });
+      expect(lockedRes.value.claimedChainId).toBe(11155111);
+    }
+
+    // 3. A256GCM-PW with passphrase -> scryptAsync runs in crypto worker with kdf progress
+    const gpProgress: Array<{ percent: number; stage: string }> = [];
+    const unlockedRes = await client.inspectGhostPay(pwFragBytes, {
+      passphrase: "merchant-passphrase-42",
+      pinnedSigner: SIGNER_PUB,
+      onProgress: (percent, stage) => gpProgress.push({ percent, stage }),
+    });
+    expect(unlockedRes.ok).toBe(true);
+    if (!unlockedRes.ok) return;
+    expect(unlockedRes.value.trustStatus).toBe("trusted-pinned-signer");
+    if (unlockedRes.value.trustStatus !== "encrypted-passphrase-locked") {
+      expect(unlockedRes.value.memo).toBe("Worker test invoice");
+      expect(unlockedRes.value.lineItemCount).toBe(1);
+    }
+    expect(gpProgress.some((p) => p.stage === "kdf")).toBe(true);
+    expect(gpProgress.some((p) => p.stage === "verify" && p.percent === 100)).toBe(true);
+
+    // 4. Signed receipt v1
+    const receiptBytes = enc.encode(canonicalize(makeSignedReceipt(invoice)));
+    const receiptRes = await client.inspectGhostPay(receiptBytes);
+    expect(receiptRes.ok).toBe(true);
+    if (!receiptRes.ok) return;
+    expect(receiptRes.value.artifactType).toBe("signed-receipt");
+    expect(receiptRes.value.trustStatus).toBe("valid-signature-unpinned");
+  });
+
+  it("inspectPngCarrier, embedInPng, and extractFromPng round-trip in standard and keyed modes with progress", async () => {
+    const { client, stegoWorkers } = createRealTestHarness();
+    const kp = generateKeyPair();
+    const carrierPng = makeCarrierPng(64, 64, true);
+
+    // Inspect clean carrier (with tEXt chunk)
+    const inspectProgress: Array<{ percent: number; stage: string }> = [];
+    const carrier = await client.inspectPngCarrier(carrierPng, {
+      onProgress: (percent, stage) => inspectProgress.push({ percent, stage }),
+    });
+    expect(carrier.ok).toBe(true);
+    if (!carrier.ok) return;
+    expect(carrier.value.width).toBe(64);
+    expect(carrier.value.height).toBe(64);
+    expect(carrier.value.eligiblePixels).toBe(64 * 64);
+    expect(carrier.value.hasStandardStegoHeader).toBe(false);
+    expect(carrier.value.ancillaryChunks.some((c) => c.type === "tEXt")).toBe(true);
+    expect(inspectProgress.map((p) => p.stage)).toContain("decoding");
+
+    // Seal a real GENV envelope (X25519 so fast & compact)
+    const sealed = await client.sealEnvelope({
+      kind: "note",
+      payload: enc.encode("Hidden in pixels via stego worker"),
+      filename: "pixel.txt",
+      mimeType: "text/plain",
+      recipients: [{ type: "x25519", publicKey: kp.publicKey }],
+    });
+    expect(sealed.ok).toBe(true);
+    if (!sealed.ok) return;
+
+    // Embed in standard mode (1-bit)
+    const embedProgress: Array<{ percent: number; stage: string }> = [];
+    const embedded = await client.embedInPng(
+      carrierPng,
+      sealed.value,
+      { lsbDepth: 1, placement: "standard" },
+      { onProgress: (percent, stage) => embedProgress.push({ percent, stage }) },
+    );
+    expect(embedded.ok).toBe(true);
+    if (!embedded.ok) return;
+    expect(embedded.value.verifiedRoundTrip).toBe(true);
+    expect(embedded.value.strippedChunks).toContain("tEXt");
+    expect(embedProgress.map((p) => p.stage)).toEqual([
+      "decoding",
+      "embedding",
+      "embedding",
+      "verifying",
+      "verifying",
+    ]);
+    const embedWorker = stegoWorkers.at(-1)!;
+    expect(embedWorker.terminated).toBe(1);
+    expect(embedWorker.inputTransfersDetached).toBe(true);
+    expect(embedWorker.outputTransferCounts.at(-1)).toBe(1);
+    const embedReq = embedWorker.lastReceivedRequest;
+    if (embedReq?.op === "embedInPng") {
+      expect(embedReq.pngBytes.every((b) => b === 0)).toBe(true);
+      expect(embedReq.envelopeBytes.every((b) => b === 0)).toBe(true);
+    }
+
+    // Re-inspect embedded carrier: metadata stripped, GES1 header detected
+    const carrierAfter = await client.inspectPngCarrier(embedded.value.outputPng);
+    expect(carrierAfter.ok).toBe(true);
+    if (carrierAfter.ok) {
+      expect(carrierAfter.value.hasStandardStegoHeader).toBe(true);
+      expect(carrierAfter.value.ancillaryChunks).toHaveLength(0);
+    }
+
+    // Extract in standard mode
+    const extractProgress: Array<{ percent: number; stage: string }> = [];
+    const extracted = await client.extractFromPng(
+      embedded.value.outputPng,
+      { placement: "standard" },
+      { onProgress: (percent, stage) => extractProgress.push({ percent, stage }) },
+    );
+    expect(extracted.ok).toBe(true);
+    if (!extracted.ok) return;
+    expect(extracted.value.lsbDepth).toBe(1);
+    expect(extracted.value.placement).toBe("standard");
+    expect(extracted.value.envelopeBytes).toEqual(sealed.value);
+    expect(extractProgress.map((p) => p.stage)).toEqual(["decoding", "extracting", "extracting"]);
+
+    // Keyed mode (2-bit) embed + extract + open
+    const keyedEmbedded = await client.embedInPng(carrierPng, sealed.value, {
+      lsbDepth: 2,
+      placement: "keyed",
+      placementKey: "stego-placement-key",
+    });
+    expect(keyedEmbedded.ok).toBe(true);
+    if (!keyedEmbedded.ok) return;
+
+    const keyedExtracted = await client.extractFromPng(keyedEmbedded.value.outputPng, {
+      placement: "keyed",
+      placementKey: "stego-placement-key",
+    });
+    expect(keyedExtracted.ok).toBe(true);
+    if (!keyedExtracted.ok) return;
+    expect(keyedExtracted.value.lsbDepth).toBe(2);
+    expect(keyedExtracted.value.placement).toBe("keyed");
+
+    const openedFromPng = await client.openEnvelope(keyedExtracted.value.envelopeBytes, {
+      type: "x25519",
+      privateKey: kp.privateKey,
+    });
+    expect(openedFromPng.ok).toBe(true);
+    if (openedFromPng.ok) {
+      expect(dec.decode(openedFromPng.value.payload)).toBe("Hidden in pixels via stego worker");
+    }
+  });
+});
+
+// ============================================================================
+// 3. Concurrency, Domain Isolation, SharedArrayBuffer, View Snapshots
+// ============================================================================
+
+describe("concurrency, domain slots, SharedArrayBuffer, and view safety", () => {
+  it("enforces single active job per domain (JOB_BUSY) without copying buffers or spawning a 2nd worker", async () => {
+    const { client, cryptoWorkers, stegoWorkers } = createRealTestHarness({ autoRun: false });
+    const png = makeCarrierPng(16, 16);
+    const kp = generateKeyPair();
+
+    // Start crypto job #1 (held pending)
+    const cryptoJob1 = client.sealEnvelope({
+      kind: "note",
+      payload: enc.encode("job-1"),
+      recipients: [{ type: "x25519", publicKey: kp.publicKey }],
+    });
+    expect(cryptoWorkers).toHaveLength(1);
+
+    // Concurrent crypto job #2 -> immediately JOB_BUSY without copying or creating a 2nd worker!
+    const setSpy = vi.spyOn(Uint8Array.prototype, "set");
+    const cryptoJob2 = await client.inspectEnvelope(new Uint8Array(1024));
+    expect(cryptoJob2.ok).toBe(false);
+    if (!cryptoJob2.ok) {
+      expect(cryptoJob2.error.code).toBe("RESOURCE_LIMIT");
+      expect(cryptoJob2.error.reason).toBe("JOB_BUSY");
+    }
+    expect(cryptoWorkers).toHaveLength(1);
+    expect(setSpy).not.toHaveBeenCalled();
+    setSpy.mockRestore();
+
+    // Start stego job #1 WHILE crypto job #1 is still active -> independent domain slot works!
+    const stegoJob1 = client.inspectPngCarrier(png);
+    expect(stegoWorkers).toHaveLength(1);
+
+    // Concurrent stego job #2 -> immediately JOB_BUSY without copying or creating a 2nd stego worker!
+    const stegoSetSpy = vi.spyOn(Uint8Array.prototype, "set");
+    const stegoJob2 = await client.extractFromPng(png);
+    expect(stegoJob2.ok).toBe(false);
+    if (!stegoJob2.ok) {
+      expect(stegoJob2.error.code).toBe("RESOURCE_LIMIT");
+      expect(stegoJob2.error.reason).toBe("JOB_BUSY");
+    }
+    expect(stegoWorkers).toHaveLength(1);
+    expect(stegoSetSpy).not.toHaveBeenCalled();
+    stegoSetSpy.mockRestore();
+
+    // Finish both independent jobs concurrently
+    cryptoWorkers[0]!.flush();
+    stegoWorkers[0]!.flush();
+    const [cryptoRes, stegoRes] = await Promise.all([cryptoJob1, stegoJob1]);
+    expect(cryptoRes.ok).toBe(true);
+    expect(stegoRes.ok).toBe(true);
+
+    // Both slots are released for subsequent jobs
+    const nextStego = client.inspectPngCarrier(png);
+    stegoWorkers[1]!.flush();
+    expect((await nextStego).ok).toBe(true);
+  });
+
+  it("rejects SharedArrayBuffer inputs BEFORE copying or constructing a worker", async () => {
+    const { client, cryptoWorkers, stegoWorkers } = createRealTestHarness();
+    const shared = new Uint8Array(new SharedArrayBuffer(64)).fill(0x5a);
+    const kp = generateKeyPair();
+    const png = makeCarrierPng(16, 16);
+
+    const results = await Promise.all([
+      client.sealEnvelope({
+        kind: "file",
+        payload: shared,
+        recipients: [{ type: "x25519", publicKey: kp.publicKey }],
+      }),
+      client.sealEnvelope({
+        kind: "archive",
+        archiveEntries: [{ filename: "a.bin", mimeType: "application/octet-stream", bytes: shared }],
+        recipients: [{ type: "x25519", publicKey: kp.publicKey }],
+      }),
+      client.sealEnvelope({
+        kind: "note",
+        payload: enc.encode("ok"),
+        recipients: [{ type: "x25519", publicKey: shared.subarray(0, 32) }],
+      }),
+      client.openEnvelope(shared, { type: "password", password: "test" }),
+      client.openEnvelope(new Uint8Array(32), { type: "x25519", privateKey: shared.subarray(0, 32) }),
+      client.inspectEnvelope(shared),
+      client.exportKeyBackup(shared.subarray(0, 32), "test"),
+      client.importKeyBackup(shared, "test"),
+      client.inspectGhostPay(shared),
+      client.inspectPngCarrier(shared),
+      client.embedInPng(shared, new Uint8Array(32)),
+      client.embedInPng(png, shared),
+      client.extractFromPng(shared),
+    ]);
+
+    for (const res of results) {
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.error.code).toBe("UNSUPPORTED_FORMAT");
+        expect(res.error.reason).toBe("SHARED_INPUT");
+      }
+    }
+    expect(cryptoWorkers).toHaveLength(0);
+    expect(stegoWorkers).toHaveLength(0);
+    // Shared memory untouched
+    expect(shared.every((b) => b === 0x5a)).toBe(true);
+  });
+
+  it("snapshots only the selected Buffer subarray view and tolerates caller mutation/detachment", async () => {
+    const { client, stegoWorkers } = createRealTestHarness({ autoRun: false });
+    const png = makePng(4, 4);
+    const backing = Buffer.alloc(1024 * 1024, 0x77);
+    backing.set(png, 251);
+    const slice = backing.subarray(251, 251 + png.length);
+
+    const job = client.inspectPngCarrier(slice);
+    const worker = stegoWorkers[0]!;
+    expect(worker.inputTransfersDetached).toBe(true);
+    const req = worker.lastReceivedRequest;
+    expect(req?.op).toBe("inspectPngCarrier");
+    if (req?.op === "inspectPngCarrier") {
+      expect(req.pngBytes.buffer.byteLength).toBe(png.length);
+    }
+
+    // Mutating the caller's original buffer after dispatch must NOT affect the worker snapshot!
+    backing.fill(0);
+    worker.flush();
+    const res = await job;
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.value.width).toBe(4);
+      expect(res.value.height).toBe(4);
+    }
+  });
+});
+
+// ============================================================================
+// 4. Cancellation, Timeout, Crashes, Malformed Replies, and Unavailable Worker
+// ============================================================================
+
+describe("cancellation, timeouts, crashes, malformed replies, and fallback", () => {
+  it("handles pre-aborted AbortSignal without constructing a worker", async () => {
+    const { client, cryptoWorkers } = createRealTestHarness();
+    const ac = new AbortController();
+    ac.abort(new Error("private abort detail"));
+
+    const res = await client.inspectEnvelope(new Uint8Array(64), { signal: ac.signal });
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error.code).toBe("CANCELLED");
+      expect(res.error.reason).toBe("CANCELLED");
+      expect(JSON.stringify(res)).not.toContain("private");
+    }
+    expect(cryptoWorkers).toHaveLength(0);
+  });
+
+  it("aborts in-flight work, calls terminate(), removes listeners, ignores late replies, and frees slot", async () => {
+    vi.useFakeTimers();
+    const workers: ControlledMockWorker[] = [];
+    const client = createWorkerClient({
+      createCryptoWorker: () => {
+        const w = new ControlledMockWorker();
+        workers.push(w);
+        return w;
+      },
+    });
+
+    const ac = new AbortController();
+    const removeSpy = vi.spyOn(ac.signal, "removeEventListener");
+
+    const job1 = client.inspectEnvelope(new Uint8Array(32), { signal: ac.signal });
+    const w1 = workers[0]!;
+    const staleOnMessage = w1.onmessage!;
+
+    ac.abort("synthetic private reason");
+    const res1 = await job1;
+    expect(res1.ok).toBe(false);
+    if (!res1.ok) {
+      expect(res1.error.code).toBe("CANCELLED");
+      expect(res1.error.reason).toBe("CANCELLED");
+    }
+    expect(w1.terminated).toBe(1);
+    expect(w1.onmessage).toBeNull();
+    expect(removeSpy).toHaveBeenCalledWith("abort", expect.any(Function));
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Start job 2 and deliver a stale message from w1: must NOT disturb job 2!
+    const job2 = client.inspectEnvelope(new Uint8Array(32));
+    staleOnMessage({
+      data: { kind: "result", op: "inspectEnvelope", result: { ok: false, error: { code: "MALFORMED_ENVELOPE", reason: "BAD" } } },
+    } as MessageEvent<unknown>);
+
+    // Slot is still occupied by job2
+    const busy = await client.inspectEnvelope(new Uint8Array(32));
+    expect(busy.ok).toBe(false);
+    if (!busy.ok) expect(busy.error.reason).toBe("JOB_BUSY");
+
+    // Settle job2 cleanly
+    workers[1]!.sendRaw({
+      kind: "result",
+      op: "inspectEnvelope",
+      result: { ok: false, error: { code: "UNSUPPORTED_FORMAT", reason: "INVALID_GENV_MAGIC", message: "ignored" } },
+    });
+    const res2 = await job2;
+    expect(res2.ok).toBe(false);
+    if (!res2.ok) expect(res2.error.reason).toBe("INVALID_GENV_MAGIC");
+    expect(workers[1]!.terminated).toBe(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("terminates non-responding workers at timeoutMs (WORKER_TIMEOUT) and rejects overdue replies", async () => {
+    vi.useFakeTimers();
+    const workers: ControlledMockWorker[] = [];
+    const client = createWorkerClient({
+      createStegoWorker: () => {
+        const w = new ControlledMockWorker();
+        workers.push(w);
+        return w;
+      },
+    });
+
+    const job = client.inspectPngCarrier(makePng(), { timeoutMs: 50 });
+    await vi.advanceTimersByTimeAsync(50);
+    const res = await job;
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error.code).toBe("RESOURCE_LIMIT");
+      expect(res.error.reason).toBe("WORKER_TIMEOUT");
+    }
+    expect(workers[0]!.terminated).toBe(1);
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Overdue reply before timer callback fires is still rejected with WORKER_TIMEOUT
+    let now = 1_000;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    const job2 = client.inspectPngCarrier(makePng(), { timeoutMs: 40 });
+    now = 1_045;
+    workers[1]!.sendRaw({
+      kind: "result",
+      op: "inspectPngCarrier",
+      result: { ok: false, error: { code: "MALFORMED_CARRIER", reason: "BAD_CRC", message: "x" } },
+    });
+    const res2 = await job2;
+    expect(res2.ok).toBe(false);
+    if (!res2.ok) expect(res2.error.reason).toBe("WORKER_TIMEOUT");
+    expect(workers[1]!.terminated).toBe(1);
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Invalid timeoutMs rejected immediately without spawning worker
+    const invalidRes = await client.inspectPngCarrier(makePng(), { timeoutMs: 0 });
+    expect(invalidRes.ok).toBe(false);
+    if (!invalidRes.ok) {
+      expect(invalidRes.error.code).toBe("RESOURCE_LIMIT");
+      expect(invalidRes.error.reason).toBe("INVALID_TIMEOUT");
+    }
+    expect(workers).toHaveLength(2);
+  });
+
+  it("handles worker onerror, onmessageerror, construction failure, and postMessage failure cleanly", async () => {
+    const workers: ControlledMockWorker[] = [];
+    let failConstruction = false;
+    let failPost = false;
+
+    const client = createWorkerClient({
+      createCryptoWorker: () => {
+        if (failConstruction) throw new Error("synthetic private ctor failure");
+        const w = new ControlledMockWorker(failPost);
+        workers.push(w);
+        return w;
+      },
+    });
+
+    // 1. onerror
+    const job1 = client.inspectEnvelope(new Uint8Array(32));
+    const preventDefault = vi.fn();
+    workers[0]!.onerror!({
+      message: "synthetic private crash detail",
+      preventDefault,
+    } as unknown as ErrorEvent);
+    const res1 = await job1;
+    expect(res1.ok).toBe(false);
+    if (!res1.ok) {
+      expect(res1.error.code).toBe("RESOURCE_LIMIT");
+      expect(res1.error.reason).toBe("WORKER_FAILED");
+      expect(JSON.stringify(res1)).not.toContain("private");
+    }
+    expect(preventDefault).toHaveBeenCalledOnce();
+    expect(workers[0]!.terminated).toBe(1);
+
+    // 2. onmessageerror (proves slot was released after crash!)
+    const job2 = client.inspectEnvelope(new Uint8Array(32));
+    workers[1]!.onmessageerror!({} as MessageEvent<unknown>);
+    const res2 = await job2;
+    expect(res2.ok).toBe(false);
+    if (!res2.ok) expect(res2.error.reason).toBe("WORKER_FAILED");
+    expect(workers[1]!.terminated).toBe(1);
+
+    // 3. Construction failure -> WORKER_UNAVAILABLE & slot released
+    failConstruction = true;
+    const res3 = await client.inspectEnvelope(new Uint8Array(32));
+    expect(res3.ok).toBe(false);
+    if (!res3.ok) {
+      expect(res3.error.code).toBe("UNSUPPORTED_FORMAT");
+      expect(res3.error.reason).toBe("WORKER_UNAVAILABLE");
+      expect(JSON.stringify(res3)).not.toContain("private");
+    }
+    failConstruction = false;
+
+    // 4. postMessage failure -> WORKER_FAILED, terminate() called, slot released
+    failPost = true;
+    const res4 = await client.inspectEnvelope(new Uint8Array(32));
+    expect(res4.ok).toBe(false);
+    if (!res4.ok) {
+      expect(res4.error.reason).toBe("WORKER_FAILED");
+      expect(JSON.stringify(res4)).not.toContain("private");
+    }
+    expect(workers[2]!.terminated).toBe(1);
+    failPost = false;
+
+    // 5. Slot is still usable afterwards
+    const job5 = client.inspectEnvelope(new Uint8Array(32));
+    workers[3]!.sendRaw({
+      kind: "result",
+      op: "inspectEnvelope",
+      result: { ok: false, error: { code: "UNSUPPORTED_FORMAT", reason: "INVALID_GENV_MAGIC", message: "ok" } },
+    });
+    const res5 = await job5;
+    expect(res5.ok).toBe(false);
+    if (!res5.ok) expect(res5.error.reason).toBe("INVALID_GENV_MAGIC");
+  });
+
+  it("drops extra fields on success/error replies and rejects malformed or mismatched op messages", async () => {
+    const workers: ControlledMockWorker[] = [];
+    const client = createWorkerClient({
+      createCryptoWorker: () => {
+        const w = new ControlledMockWorker();
+        workers.push(w);
+        return w;
+      },
+    });
+
+    // Extra field on success is stripped
+    const job1 = client.inspectEnvelope(new Uint8Array(32));
+    workers[0]!.sendRaw({
+      kind: "result",
+      op: "inspectEnvelope",
+      result: {
+        ok: true,
+        value: {
+          version: 1,
+          aead: "xchacha20-poly1305",
+          padded: false,
+          chunkSizeBytes: 65536,
+          chunkCount: 1,
+          totalBytes: 200,
+          headerBytes: 143,
+          hasPasswordSlot: false,
+          recipientKeySlotCount: 1,
+          smuggledExtra: "must-be-dropped",
+        },
+      },
+    });
+    const res1 = await job1;
+    expect(res1.ok).toBe(true);
+    if (res1.ok) {
+      expect(res1.value).not.toHaveProperty("smuggledExtra");
+    }
+
+    // Wrong op rejected
+    const job2 = client.inspectEnvelope(new Uint8Array(32));
+    workers[1]!.sendRaw({
+      kind: "result",
+      op: "sealEnvelope",
+      result: { ok: true, value: new Uint8Array([1, 2, 3]) },
+    });
+    const res2 = await job2;
+    expect(res2.ok).toBe(false);
+    if (!res2.ok) expect(res2.error.reason).toBe("WORKER_FAILED");
+    expect(workers[1]!.terminated).toBe(1);
+
+    // Malformed payloads rejected
+    for (const bad of [null, undefined, "raw secret", { kind: "unknown" }, { kind: "result", op: "inspectEnvelope", result: { ok: true, value: {} } }]) {
+      const job = client.inspectEnvelope(new Uint8Array(32));
+      workers.at(-1)!.sendRaw(bad);
+      const res = await job;
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.error.reason).toBe("WORKER_FAILED");
+        expect(JSON.stringify(res)).not.toContain("raw secret");
+      }
+      expect(workers.at(-1)!.terminated).toBe(1);
+    }
+  });
+
+  it("ignores malformed progress events and survives throwing onProgress callbacks", async () => {
+    const workers: ControlledMockWorker[] = [];
+    const client = createWorkerClient({
+      createStegoWorker: () => {
+        const w = new ControlledMockWorker();
+        workers.push(w);
+        return w;
+      },
+    });
+
+    const received: Array<{ percent: number; stage: string }> = [];
+    const job = client.inspectPngCarrier(makePng(), {
+      onProgress: (percent, stage) => {
+        received.push({ percent, stage });
+        throw new Error("UI callback boom");
+      },
+    });
+
+    const w = workers[0]!;
+    w.sendRaw({ kind: "progress", percent: 50, stage: "untrusted_stage" }); // dropped
+    w.sendRaw({ kind: "progress", percent: 25, stage: "decoding" }); // forwarded & throws safely
+    w.sendRaw({
+      kind: "result",
+      op: "inspectPngCarrier",
+      result: {
+        ok: true,
+        value: {
+          width: 1,
+          height: 1,
+          bitDepth: 8,
+          colorType: 2,
+          interlaced: false,
+          eligiblePixels: 1,
+          capacity1BitBytes: 0,
+          capacity2BitBytes: 0,
+          hasStandardStegoHeader: false,
+          ancillaryChunks: [],
+        },
+      },
+    });
+
+    const res = await job;
+    expect(res.ok).toBe(true);
+    expect(received).toEqual([{ percent: 25, stage: "decoding" }]);
+    expect(w.terminated).toBe(1);
+  });
+
+  it("returns WORKER_UNAVAILABLE gracefully when global Worker is undefined", async () => {
+    vi.stubGlobal("Worker", undefined);
+    const defaultClient = createWorkerClient();
+
+    const cryptoRes = await defaultClient.inspectEnvelope(new Uint8Array(32));
+    expect(cryptoRes.ok).toBe(false);
+    if (!cryptoRes.ok) {
+      expect(cryptoRes.error.code).toBe("UNSUPPORTED_FORMAT");
+      expect(cryptoRes.error.reason).toBe("WORKER_UNAVAILABLE");
+    }
+
+    const stegoRes = await defaultClient.inspectPngCarrier(makePng());
+    expect(stegoRes.ok).toBe(false);
+    if (!stegoRes.ok) {
+      expect(stegoRes.error.code).toBe("UNSUPPORTED_FORMAT");
+      expect(stegoRes.error.reason).toBe("WORKER_UNAVAILABLE");
+    }
+
+    // Singleton workerClient also fails gracefully when Worker === undefined
+    const singletonRes = await workerClient.inspectEnvelope(new Uint8Array(32));
+    expect(singletonRes.ok).toBe(false);
+    if (!singletonRes.ok) {
+      expect(singletonRes.error.code).toBe("UNSUPPORTED_FORMAT");
+      expect(singletonRes.error.reason).toBe("WORKER_UNAVAILABLE");
+    }
+  });
+
+  it("supports 20 sequential worker jobs with clean termination and slot reuse", async () => {
+    const { client, stegoWorkers } = createRealTestHarness();
+    const png = makeCarrierPng(16, 16);
+    for (let i = 0; i < 20; i++) {
+      const res = await client.inspectPngCarrier(png);
+      expect(res.ok).toBe(true);
+    }
+    expect(stegoWorkers).toHaveLength(20);
+    expect(stegoWorkers.every((w) => w.terminated === 1)).toBe(true);
+  });
+
+  it("rejects cross-realm SharedArrayBuffer views before copying or creating a worker", async () => {
+    const { client, cryptoWorkers, stegoWorkers } = createRealTestHarness();
+    const crossRealmShared = vm.runInNewContext("new Uint8Array(new SharedArrayBuffer(64)).fill(9)") as Uint8Array;
+
+    const cryptoRes = await client.inspectEnvelope(crossRealmShared);
+    expect(cryptoRes.ok).toBe(false);
+    if (!cryptoRes.ok) {
+      expect(cryptoRes.error.code).toBe("UNSUPPORTED_FORMAT");
+      expect(cryptoRes.error.reason).toBe("SHARED_INPUT");
+    }
+
+    const stegoRes = await client.inspectPngCarrier(crossRealmShared);
+    expect(stegoRes.ok).toBe(false);
+    if (!stegoRes.ok) {
+      expect(stegoRes.error.code).toBe("UNSUPPORTED_FORMAT");
+      expect(stegoRes.error.reason).toBe("SHARED_INPUT");
+    }
+    expect(cryptoWorkers).toHaveLength(0);
+    expect(stegoWorkers).toHaveLength(0);
+  });
+
+  it("constructs default ES module workers at ./crypto-worker.js and ./stego-worker.js", async () => {
+    const constructed: Array<{ url: URL; options: WorkerOptions; instance: ControlledMockWorker }> = [];
+    class SpyWorker extends ControlledMockWorker {
+      constructor(url: URL, options: WorkerOptions) {
+        super();
+        constructed.push({ url, options, instance: this });
+      }
+    }
+    vi.stubGlobal("Worker", SpyWorker);
+    const defaultClient = createWorkerClient();
+
+    const cryptoJob = defaultClient.inspectEnvelope(new Uint8Array(32));
+    expect(constructed).toHaveLength(1);
+    expect(constructed[0]!.url.pathname).toMatch(/\/crypto-worker\.js$/);
+    expect(constructed[0]!.options).toEqual({ type: "module" });
+    constructed[0]!.instance.sendRaw({
+      kind: "result",
+      op: "inspectEnvelope",
+      result: { ok: false, error: { code: "UNSUPPORTED_FORMAT", reason: "INVALID_GENV_MAGIC", message: "x" } },
+    });
+    expect((await cryptoJob).ok).toBe(false);
+
+    const stegoJob = defaultClient.inspectPngCarrier(makePng());
+    expect(constructed).toHaveLength(2);
+    expect(constructed[1]!.url.pathname).toMatch(/\/stego-worker\.js$/);
+    expect(constructed[1]!.options).toEqual({ type: "module" });
+    constructed[1]!.instance.sendRaw({
+      kind: "result",
+      op: "inspectPngCarrier",
+      result: { ok: false, error: { code: "MALFORMED_CARRIER", reason: "BAD_CRC", message: "x" } },
+    });
+    expect((await stegoJob).ok).toBe(false);
+  });
+
+  it("applies domain defaults, max clamps, and KDF-scaled timeouts for high Argon2id and GhostPay scrypt", async () => {
+    vi.useFakeTimers();
+    const now = 10_000;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    const timeoutDelays: number[] = [];
+    const origSetTimeout = globalThis.setTimeout;
+    vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: () => void, ms?: number) => {
+      timeoutDelays.push(ms ?? 0);
+      return origSetTimeout(fn, ms);
+    }) as typeof setTimeout);
+
+    const cryptoWorkers: ControlledMockWorker[] = [];
+    const stegoWorkers: ControlledMockWorker[] = [];
+    const client = createWorkerClient({
+      createCryptoWorker: () => {
+        const w = new ControlledMockWorker();
+        cryptoWorkers.push(w);
+        return w;
+      },
+      createStegoWorker: () => {
+        const w = new ControlledMockWorker();
+        stegoWorkers.push(w);
+        return w;
+      },
+    });
+
+    const settle = (w: ControlledMockWorker, op: string) => {
+      w.sendRaw({
+        kind: "result",
+        op,
+        result: { ok: false, error: { code: "MALFORMED_ENVELOPE", reason: "TEST_DONE", message: "x" } },
+      });
+    };
+
+    // High Argon2id preset scales above 60_000 ms
+    const sealHigh = client.sealEnvelope({
+      kind: "note",
+      payload: enc.encode("hi"),
+      recipients: [{ type: "password", password: "long enough password", preset: "high" }],
+    });
+    expect(timeoutDelays.at(-1)).toBe(computeCryptoTimeoutMs(CRYPTO_BASE_TIMEOUT_MS, ARGON2_PRESETS.high));
+    settle(cryptoWorkers.at(-1)!, "sealEnvelope");
+    await sealHigh;
+
+    // GhostPay with passphrase scales to 180_000 ms; without passphrase stays at 60_000 ms
+    const gpNoPw = client.inspectGhostPay(enc.encode("{}"));
+    expect(timeoutDelays.at(-1)).toBe(CRYPTO_BASE_TIMEOUT_MS);
+    settle(cryptoWorkers.at(-1)!, "inspectGhostPay");
+    await gpNoPw;
+
+    const gpPw = client.inspectGhostPay(enc.encode("{}"), { passphrase: "secret" });
+    expect(timeoutDelays.at(-1)).toBe(CRYPTO_MAX_TIMEOUT_MS);
+    settle(cryptoWorkers.at(-1)!, "inspectGhostPay");
+    await gpPw;
+
+    // PNG inspect default 15_000 / max 45_000
+    const pngInspectDef = client.inspectPngCarrier(makePng());
+    expect(timeoutDelays.at(-1)).toBe(PNG_INSPECT_DEFAULT_TIMEOUT_MS);
+    settle(stegoWorkers.at(-1)!, "inspectPngCarrier");
+    await pngInspectDef;
+
+    const pngInspectClamped = client.inspectPngCarrier(makePng(), { timeoutMs: 999_999 });
+    expect(timeoutDelays.at(-1)).toBe(PNG_INSPECT_MAX_TIMEOUT_MS);
+    settle(stegoWorkers.at(-1)!, "inspectPngCarrier");
+    await pngInspectClamped;
+
+    // PNG extract default 15_000 / max 45_000
+    const pngExtractDef = client.extractFromPng(makePng());
+    expect(timeoutDelays.at(-1)).toBe(PNG_EXTRACT_DEFAULT_TIMEOUT_MS);
+    settle(stegoWorkers.at(-1)!, "extractFromPng");
+    await pngExtractDef;
+
+    const pngExtractClamped = client.extractFromPng(makePng(), undefined, { timeoutMs: 999_999 });
+    expect(timeoutDelays.at(-1)).toBe(PNG_EXTRACT_MAX_TIMEOUT_MS);
+    settle(stegoWorkers.at(-1)!, "extractFromPng");
+    await pngExtractClamped;
+
+    // PNG embed default 45_000 / max 90_000
+    const pngEmbedDef = client.embedInPng(makePng(), new Uint8Array(64));
+    expect(timeoutDelays.at(-1)).toBe(PNG_EMBED_DEFAULT_TIMEOUT_MS);
+    settle(stegoWorkers.at(-1)!, "embedInPng");
+    await pngEmbedDef;
+
+    const pngEmbedClamped = client.embedInPng(makePng(), new Uint8Array(64), undefined, { timeoutMs: 999_999 });
+    expect(timeoutDelays.at(-1)).toBe(PNG_EMBED_MAX_TIMEOUT_MS);
+    settle(stegoWorkers.at(-1)!, "embedInPng");
+    await pngEmbedClamped;
+  });
+
+  it("includes worker startup time in the deadline and terminates before postMessage", async () => {
+    let now = 500;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    const workers: ControlledMockWorker[] = [];
+    const client = createWorkerClient({
+      createCryptoWorker: () => {
+        now = 600; // Exceeds 50 ms deadline during construction
+        const w = new ControlledMockWorker();
+        workers.push(w);
+        return w;
+      },
+    });
+
+    const res = await client.inspectEnvelope(new Uint8Array(32), { timeoutMs: 50 });
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error.code).toBe("RESOURCE_LIMIT");
+      expect(res.error.reason).toBe("WORKER_TIMEOUT");
+    }
+    expect(workers[0]!.posted).toBeUndefined();
+    expect(workers[0]!.terminated).toBe(1);
+  });
+
+  it("never throws uncaught errors inside worker message handlers on malformed requests", async () => {
+    const cryptoPosted: CryptoWorkerEvent[] = [];
+    const cryptoScope: WorkerMessageScope<CryptoWorkerRequest, CryptoWorkerEvent> = {
+      onmessage: null,
+      postMessage: (msg) => cryptoPosted.push(msg),
+    };
+    await handleCryptoWorkerMessage(null as unknown as CryptoWorkerRequest, cryptoScope);
+    await handleCryptoWorkerMessage({ op: "bogus" } as unknown as CryptoWorkerRequest, cryptoScope);
+    expect(cryptoPosted).toHaveLength(2);
+    for (const ev of cryptoPosted) {
+      expect(ev.kind).toBe("result");
+      if (ev.kind === "result") {
+        expect(ev.result.ok).toBe(false);
+        if (!ev.result.ok) expect(ev.result.error.reason).toBe("WORKER_FAILED");
+      }
+    }
+
+    const stegoPosted: StegoWorkerEvent[] = [];
+    const stegoScope: WorkerMessageScope<StegoWorkerRequest, StegoWorkerEvent> = {
+      onmessage: null,
+      postMessage: (msg) => stegoPosted.push(msg),
+    };
+    handleStegoWorkerMessage(null as unknown as StegoWorkerRequest, stegoScope);
+    handleStegoWorkerMessage({ op: "bogus" } as unknown as StegoWorkerRequest, stegoScope);
+    expect(stegoPosted).toHaveLength(2);
+    for (const ev of stegoPosted) {
+      expect(ev.kind).toBe("result");
+      if (ev.kind === "result") {
+        expect(ev.result.ok).toBe(false);
+        if (!ev.result.ok) expect(ev.result.error.reason).toBe("WORKER_FAILED");
+      }
+    }
+  });
+
+  it("Phase 8 L-5: wipes Uint8Array buffers inside rejected or overdue worker replies", async () => {
+    let now = 1000;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    const workers: ControlledMockWorker[] = [];
+    const client = createWorkerClient({
+      createCryptoWorker: () => {
+        const w = new ControlledMockWorker();
+        workers.push(w);
+        return w;
+      },
+    });
+
+    const p = client.inspectEnvelope(new Uint8Array(32), { timeoutMs: 100 });
+    const overdueBuf = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+    now = 1500; // Past 100 ms deadline
+    workers[0]!.sendRaw({
+      kind: "result",
+      op: "inspectEnvelope",
+      result: { ok: true, value: { payload: overdueBuf } },
+    });
+    const res = await p;
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error.reason).toBe("WORKER_TIMEOUT");
+    // Overdue reply payload buffer must be wiped to all zeroes
+    expect(overdueBuf.every((b) => b === 0)).toBe(true);
+  });
+
+  it("falls back cleanly when a browser worker fails to load offline before sending any message", async () => {
+    const failedWorkers: ControlledMockWorker[] = [];
+    const client = createWorkerClient({
+      allowOfflineStartupFallback: true,
+      createStegoWorker: () => {
+        const w = new ControlledMockWorker();
+        failedWorkers.push(w);
+        queueMicrotask(() => {
+          w.onerror?.({ preventDefault() {} } as ErrorEvent);
+        });
+        return w;
+      },
+    });
+
+    const stages: string[] = [];
+    const res = await client.inspectPngCarrier(makeCarrierPng(16, 16), {
+      onProgress: (_pct, stage) => stages.push(stage),
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.value.width).toBe(16);
+      expect(res.value.height).toBe(16);
+    }
+    expect(failedWorkers[0]!.terminated).toBe(1);
+    expect(stages).toContain("decoding");
+  });
+});

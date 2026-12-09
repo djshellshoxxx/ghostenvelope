@@ -1,11 +1,17 @@
 /**
  * GhostEnvelope application entrypoint.
  * Enforces fail-closed top-frame clickjacking guard, hides the static file://
- * fallback banner on ES module boot, and mounts the accessible 6-view shell.
+ * fallback banner on ES module boot, and mounts all 6 accessible views.
  */
 
 import { clearChildren, el } from "./ui/dom.js";
 import { AppSession, type ViewId } from "./ui/state.js";
+import { renderAboutView } from "./ui/views/about-view.js";
+import { renderCreateView } from "./ui/views/create-view.js";
+import { renderGhostPayView } from "./ui/views/ghostpay-view.js";
+import { renderHelpView } from "./ui/views/help-view.js";
+import { renderOpenView } from "./ui/views/open-view.js";
+import { renderVerifyView } from "./ui/views/verify-view.js";
 
 const NAV_ITEMS: ReadonlyArray<{ id: ViewId; label: string }> = [
   { id: "create", label: "Create" },
@@ -21,6 +27,23 @@ function isFramed(): boolean {
     return window.top !== window.self;
   } catch {
     return true;
+  }
+}
+
+function buildView(view: ViewId, session: AppSession): HTMLElement {
+  switch (view) {
+    case "create":
+      return renderCreateView(session);
+    case "open":
+      return renderOpenView(session);
+    case "verify":
+      return renderVerifyView(session);
+    case "ghostpay":
+      return renderGhostPayView(session);
+    case "help":
+      return renderHelpView(session);
+    case "about":
+      return renderAboutView(session);
   }
 }
 
@@ -100,7 +123,11 @@ export function mountApp(): void {
       el(
         "div",
         { class: "header-controls" },
-        el("span", { class: "status-pill", title: "All operations run locally in your browser with zero uploads" }, "Local Only • Offline Ready"),
+        el(
+          "span",
+          { class: "status-pill", title: "All operations run locally in your browser with zero uploads" },
+          "Local Only • Offline Ready",
+        ),
         modeBtn,
         themeBtn,
         clearBtn,
@@ -138,21 +165,43 @@ export function mountApp(): void {
     ),
   );
 
+  // Cache mounted views per session generation so switching tabs preserves form state,
+  // while Clear Session tears down and rebuilds every view cleanly.
+  const viewContainers = new Map<ViewId, HTMLElement>();
+  let mountedGeneration = session.getState().sessionGeneration;
+
   const render = (): void => {
     const state = session.getState();
+
+    if (state.sessionGeneration !== mountedGeneration) {
+      mountedGeneration = state.sessionGeneration;
+      viewContainers.clear();
+      clearChildren(mainEl);
+    }
+
     for (const [id, btn] of navButtons.entries()) {
       if (id === state.activeView) btn.setAttribute("aria-current", "page");
       else btn.removeAttribute("aria-current");
     }
-    clearChildren(mainEl);
-    mainEl.appendChild(
-      el(
-        "section",
-        { class: "card" },
-        el("h2", undefined, NAV_ITEMS.find((n) => n.id === state.activeView)?.label ?? "GhostEnvelope"),
-        el("p", { class: "muted" }, "Static local-first shell active (GE01). Interactive workflows mount in Phase 5/6."),
-      ),
-    );
+
+    // If jumping to a specific Help anchor while Help is already mounted, rebuild Help
+    // so any prior search filter resets and the exact anchor scrolls & focuses cleanly.
+    if (state.activeView === "help" && state.pendingHelpAnchor !== null && viewContainers.has("help")) {
+      const prev = viewContainers.get("help");
+      if (prev && prev.parentElement === mainEl) mainEl.removeChild(prev);
+      viewContainers.delete("help");
+    }
+
+    let activePanel = viewContainers.get(state.activeView);
+    if (!activePanel) {
+      activePanel = el("div", { "data-panel": state.activeView }, buildView(state.activeView, session));
+      viewContainers.set(state.activeView, activePanel);
+      mainEl.appendChild(activePanel);
+    }
+
+    for (const [id, panel] of viewContainers.entries()) {
+      panel.hidden = id !== state.activeView;
+    }
   };
 
   session.subscribe(render);

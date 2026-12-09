@@ -1,0 +1,80 @@
+name: deploy-pages
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies reproducibly (scripts disabled)
+        run: npm ci --ignore-scripts
+      - name: Verify typecheck, lint, boundaries, licenses, and test suite
+        run: |
+          npm run typecheck
+          npm run lint
+          npm run check:boundaries
+          npm run check:licenses
+          npm test
+      - name: Build static web bundle and deterministic offline distribution
+        run: |
+          npm run build
+          npm run build:offline
+          npm run check:dist
+          (cd dist-offline && sha256sum -c SHA256SUMS.txt)
+          (cd dist-web/offline && sha256sum -c SHA256SUMS.txt)
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+      - name: Upload static site artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist-web
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+      - name: Post-deploy live smoke check
+        env:
+          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+        run: |
+          set -euo pipefail
+          URL="${PAGE_URL%/}/"
+          echo "Verifying live GitHub Pages deployment at ${URL}"
+          for attempt in 1 2 3 4 5; do
+            if curl -fsSL "${URL}" -o /tmp/live-index.html; then
+              break
+            fi
+            sleep 5
+          done
+          grep -q "default-src 'none'" /tmp/live-index.html
+          grep -q "connect-src 'none'" /tmp/live-index.html
+          grep -q "worker-src 'self'" /tmp/live-index.html
+          ! grep -iE '<(script|link|img|iframe)[^>]+(src|href)="https?://' /tmp/live-index.html
+          curl -fsSL "${URL}offline/SHA256SUMS.txt" -o /tmp/live-sums.txt
+          grep -q "ghostenvelope-offline.tar.gz" /tmp/live-sums.txt
+          grep -q "ghostenvelope-offline.zip" /tmp/live-sums.txt
+          echo "Live GitHub Pages CSP and offline distribution verification PASSED."

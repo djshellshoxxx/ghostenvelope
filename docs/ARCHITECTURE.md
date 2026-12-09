@@ -140,7 +140,7 @@ src/
 | `src/crypto/` | `src/shared/` | `@noble/hashes`, `@noble/ciphers`, `@noble/curves` | DOM, `fetch`, storage, `pako`, `png`, `ui` |
 | `src/envelope/` | `src/shared/`, `src/crypto/` | None | DOM, `fetch`, storage, `png`, `stego`, `ui` |
 | `src/png/` (core) | `src/shared/` | `pako` | DOM, canvas, `fetch`, storage, `crypto`, `ui` *(carve-out: preserved `decode-client.ts` & `decode-worker.ts` retain their GE05-B Worker APIs)* |
-| `src/stego/` | `src/shared/`, `src/png/`, `src/crypto/` | None | DOM, canvas, `fetch`, storage, `ghostpay`, `ui` |
+| `src/stego/` | `src/shared/`, `src/png/`, `src/crypto/`, `src/envelope/` | None | DOM, canvas, `fetch`, storage, `ghostpay`, `ui` |
 | `src/ghostpay/` | `src/shared/` | `@noble/curves`, `@noble/hashes`, `@noble/ciphers` | DOM, `fetch`, wallet, RPC, storage, `png`, `ui` |
 | `src/workers/` | `src/shared/`, `src/crypto/`, `src/envelope/`, `src/png/`, `src/stego/`, `src/ghostpay/` | None | DOM `document`, `fetch`, storage |
 | `src/help/` | `src/shared/`, `src/crypto/` (fingerprint/key demo helpers), `src/stego/capacity` | None | `fetch`, storage, external URLs |
