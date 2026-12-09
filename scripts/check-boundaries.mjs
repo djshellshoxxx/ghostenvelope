@@ -7,36 +7,62 @@ const SRC_DIR = join(ROOT, "src");
 const ALLOWED_INTERNAL = {
   shared: new Set(["shared"]),
   crypto: new Set(["crypto", "shared"]),
-  envelope: new Set(["envelope", "crypto", "shared"]),
+  policy: new Set(["policy", "shared"]),
+  "policy-store": new Set(["policy-store", "policy", "shared"]),
+  envelope: new Set(["envelope", "crypto", "policy", "shared"]),
+  metadata: new Set(["metadata", "shared"]),
   png: new Set(["png", "shared"]),
-  stego: new Set(["stego", "png", "crypto", "envelope", "shared"]),
+  bmp: new Set(["bmp", "shared"]),
+  jpeg: new Set(["jpeg", "metadata", "shared"]),
+  stego: new Set(["stego", "png", "bmp", "jpeg", "metadata", "crypto", "envelope", "shared"]),
+  carriers: new Set(["carriers", "png", "bmp", "jpeg", "stego", "metadata", "shared"]),
   ghostpay: new Set(["ghostpay", "shared"]),
-  workers: new Set(["workers", "shared", "crypto", "envelope", "png", "stego", "ghostpay"]),
-  help: new Set(["help", "shared", "crypto", "stego"]),
-  ui: new Set(["ui", "shared", "workers", "ghostpay", "help", "crypto"]),
-  main: new Set(["ui", "shared"]),
+  workers: new Set([
+    "workers",
+    "shared",
+    "crypto",
+    "policy",
+    "envelope",
+    "metadata",
+    "png",
+    "bmp",
+    "jpeg",
+    "stego",
+    "carriers",
+    "ghostpay",
+  ]),
+  help: new Set(["help", "shared", "crypto", "stego", "metadata"]),
+  ui: new Set(["ui", "shared", "policy", "policy-store", "metadata", "carriers", "workers", "ghostpay", "help", "crypto"]),
+  main: new Set(["ui", "shared", "policy", "policy-store"]),
+  "extract-main": new Set(["ui", "shared", "policy", "policy-store"]),
 };
 
 const ALLOWED_EXTERNAL = {
   shared: new Set(),
   crypto: new Set(["@noble/hashes", "@noble/ciphers", "@noble/curves"]),
+  policy: new Set(),
+  "policy-store": new Set(),
   envelope: new Set(),
+  metadata: new Set(),
   png: new Set(["pako"]),
+  bmp: new Set(),
+  jpeg: new Set(),
   stego: new Set(),
+  carriers: new Set(),
   ghostpay: new Set(["@noble/curves", "@noble/hashes", "@noble/ciphers"]),
   workers: new Set(),
   help: new Set(),
   ui: new Set(),
   main: new Set(),
+  "extract-main": new Set(),
 };
 
-const FORBIDDEN_PATTERNS = [
+const ALWAYS_FORBIDDEN_PATTERNS = [
   { name: "fetch()", re: /\bfetch\s*\(/ },
   { name: "XMLHttpRequest", re: /\bXMLHttpRequest\b/ },
   { name: "WebSocket", re: /\bWebSocket\b/ },
   { name: "EventSource", re: /\bEventSource\b/ },
   { name: "navigator.sendBeacon", re: /\bsendBeacon\b/ },
-  { name: "localStorage", re: /\blocalStorage\b/ },
   { name: "sessionStorage", re: /\bsessionStorage\b/ },
   { name: "indexedDB", re: /\bindexedDB\b/ },
   { name: "serviceWorker", re: /\bserviceWorker\b/ },
@@ -49,9 +75,32 @@ const FORBIDDEN_PATTERNS = [
   { name: "document.write", re: /\bdocument\.write\b/ },
   { name: "getImageData (Tor Canvas risk)", re: /\bgetImageData\b/ },
   { name: "window.ethereum (wallet forbidden)", re: /\bethereum\b/ },
+  { name: "navigator.locks (I2P non-secure-context forbidden)", re: /\bnavigator\.locks\b/ },
+  { name: "crypto.randomUUID (I2P non-secure-context forbidden)", re: /\brandomUUID\s*\(/ },
+];
+
+const POLICY_STORE_ONLY_PATTERNS = [
+  { name: "localStorage (strictly isolated to src/policy-store/)", re: /\blocalStorage\b/ },
+  { name: "StorageEvent (strictly isolated to src/policy-store/)", re: /\bStorageEvent\b/ },
 ];
 
 const PNG_WORKER_CARVEOUT = new Set(["src/png/decode-client.ts", "src/png/decode-worker.ts"]);
+const WORKER_POLICY_STORE_CLIENT_CARVEOUT = new Set(["src/workers/client.ts"]);
+const PURE_DOM_FREE_MODULES = new Set([
+  "shared",
+  "crypto",
+  "policy",
+  "envelope",
+  "metadata",
+  "png",
+  "bmp",
+  "jpeg",
+  "stego",
+  "carriers",
+  "ghostpay",
+  "workers",
+  "help",
+]);
 
 function walkTs(dir, out = []) {
   for (const entry of readdirSync(dir)) {
@@ -66,6 +115,7 @@ function walkTs(dir, out = []) {
 function getModule(relPath) {
   const parts = relPath.split("/");
   if (parts[0] === "src" && parts[1] === "main.ts") return "main";
+  if (parts[0] === "src" && parts[1] === "extract-main.ts") return "extract-main";
   return parts[1];
 }
 
@@ -88,7 +138,6 @@ function stripComments(src, blankStrings = false) {
   while (i < n) {
     const ch = src[i];
     const next = src[i + 1];
-    // Handle string and template literals (ignoring // or /* inside them)
     if (ch === "\"" || ch === "'" || ch === "`") {
       const quote = ch;
       out += ch;
@@ -109,13 +158,11 @@ function stripComments(src, blankStrings = false) {
       }
       continue;
     }
-    // Line comment
     if (ch === "/" && next === "/") {
       i += 2;
       while (i < n && src[i] !== "\n") i++;
       continue;
     }
-    // Block comment
     if (ch === "/" && next === "*") {
       i += 2;
       while (i + 1 < n && !(src[i] === "*" && src[i + 1] === "/")) i++;
@@ -139,13 +186,21 @@ for (const file of files) {
   const codeWithStrings = stripComments(text, false);
   const codeOnly = stripComments(text, true);
 
-  for (const { name, re } of FORBIDDEN_PATTERNS) {
+  for (const { name, re } of ALWAYS_FORBIDDEN_PATTERNS) {
     if (re.test(codeOnly)) {
       errors.push(`${rel}: forbidden API usage (${name})`);
     }
   }
 
-  if (["shared", "crypto", "envelope", "png", "stego", "ghostpay", "workers", "help"].includes(mod) && !PNG_WORKER_CARVEOUT.has(rel)) {
+  if (mod !== "policy-store") {
+    for (const { name, re } of POLICY_STORE_ONLY_PATTERNS) {
+      if (re.test(codeOnly)) {
+        errors.push(`${rel}: forbidden API usage (${name})`);
+      }
+    }
+  }
+
+  if (PURE_DOM_FREE_MODULES.has(mod) && !PNG_WORKER_CARVEOUT.has(rel)) {
     if (/\b(document|window|HTMLElement)\b/.test(codeOnly)) {
       errors.push(`${rel}: DOM global used in pure domain module "${mod}"`);
     }
@@ -162,8 +217,13 @@ for (const file of files) {
         continue;
       }
       const targetMod = getModule(targetRel);
-      if (!ALLOWED_INTERNAL[mod].has(targetMod)) {
+      const allowedByCarveout =
+        WORKER_POLICY_STORE_CLIENT_CARVEOUT.has(rel) && targetMod === "policy-store";
+      if (!ALLOWED_INTERNAL[mod].has(targetMod) && !allowedByCarveout) {
         errors.push(`${rel}: forbidden internal import from "${mod}" to "${targetMod}" (${spec})`);
+      }
+      if (mod === "extract-main" && /create-view|help-view|about-view/.test(targetRel)) {
+        errors.push(`${rel}: standalone extract-main must not import non-extractor view "${targetRel}"`);
       }
     } else {
       const pkg = externalPkgName(spec);

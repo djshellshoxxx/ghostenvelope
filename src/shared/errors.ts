@@ -14,7 +14,9 @@ export type GhostEnvelopeErrorCode =
   | "RESOURCE_LIMIT"
   | "CANCELLED"
   | "INVALID_KEY"
-  | "GHOSTPAY_VALIDATION_FAILED";
+  | "GHOSTPAY_VALIDATION_FAILED"
+  | "ENVELOPE_EXPIRED"
+  | "STORAGE_UNAVAILABLE";
 
 export interface GhostEnvelopeError {
   readonly code: GhostEnvelopeErrorCode;

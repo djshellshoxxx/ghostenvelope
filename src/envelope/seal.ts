@@ -457,3 +457,12 @@ export async function sealEnvelope(
     }
   }
 }
+
+export {
+  computeV2SlotCapacity,
+  sealDeniableEnvelope,
+  type DeniableCompartmentRequest,
+  type DeviceKeyRegistration,
+  type SealDeniableRequest,
+  type SealedDeniableEnvelope,
+} from "./deniable.js";
