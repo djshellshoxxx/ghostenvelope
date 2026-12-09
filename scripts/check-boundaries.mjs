@@ -1,0 +1,135 @@
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join, relative, resolve, dirname } from "node:path";
+
+const ROOT = resolve(process.cwd());
+const SRC_DIR = join(ROOT, "src");
+
+const ALLOWED_INTERNAL = {
+  shared: new Set(["shared"]),
+  crypto: new Set(["crypto", "shared"]),
+  envelope: new Set(["envelope", "crypto", "shared"]),
+  png: new Set(["png", "shared"]),
+  stego: new Set(["stego", "png", "crypto", "shared"]),
+  ghostpay: new Set(["ghostpay", "shared"]),
+  workers: new Set(["workers", "shared", "crypto", "envelope", "png", "stego", "ghostpay"]),
+  help: new Set(["help", "shared", "crypto", "stego"]),
+  ui: new Set(["ui", "shared", "workers", "ghostpay", "help", "crypto"]),
+  main: new Set(["ui", "shared"]),
+};
+
+const ALLOWED_EXTERNAL = {
+  shared: new Set(),
+  crypto: new Set(["@noble/hashes", "@noble/ciphers", "@noble/curves"]),
+  envelope: new Set(),
+  png: new Set(["pako"]),
+  stego: new Set(),
+  ghostpay: new Set(["@noble/curves", "@noble/hashes", "@noble/ciphers"]),
+  workers: new Set(),
+  help: new Set(),
+  ui: new Set(),
+  main: new Set(),
+};
+
+const FORBIDDEN_PATTERNS = [
+  { name: "fetch()", re: /\bfetch\s*\(/ },
+  { name: "XMLHttpRequest", re: /\bXMLHttpRequest\b/ },
+  { name: "WebSocket", re: /\bWebSocket\b/ },
+  { name: "EventSource", re: /\bEventSource\b/ },
+  { name: "navigator.sendBeacon", re: /\bsendBeacon\b/ },
+  { name: "localStorage", re: /\blocalStorage\b/ },
+  { name: "sessionStorage", re: /\bsessionStorage\b/ },
+  { name: "indexedDB", re: /\bindexedDB\b/ },
+  { name: "serviceWorker", re: /\bserviceWorker\b/ },
+  { name: "BroadcastChannel", re: /\bBroadcastChannel\b/ },
+  { name: "SharedWorker", re: /\bSharedWorker\b/ },
+  { name: "document.cookie", re: /\bdocument\.cookie\b/ },
+  { name: "innerHTML", re: /\binnerHTML\b/ },
+  { name: "outerHTML", re: /\bouterHTML\b/ },
+  { name: "insertAdjacentHTML", re: /\binsertAdjacentHTML\b/ },
+  { name: "document.write", re: /\bdocument\.write\b/ },
+  { name: "getImageData (Tor Canvas risk)", re: /\bgetImageData\b/ },
+  { name: "window.ethereum (wallet forbidden)", re: /\bethereum\b/ },
+];
+
+const PNG_WORKER_CARVEOUT = new Set(["src/png/decode-client.ts", "src/png/decode-worker.ts"]);
+
+function walkTs(dir, out = []) {
+  for (const entry of readdirSync(dir)) {
+    const full = join(dir, entry);
+    const st = statSync(full);
+    if (st.isDirectory()) walkTs(full, out);
+    else if (entry.endsWith(".ts")) out.push(full);
+  }
+  return out;
+}
+
+function getModule(relPath) {
+  const parts = relPath.split("/");
+  if (parts[0] === "src" && parts[1] === "main.ts") return "main";
+  return parts[1];
+}
+
+function externalPkgName(spec) {
+  if (spec.startsWith("@")) {
+    const [scope, pkg] = spec.split("/");
+    return `${scope}/${pkg}`;
+  }
+  return spec.split("/")[0];
+}
+
+const errors = [];
+const files = walkTs(SRC_DIR);
+const importRe = /(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?["']([^"']+)["']|import\(["']([^"']+)["']\)/g;
+
+for (const file of files) {
+  const rel = relative(ROOT, file).replace(/\\/g, "/");
+  const mod = getModule(rel);
+  if (!(mod in ALLOWED_INTERNAL)) {
+    errors.push(`${rel}: unknown top-level module "${mod}"`);
+    continue;
+  }
+  const text = readFileSync(file, "utf8");
+  const stripped = text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
+
+  for (const { name, re } of FORBIDDEN_PATTERNS) {
+    if (re.test(stripped)) {
+      errors.push(`${rel}: forbidden API usage (${name})`);
+    }
+  }
+
+  if (["shared", "crypto", "envelope", "png", "stego", "ghostpay"].includes(mod) && !PNG_WORKER_CARVEOUT.has(rel)) {
+    if (/\b(document|window|HTMLElement)\b/.test(stripped)) {
+      errors.push(`${rel}: DOM global used in pure domain module "${mod}"`);
+    }
+  }
+
+  for (const m of stripped.matchAll(importRe)) {
+    const spec = m[1] ?? m[2];
+    if (!spec) continue;
+    if (spec.startsWith(".")) {
+      const target = resolve(dirname(file), spec.replace(/\.js$/, ".ts"));
+      const targetRel = relative(ROOT, target).replace(/\\/g, "/");
+      if (!targetRel.startsWith("src/")) {
+        errors.push(`${rel}: relative import escapes src/ -> "${spec}"`);
+        continue;
+      }
+      const targetMod = getModule(targetRel);
+      if (!ALLOWED_INTERNAL[mod].has(targetMod)) {
+        errors.push(`${rel}: forbidden internal import from "${mod}" to "${targetMod}" (${spec})`);
+      }
+    } else {
+      const pkg = externalPkgName(spec);
+      if (!ALLOWED_EXTERNAL[mod].has(pkg)) {
+        errors.push(`${rel}: forbidden external import "${pkg}" in module "${mod}" (${spec})`);
+      }
+    }
+  }
+}
+
+if (errors.length > 0) {
+  console.error("Module boundary verification FAILED:");
+  for (const e of errors) console.error(`  - ${e}`);
+  process.exit(1);
+}
+
+console.log(`Module boundary verification PASSED (${files.length} source files checked).`);
