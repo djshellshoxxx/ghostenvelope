@@ -1,16 +1,20 @@
 /**
- * Browser Web Worker orchestration client implementing the frozen
- * `GhostEnvelopeWorkerClient` contract (docs/ARCHITECTURE.md §4 & §5).
+ * Browser Web Worker orchestration client implementing the GhostEnvelope v1+v2
+ * `GhostEnvelopeWorkerClient` contract (docs/ARCHITECTURE.md §1 #4–5, §4 & §5).
  *
- * Lifecycle & security invariants (GE05-B rigor):
+ * Lifecycle & security invariants:
  * - Single active job per independent domain slot (`crypto` and `stego`).
  * - Concurrent job in an occupied domain returns `RESOURCE_LIMIT` / `JOB_BUSY`
  *   immediately WITHOUT copying input buffers or constructing a worker.
  * - Rejects cross-realm `SharedArrayBuffer` inputs BEFORE copying.
  * - Snapshots only bounded input views into fresh `Uint8Array<ArrayBuffer>`
  *   copies and transfers them cleanly; caller buffers remain untouched.
- * - Enforces `AbortSignal` (`CANCELLED`), KDF-scaled / domain timeouts
- *   (`WORKER_TIMEOUT`), and overdue-reply rejection.
+ * - Enforces `AbortSignal` (`CANCELLED`), KDF-scaled / 2x dual-KDF / domain
+ *   timeouts (`WORKER_TIMEOUT`), 10s I2P online worker boot watchdog, and
+ *   overdue-reply rejection.
+ * - Bridges `GENV` v2 `openEnvelope` policy hooks (`resolveDeviceKey`,
+ *   `claimPolicy`) over two-phase worker <-> client RPC so workers stay 100%
+ *   storage-free and unapproved plaintext never leaves `crypto-worker.ts`.
  * - Terminates the worker, detaches handlers, clears timers, wipes untransferred
  *   snapshots, and releases the domain slot on EVERY exit path.
  * - Sanitizes and rebuilds all worker replies, dropping extra fields and
@@ -18,6 +22,8 @@
  */
 
 import {
+  APP_BMP_LIMITS,
+  APP_JPEG_LIMITS,
   APP_PNG_LIMITS,
   ARGON2_BOUNDS,
   ARGON2_PRESETS,
@@ -26,10 +32,18 @@ import {
   GEKB_VERSION,
   GENV_HEADER_BASE_BYTES,
   GENV_MAGIC,
+  GENV_V2_HEADER_BASE_BYTES,
+  GENV_V2_MAX_HPKE_SLOTS_PER_COMPARTMENT,
+  GENV_V2_MAX_SLOT_CAPACITY_BYTES,
+  GENV_V2_MIN_SLOT_CAPACITY_BYTES,
+  GENV_V2_SHARED_ARGON2_BYTES,
+  GENV_V2_VERSION,
   GENV_VERSION,
   HARD_MAX_PAYLOAD_BYTES,
   MAX_ARCHIVE_FILES,
   MAX_ENVELOPE_OVERHEAD_BYTES,
+  MAX_EXPIRY_TIMESTAMP_MS,
+  MAX_EXTRACTION_LIMIT,
   MAX_RECIPIENT_SLOTS,
   PAYLOAD_KIND_ID,
   SLOT_HPKE_BODY_BYTES,
@@ -47,14 +61,36 @@ import {
   type Result,
 } from "../shared/index.js";
 import type { KeyPair } from "../crypto/index.js";
+import {
+  isNonZeroPolicyIdHex,
+  isValidPolicyIdHex,
+  validateAuthenticatedEnvelopePolicy,
+  type AuthenticatedEnvelopePolicy,
+  type DeviceKeyLookupResult,
+  type EnvelopePolicyHooks,
+  type OpenedPolicySummary,
+  type PolicyClaimResult,
+} from "../policy/index.js";
 import type {
   ArchiveFileEntry,
+  DeniableCompartmentRequest,
+  DeviceKeyRegistration,
   EnvelopeInspection,
   OpenedEnvelope,
   RecipientSpec,
+  SealDeniableRequest,
   SealRequest,
+  SealedDeniableEnvelope,
   UnlockCredential,
 } from "../envelope/index.js";
+import type {
+  MetadataCategory,
+  MetadataDiffEntry,
+  MetadataExportPlan,
+  MetadataField,
+  MetadataFieldStatus,
+  MetadataSourceContainer,
+} from "../metadata/index.js";
 import type {
   GhostPayInspection,
   GhostPayLockedInspection,
@@ -69,8 +105,23 @@ import type {
   StegoExtractResult,
 } from "../stego/index.js";
 import type { AncillaryChunkInfo } from "../png/index.js";
+import type {
+  CarrierEmbedResult,
+  CarrierExportOptions,
+  CarrierExtractResult,
+  CarrierInspection,
+  ImageTransformOptions,
+  QualifiedCarrierFormat,
+} from "../carriers/index.js";
 import {
+  CARRIER_EMBED_DEFAULT_TIMEOUT_MS,
+  CARRIER_EMBED_MAX_TIMEOUT_MS,
+  CARRIER_EXTRACT_DEFAULT_TIMEOUT_MS,
+  CARRIER_EXTRACT_MAX_TIMEOUT_MS,
+  CARRIER_INSPECT_DEFAULT_TIMEOUT_MS,
+  CARRIER_INSPECT_MAX_TIMEOUT_MS,
   CRYPTO_BASE_TIMEOUT_MS,
+  CRYPTO_DUAL_KDF_MAX_TIMEOUT_MS,
   CRYPTO_MAX_TIMEOUT_MS,
   PNG_EMBED_DEFAULT_TIMEOUT_MS,
   PNG_EMBED_MAX_TIMEOUT_MS,
@@ -78,23 +129,26 @@ import {
   PNG_EXTRACT_MAX_TIMEOUT_MS,
   PNG_INSPECT_DEFAULT_TIMEOUT_MS,
   PNG_INSPECT_MAX_TIMEOUT_MS,
+  WORKER_BOOT_WATCHDOG_MS,
   computeCryptoTimeoutMs,
   safeWipeBytes,
   sanitizeProgressEvent,
   sanitizeWorkerError,
   type CryptoKdfTimeoutHint,
   type CryptoWorkerEvent,
+  type CryptoWorkerJobRequest,
   type CryptoWorkerOp,
   type CryptoWorkerRequest,
+  type CryptoWorkerRpcReply,
   type StegoWorkerEvent,
   type StegoWorkerOp,
   type StegoWorkerRequest,
   type WorkerMessageScope,
 } from "./protocol.js";
-import { handleCryptoWorkerMessage } from "./crypto-worker.js";
+import { attachCryptoWorker } from "./crypto-worker.js";
 import { handleStegoWorkerMessage } from "./stego-worker.js";
 
-// --- Frozen Worker Client Contract (docs/ARCHITECTURE.md §4) ---
+// --- Worker Client Contract (v1 preserved + v2 deniable & unified carriers) ---
 
 export interface WorkerCallOptions {
   readonly signal?: AbortSignal;
@@ -102,12 +156,21 @@ export interface WorkerCallOptions {
   readonly onProgress?: (percent: number, stage: string) => void;
 }
 
+export interface OpenEnvelopeWorkerOptions extends WorkerCallOptions {
+  /** Optional main-thread expiration/device-key policy hooks (bridged over two-phase RPC). */
+  readonly policyHooks?: EnvelopePolicyHooks;
+}
+
 export interface GhostEnvelopeWorkerClient {
   sealEnvelope(req: SealRequest, opts?: WorkerCallOptions): Promise<Result<Uint8Array>>;
+  sealDeniable(
+    req: SealDeniableRequest,
+    opts?: WorkerCallOptions,
+  ): Promise<Result<SealedDeniableEnvelope>>;
   openEnvelope(
     bytes: Uint8Array,
     cred: UnlockCredential,
-    opts?: WorkerCallOptions,
+    opts?: OpenEnvelopeWorkerOptions,
   ): Promise<Result<OpenedEnvelope>>;
   inspectEnvelope(bytes: Uint8Array, opts?: WorkerCallOptions): Promise<Result<EnvelopeInspection>>;
   exportKeyBackup(
@@ -140,6 +203,21 @@ export interface GhostEnvelopeWorkerClient {
     extractOpts?: StegoExtractOptions,
     opts?: WorkerCallOptions,
   ): Promise<Result<StegoExtractResult>>;
+  inspectCarrier(
+    carrierBytes: Uint8Array,
+    opts?: WorkerCallOptions,
+  ): Promise<Result<CarrierInspection>>;
+  embedCarrier(
+    sourceBytes: Uint8Array,
+    envelopeBytes: Uint8Array,
+    options: CarrierExportOptions,
+    opts?: WorkerCallOptions,
+  ): Promise<Result<CarrierEmbedResult>>;
+  extractCarrier(
+    carrierBytes: Uint8Array,
+    extractOpts?: { readonly placementKey?: string },
+    opts?: WorkerCallOptions,
+  ): Promise<Result<CarrierExtractResult>>;
 }
 
 // --- Injectable Worker interfaces for deterministic testing ---
@@ -167,10 +245,52 @@ export interface WorkerFactories {
 type WorkerDomain = "crypto" | "stego";
 
 const MAX_ENVELOPE_FILE_BYTES = HARD_MAX_PAYLOAD_BYTES + MAX_ENVELOPE_OVERHEAD_BYTES;
+const MAX_CARRIER_FILE_BYTES = Math.max(
+  APP_PNG_LIMITS.maxFileBytes,
+  APP_BMP_LIMITS.maxFileBytes,
+  APP_JPEG_LIMITS.maxFileBytes,
+);
 const MAX_GHOSTPAY_ARTIFACT_BYTES = 65_536;
 const MAX_KEY_BACKUP_INPUT_BYTES = 65_536;
 const MAX_RAW_KEY_INPUT_BYTES = 1_024;
 const GHOSTPAY_MAX_SCRYPT_N = 131_072;
+const MAX_METADATA_SUMMARY_FIELDS = 256;
+const MAX_METADATA_DIFF_ENTRIES = 512;
+const MAX_METADATA_WARNINGS = 128;
+
+const VALID_METADATA_CATEGORIES: ReadonlySet<string> = new Set<MetadataCategory>([
+  "camera",
+  "software",
+  "dimensions",
+  "color",
+  "location-sensitive",
+  "identifier-sensitive",
+  "ai-workflow",
+  "descriptive",
+]);
+
+const VALID_METADATA_STATUSES: ReadonlySet<string> = new Set<MetadataFieldStatus>([
+  "preserved",
+  "removed",
+  "modified",
+  "user-supplied",
+  "synthetic-preset",
+  "unsupported-by-format",
+]);
+
+const VALID_METADATA_CONTAINERS: ReadonlySet<string> = new Set<MetadataSourceContainer>([
+  "exif",
+  "png-text",
+  "png-itxt",
+  "png-ztxt",
+  "png-phys",
+  "png-srgb",
+  "png-gama",
+  "png-ancillary",
+  "bmp-dib",
+  "profile",
+  "user",
+]);
 
 // --- Default Vite 7 static ES module worker constructors ---
 
@@ -264,18 +384,42 @@ function readU32BE(buf: Uint8Array, offset: number): number {
   );
 }
 
-/** O(1) header peek for valid GENV v1 Argon2id KDF cost (never parses chunks). */
+/**
+ * O(1) header peek for valid `GENV` v1 or `GENV` v2 Argon2id KDF cost
+ * (never parses chunks):
+ * - v1: scans `1..16` recipient slot headers for `SLOT_TYPE.ARGON2ID_PW`.
+ * - v2: reads shared Argon2id header directly at `[32, 41)` (`memoryKiB[32..36)`,
+ *   `iterations[36..40)`, `parallelism[40]`).
+ */
 function peekEnvelopeKdfHint(bytes: Uint8Array): CryptoKdfTimeoutHint | undefined {
   if (
-    bytes.byteLength < GENV_HEADER_BASE_BYTES ||
+    bytes.byteLength < 5 ||
     bytes[0] !== GENV_MAGIC[0] ||
     bytes[1] !== GENV_MAGIC[1] ||
     bytes[2] !== GENV_MAGIC[2] ||
-    bytes[3] !== GENV_MAGIC[3] ||
-    bytes[4] !== GENV_VERSION
+    bytes[3] !== GENV_MAGIC[3]
   ) {
     return undefined;
   }
+
+  const version = bytes[4]!;
+
+  if (version === GENV_V2_VERSION) {
+    if (bytes.byteLength < GENV_V2_HEADER_BASE_BYTES + GENV_V2_SHARED_ARGON2_BYTES) {
+      return undefined;
+    }
+    const memoryKiB = readU32BE(bytes, 32);
+    const iterations = readU32BE(bytes, 36);
+    const parallelism = bytes[40]!;
+    return isValidArgon2Hint(memoryKiB, iterations, parallelism)
+      ? { memoryKiB, iterations }
+      : undefined;
+  }
+
+  if (version !== GENV_VERSION || bytes.byteLength < GENV_HEADER_BASE_BYTES) {
+    return undefined;
+  }
+
   const recipientCount = bytes[24]!;
   if (recipientCount < 1 || recipientCount > MAX_RECIPIENT_SLOTS) return undefined;
 
@@ -328,7 +472,7 @@ function peekKeyBackupKdfHint(bytes: Uint8Array): CryptoKdfTimeoutHint | undefin
     : undefined;
 }
 
-function resolvePresetHint(preset: Argon2Preset | undefined): CryptoKdfTimeoutHint {
+function resolvePresetHint(preset: Argon2Preset | undefined): Pick<Argon2Params, "memoryKiB" | "iterations"> {
   if (preset === "mobile-tor" || preset === "standard" || preset === "high") {
     return ARGON2_PRESETS[preset];
   }
@@ -354,6 +498,53 @@ function peekSealRequestKdfHint(req: SealRequest): CryptoKdfTimeoutHint | undefi
   return undefined;
 }
 
+function peekSealDeniableKdfHint(req: SealDeniableRequest): {
+  readonly hint?: CryptoKdfTimeoutHint;
+  readonly maxTimeoutMs: number;
+} {
+  if (!req || typeof req !== "object") {
+    return { maxTimeoutMs: CRYPTO_MAX_TIMEOUT_MS };
+  }
+  const primaryHasPw =
+    req.primary !== null &&
+    typeof req.primary === "object" &&
+    typeof req.primary.password === "string";
+  const decoyHasPw =
+    req.decoy !== undefined &&
+    req.decoy !== null &&
+    typeof req.decoy === "object" &&
+    typeof req.decoy.password === "string";
+
+  const pwCount = (primaryHasPw ? 1 : 0) + (decoyHasPw ? 1 : 0);
+  if (pwCount === 0) {
+    return { maxTimeoutMs: CRYPTO_MAX_TIMEOUT_MS };
+  }
+
+  let baseKdf: Pick<Argon2Params, "memoryKiB" | "iterations">;
+  if (
+    req.kdfParams &&
+    typeof req.kdfParams === "object" &&
+    isValidArgon2Hint(req.kdfParams.memoryKiB, req.kdfParams.iterations, req.kdfParams.parallelism)
+  ) {
+    baseKdf = {
+      memoryKiB: req.kdfParams.memoryKiB,
+      iterations: req.kdfParams.iterations,
+    };
+  } else {
+    baseKdf = resolvePresetHint(req.kdfPreset);
+  }
+
+  const kdfCount: 1 | 2 = pwCount === 2 ? 2 : 1;
+  return {
+    hint: {
+      memoryKiB: baseKdf.memoryKiB,
+      iterations: baseKdf.iterations,
+      kdfCount,
+    },
+    maxTimeoutMs: kdfCount === 2 ? CRYPTO_DUAL_KDF_MAX_TIMEOUT_MS : CRYPTO_MAX_TIMEOUT_MS,
+  };
+}
+
 // --- Snapshot copying (bounded view -> owned transferable ArrayBuffer) ---
 
 function snapshotUint8Array(
@@ -366,6 +557,218 @@ function snapshotUint8Array(
   transfers.push(copy.buffer);
   snapshots.push(copy);
   return copy;
+}
+
+function validateDeniableCompartmentInputs(
+  comp: DeniableCompartmentRequest,
+  label: string,
+): Result<void> {
+  if (comp === null || typeof comp !== "object") {
+    return err(
+      "MALFORMED_ENVELOPE",
+      "INVALID_SEAL_REQUEST",
+      `${label} compartment must be an object.`,
+    );
+  }
+  if (comp.payload !== undefined) {
+    if (!isUint8Array(comp.payload)) {
+      return err("MALFORMED_PAYLOAD", "INVALID_PAYLOAD_BUFFER", "Payload must be a non-shared Uint8Array.");
+    }
+    if (isSharedBuffer(comp.payload)) return sharedInputErr();
+    if (comp.payload.byteLength > GENV_V2_MAX_SLOT_CAPACITY_BYTES) {
+      return err(
+        "RESOURCE_LIMIT",
+        "SLOT_CAPACITY_EXCEEDED",
+        "Compartment payload exceeds the 32 MiB GENV v2 ceiling.",
+      );
+    }
+  }
+  if (comp.archiveEntries !== undefined) {
+    if (!Array.isArray(comp.archiveEntries)) {
+      return err("MALFORMED_PAYLOAD", "INVALID_ARCHIVE_ENTRY", "Archive entries must be an array.");
+    }
+    if (comp.archiveEntries.length > MAX_ARCHIVE_FILES) {
+      return err(
+        "RESOURCE_LIMIT",
+        "ARCHIVE_FILE_COUNT_EXCEEDED",
+        "Archive exceeds the maximum limit of 64 files.",
+      );
+    }
+    let totalBytes = 0;
+    for (let i = 0; i < comp.archiveEntries.length; i++) {
+      const entry = comp.archiveEntries[i];
+      if (entry === null || typeof entry !== "object") {
+        return err("MALFORMED_PAYLOAD", "INVALID_ARCHIVE_ENTRY", "Archive entry is malformed.");
+      }
+      if (!isUint8Array(entry.bytes)) {
+        return err(
+          "MALFORMED_PAYLOAD",
+          "INVALID_ARCHIVE_FILE_BYTES",
+          "Archive entry bytes must be a non-shared Uint8Array.",
+        );
+      }
+      if (isSharedBuffer(entry.bytes)) return sharedInputErr();
+      totalBytes += entry.bytes.byteLength;
+      if (totalBytes > GENV_V2_MAX_SLOT_CAPACITY_BYTES) {
+        return err(
+          "RESOURCE_LIMIT",
+          "SLOT_CAPACITY_EXCEEDED",
+          "Archive exceeds the 32 MiB GENV v2 compartment ceiling.",
+        );
+      }
+    }
+  }
+  if (comp.x25519PublicKeys !== undefined) {
+    if (!Array.isArray(comp.x25519PublicKeys)) {
+      return err("INVALID_KEY", "INVALID_X25519_PUBLIC_KEY", "X25519 public keys must be an array.");
+    }
+    if (comp.x25519PublicKeys.length > GENV_V2_MAX_HPKE_SLOTS_PER_COMPARTMENT) {
+      return err(
+        "MALFORMED_ENVELOPE",
+        "INVALID_HPKE_SLOT_COUNT",
+        "GENV v2 supports at most 8 X25519 recipient keys per compartment.",
+      );
+    }
+    for (let i = 0; i < comp.x25519PublicKeys.length; i++) {
+      const pk = comp.x25519PublicKeys[i];
+      if (!isUint8Array(pk)) {
+        return err(
+          "INVALID_KEY",
+          "INVALID_X25519_PUBLIC_KEY",
+          "Recipient X25519 public key is invalid or non-canonical.",
+        );
+      }
+      if (isSharedBuffer(pk)) return sharedInputErr();
+      if (pk.byteLength > MAX_RAW_KEY_INPUT_BYTES) {
+        return err(
+          "INVALID_KEY",
+          "INVALID_X25519_PUBLIC_KEY",
+          "Recipient X25519 public key is invalid or non-canonical.",
+        );
+      }
+    }
+  }
+  return ok(undefined);
+}
+
+function cloneDeniableCompartment(
+  comp: DeniableCompartmentRequest,
+  transfers: ArrayBuffer[],
+  snapshots: Uint8Array[],
+): DeniableCompartmentRequest {
+  const payloadCopy =
+    comp.payload !== undefined ? snapshotUint8Array(comp.payload, transfers, snapshots) : undefined;
+  const archiveCopies =
+    comp.archiveEntries !== undefined
+      ? comp.archiveEntries.map((entry) => ({
+          filename: entry.filename,
+          mimeType: entry.mimeType,
+          bytes: snapshotUint8Array(entry.bytes, transfers, snapshots),
+        }))
+      : undefined;
+  const pkCopies =
+    comp.x25519PublicKeys !== undefined
+      ? comp.x25519PublicKeys.map((pk) => snapshotUint8Array(pk, transfers, snapshots))
+      : undefined;
+  const policyCopy =
+    comp.policy !== undefined && comp.policy !== null && typeof comp.policy === "object"
+      ? {
+          ...(comp.policy.expiresAtMs !== undefined ? { expiresAtMs: comp.policy.expiresAtMs } : {}),
+          ...(comp.policy.durationPreset !== undefined
+            ? { durationPreset: comp.policy.durationPreset }
+            : {}),
+          ...(comp.policy.customDurationMs !== undefined
+            ? { customDurationMs: comp.policy.customDurationMs }
+            : {}),
+          ...(comp.policy.maxExtractions !== undefined
+            ? { maxExtractions: comp.policy.maxExtractions }
+            : {}),
+          ...(comp.policy.isDeviceBound !== undefined
+            ? { isDeviceBound: comp.policy.isDeviceBound }
+            : {}),
+          ...(comp.policy.expireOnSessionEnd !== undefined
+            ? { expireOnSessionEnd: comp.policy.expireOnSessionEnd }
+            : {}),
+        }
+      : comp.policy;
+
+  return {
+    kind: comp.kind,
+    ...(payloadCopy !== undefined ? { payload: payloadCopy } : {}),
+    ...(archiveCopies !== undefined ? { archiveEntries: archiveCopies } : {}),
+    ...(comp.filename !== undefined ? { filename: comp.filename } : {}),
+    ...(comp.mimeType !== undefined ? { mimeType: comp.mimeType } : {}),
+    ...(comp.password !== undefined ? { password: comp.password } : {}),
+    ...(pkCopies !== undefined ? { x25519PublicKeys: pkCopies } : {}),
+    ...(policyCopy !== undefined ? { policy: policyCopy } : {}),
+  };
+}
+
+function cloneCarrierExportOptions(options: CarrierExportOptions): CarrierExportOptions {
+  let transformCopy: ImageTransformOptions | undefined;
+  if (options.transform !== undefined && options.transform !== null && typeof options.transform === "object") {
+    const t = options.transform;
+    transformCopy = {
+      ...(t.targetWidth !== undefined ? { targetWidth: t.targetWidth } : {}),
+      ...(t.targetHeight !== undefined ? { targetHeight: t.targetHeight } : {}),
+      ...(t.preserveAspectRatio !== undefined ? { preserveAspectRatio: t.preserveAspectRatio } : {}),
+      ...(t.crop !== undefined && t.crop !== null && typeof t.crop === "object"
+        ? {
+            crop: {
+              x: t.crop.x,
+              y: t.crop.y,
+              width: t.crop.width,
+              height: t.crop.height,
+            },
+          }
+        : {}),
+      ...(t.applyExifOrientation !== undefined
+        ? { applyExifOrientation: t.applyExifOrientation }
+        : {}),
+    };
+  }
+
+  let metadataPlanCopy: MetadataExportPlan | undefined;
+  if (
+    options.metadataPlan !== undefined &&
+    options.metadataPlan !== null &&
+    typeof options.metadataPlan === "object"
+  ) {
+    const m = options.metadataPlan;
+    metadataPlanCopy = {
+      mode: m.mode,
+      ...(m.profileId !== undefined ? { profileId: m.profileId } : {}),
+      ...(Array.isArray(m.userFields)
+        ? {
+            userFields: m.userFields.map((u) =>
+              u !== null && typeof u === "object" ? { key: u.key, value: u.value } : u,
+            ),
+          }
+        : {}),
+      ...(m.dpi !== undefined ? { dpi: m.dpi } : {}),
+      ...(m.includeColorSpace !== undefined ? { includeColorSpace: m.includeColorSpace } : {}),
+      ...(m.includeProfileIdentityLabels !== undefined
+        ? { includeProfileIdentityLabels: m.includeProfileIdentityLabels }
+        : {}),
+      ...(Array.isArray(m.allowConfirmedSensitiveKeys)
+        ? { allowConfirmedSensitiveKeys: [...m.allowConfirmedSensitiveKeys] }
+        : {}),
+      ...(m.customFilename !== undefined ? { customFilename: m.customFilename } : {}),
+    };
+  }
+
+  return {
+    format: options.format,
+    ...(options.lsbDepth !== undefined ? { lsbDepth: options.lsbDepth } : {}),
+    ...(options.placementKey !== undefined ? { placementKey: options.placementKey } : {}),
+    ...(options.pngCompressionLevel !== undefined
+      ? { pngCompressionLevel: options.pngCompressionLevel }
+      : {}),
+    ...(options.jpegQuality !== undefined ? { jpegQuality: options.jpegQuality } : {}),
+    ...(options.jpegSubsampling !== undefined ? { jpegSubsampling: options.jpegSubsampling } : {}),
+    ...(transformCopy !== undefined ? { transform: transformCopy } : {}),
+    ...(metadataPlanCopy !== undefined ? { metadataPlan: metadataPlanCopy } : {}),
+  };
 }
 
 // --- Strict untrusted worker result validators (rebuild & drop extra fields) ---
@@ -390,12 +793,120 @@ function isValidPayloadKind(v: unknown): v is PayloadKind {
   return typeof v === "string" && Object.prototype.hasOwnProperty.call(PAYLOAD_KIND_ID, v);
 }
 
+function isQualifiedCarrierFormat(v: unknown): v is QualifiedCarrierFormat {
+  return v === "png" || v === "bmp" || v === "jpeg";
+}
+
 function validateBytesReply(value: unknown): Uint8Array | null {
   return isOwnedNonSharedBytes(value) ? value : null;
 }
 
 function validateKeyBackupBytesReply(value: unknown): Uint8Array | null {
   return isOwnedNonSharedBytes(value) && value.byteLength === GEKB_V1_BYTES ? value : null;
+}
+
+function validateOpenedPolicySummary(value: unknown): OpenedPolicySummary | null {
+  if (value === null || typeof value !== "object") return null;
+  const s = value as Record<string, unknown>;
+  if (
+    !isValidPolicyIdHex(s["policyIdHex"]) ||
+    !isSafeNonNegInt(s["expiresAtMs"]) ||
+    s["expiresAtMs"] > MAX_EXPIRY_TIMESTAMP_MS ||
+    !isSafeNonNegInt(s["maxExtractions"]) ||
+    s["maxExtractions"] > MAX_EXTRACTION_LIMIT ||
+    !isSafeNonNegInt(s["usedExtractions"]) ||
+    (s["remainingExtractions"] !== null && !isSafeNonNegInt(s["remainingExtractions"])) ||
+    typeof s["isDeviceBound"] !== "boolean" ||
+    typeof s["expireOnSessionEnd"] !== "boolean"
+  ) {
+    return null;
+  }
+  return {
+    policyIdHex: s["policyIdHex"],
+    expiresAtMs: s["expiresAtMs"],
+    maxExtractions: s["maxExtractions"],
+    usedExtractions: s["usedExtractions"],
+    remainingExtractions: s["remainingExtractions"] as number | null,
+    isDeviceBound: s["isDeviceBound"],
+    expireOnSessionEnd: s["expireOnSessionEnd"],
+  };
+}
+
+function validateAuthenticatedPolicyClean(value: unknown): AuthenticatedEnvelopePolicy | null {
+  if (value === null || typeof value !== "object") return null;
+  const res = validateAuthenticatedEnvelopePolicy(value as AuthenticatedEnvelopePolicy);
+  if (!res.ok) return null;
+  const p = res.value;
+  return {
+    policyFlags: p.policyFlags,
+    policyIdHex: p.policyIdHex,
+    expiresAtMs: p.expiresAtMs,
+    maxExtractions: p.maxExtractions,
+    isDeviceBound: p.isDeviceBound,
+    expireOnSessionEnd: p.expireOnSessionEnd,
+  };
+}
+
+function validateSealedDeniableReply(value: unknown): SealedDeniableEnvelope | null {
+  if (value === null || typeof value !== "object") return null;
+  const v = value as Record<string, unknown>;
+  if (
+    !isOwnedNonSharedBytes(v["bytes"]) ||
+    !isSafePosInt(v["slotCapacityBytes"]) ||
+    v["slotCapacityBytes"] < GENV_V2_MIN_SLOT_CAPACITY_BYTES ||
+    v["slotCapacityBytes"] > GENV_V2_MAX_SLOT_CAPACITY_BYTES ||
+    !isValidAeadSuite(v["aead"]) ||
+    !isSafeNonNegInt(v["hpkeSlotsPerCompartment"]) ||
+    v["hpkeSlotsPerCompartment"] > GENV_V2_MAX_HPKE_SLOTS_PER_COMPARTMENT ||
+    !Array.isArray(v["deviceKeyRegistrations"]) ||
+    v["deviceKeyRegistrations"].length > 2 ||
+    !Array.isArray(v["createdPolicies"]) ||
+    v["createdPolicies"].length < 1 ||
+    v["createdPolicies"].length > 2
+  ) {
+    return null;
+  }
+
+  const deviceKeyRegistrations: DeviceKeyRegistration[] = [];
+  for (const rawReg of v["deviceKeyRegistrations"]) {
+    if (rawReg === null || typeof rawReg !== "object") return null;
+    const reg = rawReg as Record<string, unknown>;
+    if (
+      !isNonZeroPolicyIdHex(reg["policyIdHex"]) ||
+      !isOwnedNonSharedBytes(reg["deviceKey"]) ||
+      reg["deviceKey"].byteLength !== 32 ||
+      !isSafeNonNegInt(reg["expiresAtMs"]) ||
+      reg["expiresAtMs"] > MAX_EXPIRY_TIMESTAMP_MS ||
+      !isSafeNonNegInt(reg["maxExtractions"]) ||
+      reg["maxExtractions"] > MAX_EXTRACTION_LIMIT ||
+      typeof reg["expireOnSessionEnd"] !== "boolean"
+    ) {
+      return null;
+    }
+    deviceKeyRegistrations.push({
+      policyIdHex: reg["policyIdHex"],
+      deviceKey: reg["deviceKey"],
+      expiresAtMs: reg["expiresAtMs"],
+      maxExtractions: reg["maxExtractions"],
+      expireOnSessionEnd: reg["expireOnSessionEnd"],
+    });
+  }
+
+  const createdPolicies: AuthenticatedEnvelopePolicy[] = [];
+  for (const rawPolicy of v["createdPolicies"]) {
+    const cleanPolicy = validateAuthenticatedPolicyClean(rawPolicy);
+    if (cleanPolicy === null) return null;
+    createdPolicies.push(cleanPolicy);
+  }
+
+  return {
+    bytes: v["bytes"],
+    slotCapacityBytes: v["slotCapacityBytes"],
+    aead: v["aead"],
+    hpkeSlotsPerCompartment: v["hpkeSlotsPerCompartment"],
+    deviceKeyRegistrations,
+    createdPolicies,
+  };
 }
 
 function validateOpenedEnvelopeReply(value: unknown): OpenedEnvelope | null {
@@ -437,33 +948,43 @@ function validateOpenedEnvelopeReply(value: unknown): OpenedEnvelope | null {
     }
   }
 
-  return archiveEntries !== undefined
-    ? {
-        kind: v["kind"],
-        payload: v["payload"],
-        archiveEntries,
-        filename: v["filename"],
-        mimeType: v["mimeType"],
-        aead: v["aead"],
-        padded: v["padded"],
-        authenticated: true,
-      }
-    : {
-        kind: v["kind"],
-        payload: v["payload"],
-        filename: v["filename"],
-        mimeType: v["mimeType"],
-        aead: v["aead"],
-        padded: v["padded"],
-        authenticated: true,
-      };
+  let envelopeVersion: 1 | 2 | undefined;
+  if (v["envelopeVersion"] !== undefined) {
+    if (v["envelopeVersion"] !== 1 && v["envelopeVersion"] !== 2) return null;
+    envelopeVersion = v["envelopeVersion"];
+  }
+
+  let policy: OpenedPolicySummary | undefined;
+  if (v["policy"] !== undefined) {
+    const cleanPolicy = validateOpenedPolicySummary(v["policy"]);
+    if (cleanPolicy === null) return null;
+    policy = cleanPolicy;
+  }
+
+  return {
+    kind: v["kind"],
+    payload: v["payload"],
+    ...(archiveEntries !== undefined ? { archiveEntries } : {}),
+    filename: v["filename"],
+    mimeType: v["mimeType"],
+    aead: v["aead"],
+    padded: v["padded"],
+    authenticated: true,
+    ...(envelopeVersion !== undefined ? { envelopeVersion } : {}),
+    ...(policy !== undefined ? { policy } : {}),
+  };
 }
 
 function validateEnvelopeInspectionReply(value: unknown): EnvelopeInspection | null {
   if (value === null || typeof value !== "object") return null;
   const v = value as Record<string, unknown>;
+  const version = v["version"];
+  if (version !== 1 && version !== 2) return null;
+
+  const maxSlots =
+    version === 2 ? GENV_V2_MAX_HPKE_SLOTS_PER_COMPARTMENT : MAX_RECIPIENT_SLOTS;
+
   if (
-    v["version"] !== 1 ||
     !isValidAeadSuite(v["aead"]) ||
     typeof v["padded"] !== "boolean" ||
     !isSafePosInt(v["chunkSizeBytes"]) ||
@@ -472,7 +993,7 @@ function validateEnvelopeInspectionReply(value: unknown): EnvelopeInspection | n
     !isSafePosInt(v["headerBytes"]) ||
     typeof v["hasPasswordSlot"] !== "boolean" ||
     !isSafeNonNegInt(v["recipientKeySlotCount"]) ||
-    v["recipientKeySlotCount"] > MAX_RECIPIENT_SLOTS
+    v["recipientKeySlotCount"] > maxSlots
   ) {
     return null;
   }
@@ -493,6 +1014,35 @@ function validateEnvelopeInspectionReply(value: unknown): EnvelopeInspection | n
       memoryKiB: k["memoryKiB"],
       iterations: k["iterations"],
       parallelism: 1,
+    };
+  }
+
+  if (version === 2) {
+    const slotCap = v["slotCapacityBytes"];
+    if (
+      v["padded"] !== true ||
+      v["hasPasswordSlot"] !== true ||
+      passwordKdf === undefined ||
+      !isSafePosInt(slotCap) ||
+      slotCap < GENV_V2_MIN_SLOT_CAPACITY_BYTES ||
+      slotCap > GENV_V2_MAX_SLOT_CAPACITY_BYTES ||
+      v["deniableFormat"] !== true
+    ) {
+      return null;
+    }
+    return {
+      version: 2,
+      aead: v["aead"],
+      padded: true,
+      chunkSizeBytes: v["chunkSizeBytes"],
+      chunkCount: v["chunkCount"],
+      totalBytes: v["totalBytes"],
+      headerBytes: v["headerBytes"],
+      hasPasswordSlot: true,
+      passwordKdf,
+      recipientKeySlotCount: v["recipientKeySlotCount"],
+      slotCapacityBytes: slotCap,
+      deniableFormat: true,
     };
   }
 
@@ -761,6 +1311,214 @@ function validateStegoExtractReply(value: unknown): StegoExtractResult | null {
   };
 }
 
+function validateMetadataField(value: unknown): MetadataField | null {
+  if (value === null || typeof value !== "object") return null;
+  const f = value as Record<string, unknown>;
+  if (
+    typeof f["key"] !== "string" ||
+    typeof f["category"] !== "string" ||
+    !VALID_METADATA_CATEGORIES.has(f["category"]) ||
+    typeof f["sensitive"] !== "boolean" ||
+    typeof f["value"] !== "string" ||
+    (f["rawValue"] !== undefined && typeof f["rawValue"] !== "string") ||
+    (f["tagId"] !== undefined && !isSafeNonNegInt(f["tagId"])) ||
+    typeof f["container"] !== "string" ||
+    !VALID_METADATA_CONTAINERS.has(f["container"])
+  ) {
+    return null;
+  }
+  return {
+    key: f["key"],
+    category: f["category"] as MetadataCategory,
+    sensitive: f["sensitive"],
+    value: f["value"],
+    ...(f["rawValue"] !== undefined ? { rawValue: f["rawValue"] as string } : {}),
+    ...(f["tagId"] !== undefined ? { tagId: f["tagId"] as number } : {}),
+    container: f["container"] as MetadataSourceContainer,
+  };
+}
+
+function validateMetadataDiffEntry(value: unknown): MetadataDiffEntry | null {
+  if (value === null || typeof value !== "object") return null;
+  const d = value as Record<string, unknown>;
+  if (
+    typeof d["key"] !== "string" ||
+    typeof d["category"] !== "string" ||
+    !VALID_METADATA_CATEGORIES.has(d["category"]) ||
+    typeof d["sensitive"] !== "boolean" ||
+    (d["sourceValue"] !== undefined && typeof d["sourceValue"] !== "string") ||
+    (d["outputValue"] !== undefined && typeof d["outputValue"] !== "string") ||
+    typeof d["status"] !== "string" ||
+    !VALID_METADATA_STATUSES.has(d["status"]) ||
+    typeof d["reason"] !== "string"
+  ) {
+    return null;
+  }
+  return {
+    key: d["key"],
+    category: d["category"] as MetadataCategory,
+    sensitive: d["sensitive"],
+    ...(d["sourceValue"] !== undefined ? { sourceValue: d["sourceValue"] as string } : {}),
+    ...(d["outputValue"] !== undefined ? { outputValue: d["outputValue"] as string } : {}),
+    status: d["status"] as MetadataFieldStatus,
+    reason: d["reason"],
+  };
+}
+
+function validateCarrierInspectionReply(value: unknown): CarrierInspection | null {
+  if (value === null || typeof value !== "object") return null;
+  const v = value as Record<string, unknown>;
+  if (
+    !isQualifiedCarrierFormat(v["format"]) ||
+    !isSafePosInt(v["width"]) ||
+    !isSafePosInt(v["height"]) ||
+    !isSafePosInt(v["fileBytes"]) ||
+    typeof v["hasAlpha"] !== "boolean" ||
+    !isSafePosInt(v["bitDepth"]) ||
+    typeof v["colorSummary"] !== "string" ||
+    v["capacityBytes"] === null ||
+    typeof v["capacityBytes"] !== "object" ||
+    !Array.isArray(v["metadataSummary"]) ||
+    v["metadataSummary"].length > MAX_METADATA_SUMMARY_FIELDS
+  ) {
+    return null;
+  }
+
+  const cap = v["capacityBytes"] as Record<string, unknown>;
+  if (
+    !isSafeNonNegInt(cap["primary"]) ||
+    (cap["extended"] !== undefined && !isSafeNonNegInt(cap["extended"]))
+  ) {
+    return null;
+  }
+
+  let exifOrientation: number | undefined;
+  if (v["exifOrientation"] !== undefined) {
+    if (
+      typeof v["exifOrientation"] !== "number" ||
+      !Number.isSafeInteger(v["exifOrientation"]) ||
+      v["exifOrientation"] < 1 ||
+      v["exifOrientation"] > 8
+    ) {
+      return null;
+    }
+    exifOrientation = v["exifOrientation"];
+  }
+
+  const metadataSummary: MetadataField[] = [];
+  for (const rawField of v["metadataSummary"]) {
+    const cleanField = validateMetadataField(rawField);
+    if (cleanField === null) return null;
+    metadataSummary.push(cleanField);
+  }
+
+  return {
+    format: v["format"],
+    width: v["width"],
+    height: v["height"],
+    fileBytes: v["fileBytes"],
+    hasAlpha: v["hasAlpha"],
+    bitDepth: v["bitDepth"],
+    colorSummary: v["colorSummary"],
+    capacityBytes:
+      cap["extended"] !== undefined
+        ? { primary: cap["primary"], extended: cap["extended"] }
+        : { primary: cap["primary"] },
+    metadataSummary,
+    ...(exifOrientation !== undefined ? { exifOrientation } : {}),
+  };
+}
+
+function validateCarrierEmbedReply(value: unknown): CarrierEmbedResult | null {
+  if (value === null || typeof value !== "object") return null;
+  const v = value as Record<string, unknown>;
+  if (
+    !isQualifiedCarrierFormat(v["format"]) ||
+    !isOwnedNonSharedBytes(v["outputBytes"]) ||
+    !isSafePosInt(v["width"]) ||
+    !isSafePosInt(v["height"]) ||
+    !isSafeNonNegInt(v["maxCapacityBytes"]) ||
+    !isSafeNonNegInt(v["embeddedBytes"]) ||
+    typeof v["utilizationPercent"] !== "number" ||
+    !Number.isFinite(v["utilizationPercent"]) ||
+    v["utilizationPercent"] < 0 ||
+    v["qualityMetric"] === null ||
+    typeof v["qualityMetric"] !== "object" ||
+    !Array.isArray(v["metadataDiff"]) ||
+    v["metadataDiff"].length > MAX_METADATA_DIFF_ENTRIES ||
+    !Array.isArray(v["metadataWarnings"]) ||
+    v["metadataWarnings"].length > MAX_METADATA_WARNINGS ||
+    v["roundTripVerified"] !== true
+  ) {
+    return null;
+  }
+
+  const qm = v["qualityMetric"] as Record<string, unknown>;
+  const qmKind = qm["kind"];
+  const qmValue = qm["value"];
+  if (qmKind === "psnr-db") {
+    const validPsnr =
+      typeof qmValue === "number" &&
+      (qmValue === Number.POSITIVE_INFINITY || (Number.isFinite(qmValue) && qmValue >= 0));
+    if (!validPsnr) return null;
+  } else if (qmKind === "modified-dct-coeffs") {
+    if (!isSafeNonNegInt(qmValue)) return null;
+  } else {
+    return null;
+  }
+
+  const metadataDiff: MetadataDiffEntry[] = [];
+  for (const rawDiff of v["metadataDiff"]) {
+    const cleanDiff = validateMetadataDiffEntry(rawDiff);
+    if (cleanDiff === null) return null;
+    metadataDiff.push(cleanDiff);
+  }
+
+  const metadataWarnings: string[] = [];
+  for (const rawWarn of v["metadataWarnings"]) {
+    if (typeof rawWarn !== "string") return null;
+    metadataWarnings.push(rawWarn);
+  }
+
+  return {
+    format: v["format"],
+    outputBytes: v["outputBytes"],
+    width: v["width"],
+    height: v["height"],
+    maxCapacityBytes: v["maxCapacityBytes"],
+    embeddedBytes: v["embeddedBytes"],
+    utilizationPercent: v["utilizationPercent"],
+    qualityMetric: {
+      kind: qmKind,
+      value: qmValue as number,
+    },
+    metadataDiff,
+    metadataWarnings,
+    roundTripVerified: true,
+  };
+}
+
+function validateCarrierExtractReply(value: unknown): CarrierExtractResult | null {
+  if (value === null || typeof value !== "object") return null;
+  const v = value as Record<string, unknown>;
+  const placementMode = v["placementMode"];
+  const bitsPerUnit = v["bitsPerUnit"];
+  if (
+    !isQualifiedCarrierFormat(v["format"]) ||
+    !isOwnedNonSharedBytes(v["envelopeBytes"]) ||
+    (placementMode !== "standard" && placementMode !== "keyed") ||
+    (bitsPerUnit !== 1 && bitsPerUnit !== 2)
+  ) {
+    return null;
+  }
+  return {
+    format: v["format"],
+    envelopeBytes: v["envelopeBytes"],
+    placementMode,
+    bitsPerUnit,
+  };
+}
+
 // --- Client factory ---
 
 /**
@@ -773,19 +1531,23 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
     crypto: false,
     stego: false,
   };
+  let nextJobSeq = 0;
 
-  function runJob<TReq extends CryptoWorkerRequest | StegoWorkerRequest, TOut>(params: {
+  function runJob<TReq extends CryptoWorkerJobRequest | StegoWorkerRequest, TOut>(params: {
     readonly domain: WorkerDomain;
     readonly expectedOp: CryptoWorkerOp | StegoWorkerOp;
     readonly timeoutMs: number;
     readonly opts?: WorkerCallOptions;
+    readonly jobId?: string;
+    readonly policyHooks?: EnvelopePolicyHooks;
     readonly buildRequest: (
       transfers: ArrayBuffer[],
       snapshots: Uint8Array[],
     ) => TReq;
     readonly validateValue: (value: unknown) => TOut | null;
   }): Promise<Result<TOut>> {
-    const { domain, expectedOp, timeoutMs, opts, buildRequest, validateValue } = params;
+    const { domain, expectedOp, timeoutMs, opts, jobId, policyHooks, buildRequest, validateValue } =
+      params;
     const started = performance.now();
 
     if (opts?.signal?.aborted) {
@@ -805,10 +1567,13 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
 
     return new Promise<Result<TOut>>((resolve) => {
       let worker: WorkerLike | undefined;
+      let fallbackCryptoScope: WorkerMessageScope<CryptoWorkerRequest, CryptoWorkerEvent> | undefined;
       let timer: ReturnType<typeof setTimeout> | undefined;
       let bootTimer: ReturnType<typeof setTimeout> | undefined;
       let settled = false;
       const snapshots: Uint8Array[] = [];
+      let deviceKeyRpcCount = 0;
+      let claimPolicyRpcCount = 0;
 
       const clearBootTimer = (): void => {
         if (bootTimer !== undefined) {
@@ -826,6 +1591,17 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
           timer = undefined;
         }
         opts?.signal?.removeEventListener("abort", onAbort);
+        if (fallbackCryptoScope && jobId !== undefined) {
+          try {
+            fallbackCryptoScope.onmessage?.({
+              data: { kind: "cancel", jobId },
+            } as MessageEvent<CryptoWorkerRequest>);
+          } catch {
+            // Best-effort cancellation to release pending in-process RPC promises.
+          }
+          fallbackCryptoScope.onmessage = null;
+          fallbackCryptoScope = undefined;
+        }
         if (worker) {
           worker.onmessage = null;
           worker.onerror = null;
@@ -875,6 +1651,211 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
       let receivedAnyMessage = false;
       let usedOfflineFallback = false;
 
+      const postRpcReply = (reply: CryptoWorkerRpcReply, transfers: ArrayBuffer[] = []): void => {
+        if (settled) return;
+        if (usedOfflineFallback) {
+          const scopeRef = fallbackCryptoScope;
+          if (!scopeRef) return;
+          queueMicrotask(() => {
+            if (settled) return;
+            scopeRef.onmessage?.({ data: reply } as MessageEvent<CryptoWorkerRequest>);
+          });
+          return;
+        }
+        if (!worker) return;
+        try {
+          if (transfers.length > 0) {
+            worker.postMessage(reply, transfers);
+          } else {
+            worker.postMessage(reply);
+          }
+        } catch {
+          finish(workerFailedErr<TOut>());
+        }
+      };
+
+      const handleLookupDeviceKeyRpc = async (policyIdHex: string): Promise<void> => {
+        let rawResult: DeviceKeyLookupResult;
+        if (!policyHooks?.resolveDeviceKey) {
+          rawResult = {
+            ok: false,
+            code: "ENVELOPE_EXPIRED",
+            reason: "DEVICE_KEY_MISSING_OR_DELETED",
+            message:
+              "This device-bound envelope cannot be opened because its local key is missing or deleted.",
+          };
+        } else {
+          try {
+            rawResult = await policyHooks.resolveDeviceKey(policyIdHex);
+          } catch {
+            rawResult = {
+              ok: false,
+              code: "STORAGE_UNAVAILABLE",
+              reason: "POLICY_HOOK_FAILED",
+              message: "Local expiration policy evaluation failed.",
+            };
+          }
+        }
+
+        if (settled) return;
+        if (opts?.signal?.aborted) {
+          onAbort();
+          return;
+        }
+        if (expired()) {
+          finish(timeoutErr<TOut>());
+          return;
+        }
+
+        if (rawResult && rawResult.ok === true) {
+          if (
+            !isOwnedNonSharedBytes(rawResult.deviceKey) ||
+            rawResult.deviceKey.byteLength !== 32
+          ) {
+            postRpcReply({
+              kind: "lookup-device-key-reply",
+              jobId: jobId!,
+              result: {
+                ok: false,
+                code: "STORAGE_UNAVAILABLE",
+                reason: "POLICY_RECORD_CORRUPTED",
+                message: "Local policy storage record is corrupted; refusing to open fail-closed.",
+              },
+            });
+            return;
+          }
+          const transfers: ArrayBuffer[] = [];
+          const keyCopy = snapshotUint8Array(rawResult.deviceKey, transfers, snapshots);
+          postRpcReply(
+            {
+              kind: "lookup-device-key-reply",
+              jobId: jobId!,
+              result: { ok: true, deviceKey: keyCopy },
+            },
+            transfers,
+          );
+          return;
+        }
+
+        const safeErr = sanitizeWorkerError(rawResult);
+        const safeCode =
+          safeErr.code === "ENVELOPE_EXPIRED" ? "ENVELOPE_EXPIRED" : "STORAGE_UNAVAILABLE";
+        postRpcReply({
+          kind: "lookup-device-key-reply",
+          jobId: jobId!,
+          result: {
+            ok: false,
+            code: safeCode,
+            reason: safeErr.reason,
+            message: safeErr.message,
+          },
+        });
+      };
+
+      const handleClaimPolicyRpc = async (policy: AuthenticatedEnvelopePolicy): Promise<void> => {
+        let rawResult: PolicyClaimResult;
+        if (policyHooks?.claimPolicy) {
+          try {
+            rawResult = await policyHooks.claimPolicy(policy);
+          } catch {
+            rawResult = {
+              ok: false,
+              code: "STORAGE_UNAVAILABLE",
+              reason: "POLICY_HOOK_FAILED",
+              message: "Local expiration policy evaluation failed.",
+            };
+          }
+        } else {
+          // Default portable policy evaluation when no local policy store hook is supplied.
+          if (policy.expiresAtMs > 0) {
+            const now = policyHooks?.nowMs ? policyHooks.nowMs() : Date.now();
+            if (typeof now !== "number" || !Number.isFinite(now) || now >= policy.expiresAtMs) {
+              rawResult = {
+                ok: false,
+                code: "ENVELOPE_EXPIRED",
+                reason: "TIMESTAMP_EXPIRED",
+                message: "This envelope has passed its authenticated expiration time.",
+              };
+            } else {
+              rawResult = {
+                ok: true,
+                summary: {
+                  policyIdHex: policy.policyIdHex,
+                  expiresAtMs: policy.expiresAtMs,
+                  maxExtractions: policy.maxExtractions,
+                  usedExtractions: policy.maxExtractions > 0 ? 1 : 0,
+                  remainingExtractions:
+                    policy.maxExtractions > 0 ? Math.max(0, policy.maxExtractions - 1) : null,
+                  isDeviceBound: policy.isDeviceBound,
+                  expireOnSessionEnd: policy.expireOnSessionEnd,
+                },
+              };
+            }
+          } else {
+            rawResult = {
+              ok: true,
+              summary: {
+                policyIdHex: policy.policyIdHex,
+                expiresAtMs: policy.expiresAtMs,
+                maxExtractions: policy.maxExtractions,
+                usedExtractions: policy.maxExtractions > 0 ? 1 : 0,
+                remainingExtractions:
+                  policy.maxExtractions > 0 ? Math.max(0, policy.maxExtractions - 1) : null,
+                isDeviceBound: policy.isDeviceBound,
+                expireOnSessionEnd: policy.expireOnSessionEnd,
+              },
+            };
+          }
+        }
+
+        if (settled) return;
+        if (opts?.signal?.aborted) {
+          onAbort();
+          return;
+        }
+        if (expired()) {
+          finish(timeoutErr<TOut>());
+          return;
+        }
+
+        if (rawResult && rawResult.ok === true) {
+          const cleanSummary = validateOpenedPolicySummary(rawResult.summary);
+          if (cleanSummary === null) {
+            postRpcReply({
+              kind: "claim-policy-reply",
+              jobId: jobId!,
+              result: {
+                ok: false,
+                code: "STORAGE_UNAVAILABLE",
+                reason: "POLICY_RECORD_CORRUPTED",
+                message: "Local policy storage record is corrupted; refusing to open fail-closed.",
+              },
+            });
+            return;
+          }
+          postRpcReply({
+            kind: "claim-policy-reply",
+            jobId: jobId!,
+            result: { ok: true, summary: cleanSummary },
+          });
+          return;
+        }
+
+        const safeErr = sanitizeWorkerError(rawResult);
+        const safeCode =
+          safeErr.code === "ENVELOPE_EXPIRED" ? "ENVELOPE_EXPIRED" : "STORAGE_UNAVAILABLE";
+        postRpcReply({
+          kind: "claim-policy-reply",
+          jobId: jobId!,
+          result: {
+            ok: false,
+            code: safeCode,
+            reason: safeErr.reason,
+            message: safeErr.message,
+          },
+        });
+      };
+
       const handleMessageData = (data: unknown): void => {
         receivedAnyMessage = true;
         clearBootTimer();
@@ -902,6 +1883,9 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
           readonly kind?: unknown;
           readonly op?: unknown;
           readonly result?: unknown;
+          readonly jobId?: unknown;
+          readonly policyIdHex?: unknown;
+          readonly policy?: unknown;
         };
 
         if (msg.kind === "ready") {
@@ -917,6 +1901,47 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
               // Caller progress callback errors must not break worker cleanup.
             }
           }
+          return;
+        }
+
+        if (msg.kind === "lookup-device-key") {
+          if (
+            domain !== "crypto" ||
+            expectedOp !== "openEnvelope" ||
+            jobId === undefined ||
+            msg.jobId !== jobId ||
+            deviceKeyRpcCount >= 1 ||
+            !isNonZeroPolicyIdHex(msg.policyIdHex)
+          ) {
+            wipeUntrustedReplyBuffers(data);
+            finish(workerFailedErr<TOut>());
+            return;
+          }
+          deviceKeyRpcCount++;
+          void handleLookupDeviceKeyRpc(msg.policyIdHex);
+          return;
+        }
+
+        if (msg.kind === "claim-policy") {
+          if (
+            domain !== "crypto" ||
+            expectedOp !== "openEnvelope" ||
+            jobId === undefined ||
+            msg.jobId !== jobId ||
+            claimPolicyRpcCount >= 1
+          ) {
+            wipeUntrustedReplyBuffers(data);
+            finish(workerFailedErr<TOut>());
+            return;
+          }
+          const cleanPolicy = validateAuthenticatedPolicyClean(msg.policy);
+          if (cleanPolicy === null) {
+            wipeUntrustedReplyBuffers(data);
+            finish(workerFailedErr<TOut>());
+            return;
+          }
+          claimPolicyRpcCount++;
+          void handleClaimPolicyRpc(cleanPolicy);
           return;
         }
 
@@ -964,6 +1989,8 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
       const runOfflineStartupFallback = (): void => {
         if (usedOfflineFallback || settled) return;
         usedOfflineFallback = true;
+        deviceKeyRpcCount = 0;
+        claimPolicyRpcCount = 0;
         clearBootTimer();
         if (worker) {
           worker.onmessage = null;
@@ -1013,9 +2040,15 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
           if (domain === "crypto") {
             const scope: WorkerMessageScope<CryptoWorkerRequest, CryptoWorkerEvent> = {
               onmessage: null,
-              postMessage: (msg) => handleMessageData(msg),
+              postMessage: (msg) => {
+                queueMicrotask(() => handleMessageData(msg));
+              },
             };
-            void handleCryptoWorkerMessage(fallbackRequest as CryptoWorkerRequest, scope);
+            attachCryptoWorker(scope);
+            fallbackCryptoScope = scope;
+            scope.onmessage?.({
+              data: fallbackRequest as CryptoWorkerRequest,
+            } as MessageEvent<CryptoWorkerRequest>);
           } else {
             const scope: WorkerMessageScope<StegoWorkerRequest, StegoWorkerEvent> = {
               onmessage: null,
@@ -1090,11 +2123,12 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
 
       if (allowOfflineFallback && remainingMs > 500) {
         // Watchdog for offline browsers where new Worker() hangs silently instead of firing onerror.
+        // Raised to 10s (WORKER_BOOT_WATCHDOG_MS) to accommodate high-latency multi-hop I2P tunnels.
         bootTimer = setTimeout(() => {
           if (!settled && !receivedAnyMessage && !usedOfflineFallback) {
             runOfflineStartupFallback();
           }
-        }, Math.min(2_500, remainingMs - 100));
+        }, Math.min(WORKER_BOOT_WATCHDOG_MS, remainingMs - 100));
       }
 
       try {
@@ -1174,7 +2208,7 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
       const timeoutRes = resolveTimeoutMs(opts?.timeoutMs, defaultTimeout, CRYPTO_MAX_TIMEOUT_MS);
       if (!timeoutRes.ok) return timeoutRes;
 
-      return runJob<CryptoWorkerRequest, Uint8Array>({
+      return runJob<CryptoWorkerJobRequest, Uint8Array>({
         domain: "crypto",
         expectedOp: "sealEnvelope",
         timeoutMs: timeoutRes.value,
@@ -1237,10 +2271,68 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
       });
     },
 
+    async sealDeniable(
+      req: SealDeniableRequest,
+      opts?: WorkerCallOptions,
+    ): Promise<Result<SealedDeniableEnvelope>> {
+      if (opts?.signal?.aborted) return cancelledErr();
+      if (req === null || typeof req !== "object") {
+        return err("MALFORMED_ENVELOPE", "INVALID_SEAL_REQUEST", "Seal request must be an object.");
+      }
+
+      const primaryCheck = validateDeniableCompartmentInputs(req.primary, "Primary");
+      if (!primaryCheck.ok) return primaryCheck;
+      if (req.decoy !== undefined) {
+        const decoyCheck = validateDeniableCompartmentInputs(req.decoy, "Decoy");
+        if (!decoyCheck.ok) return decoyCheck;
+      }
+
+      const { hint, maxTimeoutMs } = peekSealDeniableKdfHint(req);
+      const defaultTimeout = computeCryptoTimeoutMs(CRYPTO_BASE_TIMEOUT_MS, hint);
+      const timeoutRes = resolveTimeoutMs(opts?.timeoutMs, defaultTimeout, maxTimeoutMs);
+      if (!timeoutRes.ok) return timeoutRes;
+
+      return runJob<CryptoWorkerJobRequest, SealedDeniableEnvelope>({
+        domain: "crypto",
+        expectedOp: "sealDeniable",
+        timeoutMs: timeoutRes.value,
+        opts,
+        buildRequest: (transfers, snapshots) => {
+          const primaryCopy = cloneDeniableCompartment(req.primary, transfers, snapshots);
+          const decoyCopy =
+            req.decoy !== undefined
+              ? cloneDeniableCompartment(req.decoy, transfers, snapshots)
+              : undefined;
+          const clonedReq: SealDeniableRequest = {
+            primary: primaryCopy,
+            ...(decoyCopy !== undefined ? { decoy: decoyCopy } : {}),
+            ...(req.aead !== undefined ? { aead: req.aead } : {}),
+            ...(req.kdfPreset !== undefined ? { kdfPreset: req.kdfPreset } : {}),
+            ...(req.kdfParams !== undefined
+              ? {
+                  kdfParams: {
+                    memoryKiB: req.kdfParams.memoryKiB,
+                    iterations: req.kdfParams.iterations,
+                    parallelism: req.kdfParams.parallelism,
+                  },
+                }
+              : {}),
+            ...(req.chunkSizeExp !== undefined ? { chunkSizeExp: req.chunkSizeExp } : {}),
+            ...(req.minSlotCapacityBytes !== undefined
+              ? { minSlotCapacityBytes: req.minSlotCapacityBytes }
+              : {}),
+            ...(req.nowMs !== undefined ? { nowMs: req.nowMs } : {}),
+          };
+          return { op: "sealDeniable", req: clonedReq };
+        },
+        validateValue: validateSealedDeniableReply,
+      });
+    },
+
     async openEnvelope(
       bytes: Uint8Array,
       cred: UnlockCredential,
-      opts?: WorkerCallOptions,
+      opts?: OpenEnvelopeWorkerOptions,
     ): Promise<Result<OpenedEnvelope>> {
       if (opts?.signal?.aborted) return cancelledErr();
       if (!isUint8Array(bytes)) {
@@ -1268,11 +2360,15 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
       const timeoutRes = resolveTimeoutMs(opts?.timeoutMs, defaultTimeout, CRYPTO_MAX_TIMEOUT_MS);
       if (!timeoutRes.ok) return timeoutRes;
 
-      return runJob<CryptoWorkerRequest, OpenedEnvelope>({
+      const jobId = `open-${++nextJobSeq}`;
+
+      return runJob<CryptoWorkerJobRequest, OpenedEnvelope>({
         domain: "crypto",
         expectedOp: "openEnvelope",
         timeoutMs: timeoutRes.value,
         opts,
+        jobId,
+        policyHooks: opts?.policyHooks,
         buildRequest: (transfers, snapshots) => {
           const bytesCopy = snapshotUint8Array(bytes, transfers, snapshots);
           const credCopy: UnlockCredential =
@@ -1282,7 +2378,7 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
                   privateKey: snapshotUint8Array(cred.privateKey, transfers, snapshots),
                 }
               : { type: "password", password: cred.password };
-          return { op: "openEnvelope", bytes: bytesCopy, cred: credCopy };
+          return { op: "openEnvelope", bytes: bytesCopy, cred: credCopy, jobId };
         },
         validateValue: validateOpenedEnvelopeReply,
       });
@@ -1308,7 +2404,7 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
       );
       if (!timeoutRes.ok) return timeoutRes;
 
-      return runJob<CryptoWorkerRequest, EnvelopeInspection>({
+      return runJob<CryptoWorkerJobRequest, EnvelopeInspection>({
         domain: "crypto",
         expectedOp: "inspectEnvelope",
         timeoutMs: timeoutRes.value,
@@ -1343,7 +2439,7 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
       const timeoutRes = resolveTimeoutMs(opts?.timeoutMs, defaultTimeout, CRYPTO_MAX_TIMEOUT_MS);
       if (!timeoutRes.ok) return timeoutRes;
 
-      return runJob<CryptoWorkerRequest, Uint8Array>({
+      return runJob<CryptoWorkerJobRequest, Uint8Array>({
         domain: "crypto",
         expectedOp: "exportKeyBackup",
         timeoutMs: timeoutRes.value,
@@ -1377,7 +2473,7 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
       const timeoutRes = resolveTimeoutMs(opts?.timeoutMs, defaultTimeout, CRYPTO_MAX_TIMEOUT_MS);
       if (!timeoutRes.ok) return timeoutRes;
 
-      return runJob<CryptoWorkerRequest, KeyPair>({
+      return runJob<CryptoWorkerJobRequest, KeyPair>({
         domain: "crypto",
         expectedOp: "importKeyBackup",
         timeoutMs: timeoutRes.value,
@@ -1411,7 +2507,7 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
       const timeoutRes = resolveTimeoutMs(opts?.timeoutMs, defaultTimeout, CRYPTO_MAX_TIMEOUT_MS);
       if (!timeoutRes.ok) return timeoutRes;
 
-      return runJob<CryptoWorkerRequest, GhostPayInspection>({
+      return runJob<CryptoWorkerJobRequest, GhostPayInspection>({
         domain: "crypto",
         expectedOp: "inspectGhostPay",
         timeoutMs: timeoutRes.value,
@@ -1538,6 +2634,127 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
           maxDurationMs: timeoutRes.value,
         }),
         validateValue: validateStegoExtractReply,
+      });
+    },
+
+    async inspectCarrier(
+      carrierBytes: Uint8Array,
+      opts?: WorkerCallOptions,
+    ): Promise<Result<CarrierInspection>> {
+      if (opts?.signal?.aborted) return cancelledErr();
+      if (!isUint8Array(carrierBytes)) {
+        return err("UNSUPPORTED_FORMAT", "NOT_BYTES", "Carrier input must be a non-shared Uint8Array.");
+      }
+      if (isSharedBuffer(carrierBytes)) return sharedInputErr();
+      if (carrierBytes.byteLength > MAX_CARRIER_FILE_BYTES) {
+        return err("RESOURCE_LIMIT", "FILE_TOO_LARGE", "Carrier file exceeds the maximum allowed size.");
+      }
+
+      const timeoutRes = resolveTimeoutMs(
+        opts?.timeoutMs,
+        CARRIER_INSPECT_DEFAULT_TIMEOUT_MS,
+        CARRIER_INSPECT_MAX_TIMEOUT_MS,
+      );
+      if (!timeoutRes.ok) return timeoutRes;
+
+      return runJob<StegoWorkerRequest, CarrierInspection>({
+        domain: "stego",
+        expectedOp: "inspectCarrier",
+        timeoutMs: timeoutRes.value,
+        opts,
+        buildRequest: (transfers, snapshots) => ({
+          op: "inspectCarrier",
+          carrierBytes: snapshotUint8Array(carrierBytes, transfers, snapshots),
+        }),
+        validateValue: validateCarrierInspectionReply,
+      });
+    },
+
+    async embedCarrier(
+      sourceBytes: Uint8Array,
+      envelopeBytes: Uint8Array,
+      options: CarrierExportOptions,
+      opts?: WorkerCallOptions,
+    ): Promise<Result<CarrierEmbedResult>> {
+      if (opts?.signal?.aborted) return cancelledErr();
+      if (!isUint8Array(sourceBytes)) {
+        return err("UNSUPPORTED_FORMAT", "NOT_BYTES", "Carrier input must be a non-shared Uint8Array.");
+      }
+      if (isSharedBuffer(sourceBytes)) return sharedInputErr();
+      if (sourceBytes.byteLength > MAX_CARRIER_FILE_BYTES) {
+        return err("RESOURCE_LIMIT", "FILE_TOO_LARGE", "Carrier file exceeds the maximum allowed size.");
+      }
+      if (!isUint8Array(envelopeBytes)) {
+        return err("MALFORMED_ENVELOPE", "INVALID_ENVELOPE_BUFFER", "Envelope input must be a non-shared Uint8Array.");
+      }
+      if (isSharedBuffer(envelopeBytes)) return sharedInputErr();
+      if (envelopeBytes.byteLength > MAX_ENVELOPE_FILE_BYTES) {
+        return err("RESOURCE_LIMIT", "ENVELOPE_FILE_SIZE_EXCEEDED", "Envelope exceeds the maximum allowed file size ceiling.");
+      }
+      if (options === null || typeof options !== "object" || !isQualifiedCarrierFormat(options.format)) {
+        return err(
+          "UNSUPPORTED_FORMAT",
+          "UNSUPPORTED_CARRIER_FORMAT",
+          "Target carrier format must be png, bmp, or jpeg.",
+        );
+      }
+
+      const timeoutRes = resolveTimeoutMs(
+        opts?.timeoutMs,
+        CARRIER_EMBED_DEFAULT_TIMEOUT_MS,
+        CARRIER_EMBED_MAX_TIMEOUT_MS,
+      );
+      if (!timeoutRes.ok) return timeoutRes;
+
+      return runJob<StegoWorkerRequest, CarrierEmbedResult>({
+        domain: "stego",
+        expectedOp: "embedCarrier",
+        timeoutMs: timeoutRes.value,
+        opts,
+        buildRequest: (transfers, snapshots) => ({
+          op: "embedCarrier",
+          sourceBytes: snapshotUint8Array(sourceBytes, transfers, snapshots),
+          envelopeBytes: snapshotUint8Array(envelopeBytes, transfers, snapshots),
+          options: cloneCarrierExportOptions(options),
+        }),
+        validateValue: validateCarrierEmbedReply,
+      });
+    },
+
+    async extractCarrier(
+      carrierBytes: Uint8Array,
+      extractOpts?: { readonly placementKey?: string },
+      opts?: WorkerCallOptions,
+    ): Promise<Result<CarrierExtractResult>> {
+      if (opts?.signal?.aborted) return cancelledErr();
+      if (!isUint8Array(carrierBytes)) {
+        return err("UNSUPPORTED_FORMAT", "NOT_BYTES", "Carrier input must be a non-shared Uint8Array.");
+      }
+      if (isSharedBuffer(carrierBytes)) return sharedInputErr();
+      if (carrierBytes.byteLength > MAX_CARRIER_FILE_BYTES) {
+        return err("RESOURCE_LIMIT", "FILE_TOO_LARGE", "Carrier file exceeds the maximum allowed size.");
+      }
+
+      const timeoutRes = resolveTimeoutMs(
+        opts?.timeoutMs,
+        CARRIER_EXTRACT_DEFAULT_TIMEOUT_MS,
+        CARRIER_EXTRACT_MAX_TIMEOUT_MS,
+      );
+      if (!timeoutRes.ok) return timeoutRes;
+
+      return runJob<StegoWorkerRequest, CarrierExtractResult>({
+        domain: "stego",
+        expectedOp: "extractCarrier",
+        timeoutMs: timeoutRes.value,
+        opts,
+        buildRequest: (transfers, snapshots) => ({
+          op: "extractCarrier",
+          carrierBytes: snapshotUint8Array(carrierBytes, transfers, snapshots),
+          ...(extractOpts?.placementKey !== undefined
+            ? { placementKey: extractOpts.placementKey }
+            : {}),
+        }),
+        validateValue: validateCarrierExtractReply,
       });
     },
   };

@@ -7,5 +7,5 @@
     "rootDir": "src",
     "types": []
   },
-  "include": ["src/shared", "src/crypto", "src/policy", "src/envelope", "src/metadata", "src/png", "src/stego", "src/ghostpay"]
+  "include": ["src/shared", "src/crypto", "src/policy", "src/envelope", "src/metadata", "src/png", "src/bmp", "src/jpeg", "src/stego", "src/carriers", "src/ghostpay"]
 }

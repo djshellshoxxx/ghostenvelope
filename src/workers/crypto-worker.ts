@@ -1,26 +1,53 @@
 /**
- * Dedicated ES module Web Worker for GhostEnvelope cryptographic, envelope,
- * key-backup, and GhostPay verification operations (docs/ARCHITECTURE.md §3–§5).
+ * Dedicated ES module Web Worker for GhostEnvelope cryptographic, envelope
+ * (GENV v1 & v2 deniable), key-backup, and GhostPay verification operations
+ * (docs/ARCHITECTURE.md §1 #4–5, §3–§5).
  *
  * Security invariants:
+ * - ZERO `localStorage`, ZERO DOM, ZERO imports from `src/policy-store/`.
  * - Never throws uncaught errors; always posts a sanitized Result event.
+ * - For `GENV` v2 `openEnvelope`, bridges `resolveDeviceKey` and `claimPolicy`
+ *   to the main thread over two-phase RPC (`lookup-device-key` / `claim-policy`)
+ *   so unapproved plaintext NEVER leaves the worker and is wiped in `finally`
+ *   on denial or cancellation.
  * - Emits bounded, deduplicated progress events wired to Argon2id / scrypt / AEAD.
  * - Transfers only owned, non-shared output ArrayBuffers back to the main thread.
- * - Best-effort wipes all transferred input secret/payload buffers in `finally`.
+ * - Best-effort wipes all transferred input secret/payload and RPC key buffers in `finally`.
  */
 
-import { HARD_MAX_PAYLOAD_BYTES, ok, isUint8Array, type Result } from "../shared/index.js";
+import {
+  HARD_MAX_PAYLOAD_BYTES,
+  MAX_EXPIRY_TIMESTAMP_MS,
+  MAX_EXTRACTION_LIMIT,
+  err,
+  isSharedBuffer,
+  isUint8Array,
+  ok,
+  type Result,
+} from "../shared/index.js";
 import {
   exportEncryptedKeyBackup,
   importEncryptedKeyBackup,
   type KeyPair,
 } from "../crypto/index.js";
 import {
+  isValidPolicyIdHex,
+  type AuthenticatedEnvelopePolicy,
+  type DeviceKeyLookupResult,
+  type EnvelopePolicyHooks,
+  type OpenedPolicySummary,
+  type PolicyClaimResult,
+} from "../policy/index.js";
+import {
   inspectEnvelope,
   openEnvelope,
+  sealDeniableEnvelope,
   sealEnvelope,
   type ArchiveFileEntry,
+  type DeniableCompartmentRequest,
+  type DeviceKeyRegistration,
   type OpenedEnvelope,
+  type SealedDeniableEnvelope,
 } from "../envelope/index.js";
 import { inspectGhostPayArtifact, type GhostPayInspection } from "../ghostpay/index.js";
 import {
@@ -31,17 +58,219 @@ import {
   safeWipeBytes,
   sanitizeWorkerError,
   type CryptoWorkerEvent,
+  type CryptoWorkerJobRequest,
   type CryptoWorkerOp,
   type CryptoWorkerRequest,
   type CryptoWorkerResultEvent,
+  type CryptoWorkerRpcReply,
   type WorkerMessageScope,
   type WorkerProgressStage,
 } from "./protocol.js";
 
+// --- Per-scope pending two-phase policy RPC registry ---
+
+interface PendingRpcEntry {
+  readonly jobId: string;
+  readonly resolve: (payload: { readonly cancelled: boolean; readonly result?: unknown }) => void;
+}
+
+const scopePendingRpcs = new WeakMap<object, Map<string, PendingRpcEntry>>();
+
+function getScopeRpcMap(
+  scope: WorkerMessageScope<CryptoWorkerRequest, CryptoWorkerEvent>,
+): Map<string, PendingRpcEntry> {
+  let map = scopePendingRpcs.get(scope);
+  if (!map) {
+    map = new Map<string, PendingRpcEntry>();
+    scopePendingRpcs.set(scope, map);
+  }
+  return map;
+}
+
+function rpcMapKey(
+  jobId: string,
+  expectedReplyKind: "lookup-device-key-reply" | "claim-policy-reply",
+): string {
+  return `${jobId}\0${expectedReplyKind}`;
+}
+
+function clearPendingRpcsForJob(
+  scope: WorkerMessageScope<CryptoWorkerRequest, CryptoWorkerEvent>,
+  jobId: string,
+  cancelPending: boolean,
+): void {
+  const map = scopePendingRpcs.get(scope);
+  if (!map || map.size === 0) return;
+  for (const [key, entry] of Array.from(map.entries())) {
+    if (entry.jobId === jobId) {
+      map.delete(key);
+      if (cancelPending) {
+        entry.resolve({ cancelled: true });
+      }
+    }
+  }
+}
+
+function isRpcReplyMessage(data: unknown): data is CryptoWorkerRpcReply {
+  if (data === null || typeof data !== "object") return false;
+  const kind = (data as { readonly kind?: unknown }).kind;
+  return (
+    kind === "lookup-device-key-reply" ||
+    kind === "claim-policy-reply" ||
+    kind === "cancel"
+  );
+}
+
+function handleRpcReplyMessage(
+  msg: CryptoWorkerRpcReply,
+  scope: WorkerMessageScope<CryptoWorkerRequest, CryptoWorkerEvent>,
+): void {
+  const jobId = typeof msg.jobId === "string" ? msg.jobId : "";
+  if (msg.kind === "cancel") {
+    if (jobId.length > 0) {
+      clearPendingRpcsForJob(scope, jobId, true);
+    }
+    return;
+  }
+
+  const map = scopePendingRpcs.get(scope);
+  const key = jobId.length > 0 ? rpcMapKey(jobId, msg.kind) : "";
+  const entry = key.length > 0 ? map?.get(key) : undefined;
+
+  if (!entry) {
+    // Wipe any stale/unsolicited deviceKey buffer that arrived after job exit.
+    if (msg.kind === "lookup-device-key-reply") {
+      const maybeKey = (msg.result as { readonly deviceKey?: unknown } | undefined)?.deviceKey;
+      if (isUint8Array(maybeKey)) {
+        safeWipeBytes(maybeKey);
+      }
+    }
+    return;
+  }
+
+  map!.delete(key);
+  entry.resolve({ cancelled: false, result: msg.result });
+}
+
+function isSafeNonNegInt(v: unknown): v is number {
+  return typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+}
+
+function sanitizeRpcDeviceKeyResult(
+  raw: unknown,
+  receivedRpcBuffers: Uint8Array[],
+): DeviceKeyLookupResult {
+  if (raw === null || typeof raw !== "object") {
+    return {
+      ok: false,
+      code: "STORAGE_UNAVAILABLE",
+      reason: "POLICY_HOOK_FAILED",
+      message: "Local device-key storage lookup failed.",
+    };
+  }
+  const r = raw as {
+    readonly ok?: unknown;
+    readonly deviceKey?: unknown;
+    readonly code?: unknown;
+    readonly reason?: unknown;
+  };
+  if (r.ok === true) {
+    if (isUint8Array(r.deviceKey) && !isSharedBuffer(r.deviceKey) && r.deviceKey.byteLength === 32) {
+      receivedRpcBuffers.push(r.deviceKey);
+      return { ok: true, deviceKey: r.deviceKey };
+    }
+    if (isUint8Array(r.deviceKey)) {
+      safeWipeBytes(r.deviceKey);
+    }
+    return {
+      ok: false,
+      code: "STORAGE_UNAVAILABLE",
+      reason: "POLICY_RECORD_CORRUPTED",
+      message: "Local device key record is invalid or corrupted.",
+    };
+  }
+  const safeErr = sanitizeWorkerError({ code: r.code, reason: r.reason });
+  const code = safeErr.code === "ENVELOPE_EXPIRED" ? "ENVELOPE_EXPIRED" : "STORAGE_UNAVAILABLE";
+  return { ok: false, code, reason: safeErr.reason, message: safeErr.message };
+}
+
+function sanitizeRpcClaimResult(raw: unknown): PolicyClaimResult {
+  if (raw === null || typeof raw !== "object") {
+    return {
+      ok: false,
+      code: "STORAGE_UNAVAILABLE",
+      reason: "POLICY_HOOK_FAILED",
+      message: "Local expiration policy claim failed.",
+    };
+  }
+  const r = raw as {
+    readonly ok?: unknown;
+    readonly summary?: unknown;
+    readonly code?: unknown;
+    readonly reason?: unknown;
+  };
+  if (r.ok === true && r.summary !== null && typeof r.summary === "object") {
+    const s = r.summary as Record<string, unknown>;
+    if (
+      isValidPolicyIdHex(s["policyIdHex"]) &&
+      isSafeNonNegInt(s["expiresAtMs"]) &&
+      s["expiresAtMs"] <= MAX_EXPIRY_TIMESTAMP_MS &&
+      isSafeNonNegInt(s["maxExtractions"]) &&
+      s["maxExtractions"] <= MAX_EXTRACTION_LIMIT &&
+      isSafeNonNegInt(s["usedExtractions"]) &&
+      (s["remainingExtractions"] === null || isSafeNonNegInt(s["remainingExtractions"])) &&
+      typeof s["isDeviceBound"] === "boolean" &&
+      typeof s["expireOnSessionEnd"] === "boolean"
+    ) {
+      const cleanSummary: OpenedPolicySummary = {
+        policyIdHex: s["policyIdHex"],
+        expiresAtMs: s["expiresAtMs"],
+        maxExtractions: s["maxExtractions"],
+        usedExtractions: s["usedExtractions"],
+        remainingExtractions: s["remainingExtractions"],
+        isDeviceBound: s["isDeviceBound"],
+        expireOnSessionEnd: s["expireOnSessionEnd"],
+      };
+      return { ok: true, summary: cleanSummary };
+    }
+    return {
+      ok: false,
+      code: "STORAGE_UNAVAILABLE",
+      reason: "POLICY_RECORD_CORRUPTED",
+      message: "Local policy claim summary was malformed.",
+    };
+  }
+  const safeErr = sanitizeWorkerError({ code: r.code, reason: r.reason });
+  const code = safeErr.code === "ENVELOPE_EXPIRED" ? "ENVELOPE_EXPIRED" : "STORAGE_UNAVAILABLE";
+  return { ok: false, code, reason: safeErr.reason, message: safeErr.message };
+}
+
+// --- Input buffer collection for guaranteed zeroization in `finally` ---
+
+function collectCompartmentInputBuffers(
+  comp: Partial<DeniableCompartmentRequest> | undefined,
+  out: Uint8Array[],
+): void {
+  if (!comp || typeof comp !== "object") return;
+  if (isUint8Array(comp.payload)) out.push(comp.payload);
+  if (Array.isArray(comp.archiveEntries)) {
+    for (const entry of comp.archiveEntries) {
+      if (entry && typeof entry === "object" && isUint8Array(entry.bytes)) {
+        out.push(entry.bytes);
+      }
+    }
+  }
+  if (Array.isArray(comp.x25519PublicKeys)) {
+    for (const pk of comp.x25519PublicKeys) {
+      if (isUint8Array(pk)) out.push(pk);
+    }
+  }
+}
+
 function collectCryptoInputBuffers(data: unknown): Uint8Array[] {
   const inputs: Uint8Array[] = [];
   if (data === null || typeof data !== "object") return inputs;
-  const req = data as Partial<CryptoWorkerRequest>;
+  const req = data as Partial<CryptoWorkerJobRequest>;
   switch (req.op) {
     case "sealEnvelope": {
       const sealReq = req.req;
@@ -61,6 +290,14 @@ function collectCryptoInputBuffers(data: unknown): Uint8Array[] {
             }
           }
         }
+      }
+      break;
+    }
+    case "sealDeniable": {
+      const deniableReq = req.req;
+      if (deniableReq && typeof deniableReq === "object") {
+        collectCompartmentInputBuffers(deniableReq.primary, inputs);
+        collectCompartmentInputBuffers(deniableReq.decoy, inputs);
       }
       break;
     }
@@ -170,14 +407,20 @@ function postSafeResult(
 }
 
 /**
- * Execute a single `CryptoWorkerRequest` and post bounded progress + final
- * sanitized result back on `scope`. Never throws.
+ * Execute a single `CryptoWorkerRequest` (or resolve an in-flight two-phase
+ * policy RPC reply / cancel message) on `scope`. Never throws.
  */
 export async function handleCryptoWorkerMessage(
   data: CryptoWorkerRequest,
   scope: WorkerMessageScope<CryptoWorkerRequest, CryptoWorkerEvent>,
 ): Promise<void> {
+  if (isRpcReplyMessage(data)) {
+    handleRpcReplyMessage(data, scope);
+    return;
+  }
+
   const inputBuffers = collectCryptoInputBuffers(data);
+  const receivedRpcBuffers: Uint8Array[] = [];
   const inputBackingSet = new Set<ArrayBufferLike>();
   for (const buf of inputBuffers) {
     inputBackingSet.add(buf.buffer);
@@ -187,6 +430,7 @@ export async function handleCryptoWorkerMessage(
   let op: CryptoWorkerOp = "inspectEnvelope";
   let resultEvent: CryptoWorkerResultEvent | undefined;
   let transfers: ArrayBuffer[] = [];
+  let activeJobId: string | undefined;
 
   try {
     if (data === null || typeof data !== "object" || typeof data.op !== "string") {
@@ -213,12 +457,161 @@ export async function handleCryptoWorkerMessage(
         break;
       }
 
+      case "sealDeniable": {
+        op = "sealDeniable";
+        const res = await sealDeniableEnvelope(data.req, emitProgress);
+        if (res.ok) {
+          const bytes = detachSafeOutput(res.value.bytes, inputBackingSet);
+          const buffersToTransfer: Uint8Array[] = [bytes];
+          const deviceKeyRegistrations: DeviceKeyRegistration[] =
+            res.value.deviceKeyRegistrations.map((reg) => {
+              const deviceKey = detachSafeOutput(reg.deviceKey, inputBackingSet);
+              buffersToTransfer.push(deviceKey);
+              return {
+                policyIdHex: reg.policyIdHex,
+                deviceKey,
+                expiresAtMs: reg.expiresAtMs,
+                maxExtractions: reg.maxExtractions,
+                expireOnSessionEnd: reg.expireOnSessionEnd,
+              };
+            });
+          const createdPolicies: AuthenticatedEnvelopePolicy[] = res.value.createdPolicies.map(
+            (p) => ({
+              policyFlags: p.policyFlags,
+              policyIdHex: p.policyIdHex,
+              expiresAtMs: p.expiresAtMs,
+              maxExtractions: p.maxExtractions,
+              isDeviceBound: p.isDeviceBound,
+              expireOnSessionEnd: p.expireOnSessionEnd,
+            }),
+          );
+          const sealed: SealedDeniableEnvelope = {
+            bytes,
+            slotCapacityBytes: res.value.slotCapacityBytes,
+            aead: res.value.aead,
+            hpkeSlotsPerCompartment: res.value.hpkeSlotsPerCompartment,
+            deviceKeyRegistrations,
+            createdPolicies,
+          };
+          transfers = collectUniqueTransferBuffers(buffersToTransfer);
+          resultEvent = { kind: "result", op: "sealDeniable", result: ok(sealed) };
+        } else {
+          resultEvent = {
+            kind: "result",
+            op: "sealDeniable",
+            result: sanitizeResultError(res),
+          };
+        }
+        break;
+      }
+
       case "openEnvelope": {
         op = "openEnvelope";
-        const res = await openEnvelope(data.bytes, data.cred, emitProgress, {
-          maxPayloadBytes: HARD_MAX_PAYLOAD_BYTES,
-        });
-        if (res.ok) {
+        let jobCancelled = false;
+        let policyHooks: EnvelopePolicyHooks | undefined;
+
+        const nowOverride =
+          typeof data.nowMs === "number" && Number.isFinite(data.nowMs) ? data.nowMs : undefined;
+
+        if (typeof data.jobId === "string" && data.jobId.length > 0) {
+          const jobId = data.jobId;
+          activeJobId = jobId;
+          const rpcMap = getScopeRpcMap(scope);
+
+          const awaitRpc = (
+            expectedReplyKind: "lookup-device-key-reply" | "claim-policy-reply",
+            postEvent: () => void,
+          ): Promise<{ readonly cancelled: boolean; readonly result?: unknown }> => {
+            if (jobCancelled) {
+              return Promise.resolve({ cancelled: true });
+            }
+            const key = rpcMapKey(jobId, expectedReplyKind);
+            return new Promise((resolve) => {
+              rpcMap.set(key, { jobId, resolve });
+              try {
+                postEvent();
+              } catch {
+                rpcMap.delete(key);
+                resolve({ cancelled: false, result: null });
+              }
+            });
+          };
+
+          policyHooks = {
+            resolveDeviceKey: async (policyIdHex: string): Promise<DeviceKeyLookupResult> => {
+              const reply = await awaitRpc("lookup-device-key-reply", () => {
+                scope.postMessage({
+                  kind: "lookup-device-key",
+                  jobId,
+                  policyIdHex,
+                });
+              });
+              if (reply.cancelled) {
+                jobCancelled = true;
+                return {
+                  ok: false,
+                  code: "STORAGE_UNAVAILABLE",
+                  reason: "CANCELLED",
+                  message: "Operation cancelled.",
+                };
+              }
+              return sanitizeRpcDeviceKeyResult(reply.result, receivedRpcBuffers);
+            },
+            claimPolicy: async (policy: AuthenticatedEnvelopePolicy): Promise<PolicyClaimResult> => {
+              const reply = await awaitRpc("claim-policy-reply", () => {
+                scope.postMessage({
+                  kind: "claim-policy",
+                  jobId,
+                  policy: {
+                    policyFlags: policy.policyFlags,
+                    policyIdHex: policy.policyIdHex,
+                    expiresAtMs: policy.expiresAtMs,
+                    maxExtractions: policy.maxExtractions,
+                    isDeviceBound: policy.isDeviceBound,
+                    expireOnSessionEnd: policy.expireOnSessionEnd,
+                  },
+                });
+              });
+              if (reply.cancelled) {
+                jobCancelled = true;
+                return {
+                  ok: false,
+                  code: "STORAGE_UNAVAILABLE",
+                  reason: "CANCELLED",
+                  message: "Operation cancelled.",
+                };
+              }
+              return sanitizeRpcClaimResult(reply.result);
+            },
+            ...(nowOverride !== undefined ? { nowMs: () => nowOverride } : {}),
+          };
+        } else if (nowOverride !== undefined) {
+          policyHooks = { nowMs: () => nowOverride };
+        }
+
+        const res = await openEnvelope(
+          data.bytes,
+          data.cred,
+          emitProgress,
+          { maxPayloadBytes: HARD_MAX_PAYLOAD_BYTES },
+          policyHooks,
+        );
+
+        if (jobCancelled) {
+          if (res.ok) {
+            safeWipeBytes(res.value.payload);
+            if (res.value.archiveEntries) {
+              for (const entry of res.value.archiveEntries) {
+                safeWipeBytes(entry.bytes);
+              }
+            }
+          }
+          resultEvent = {
+            kind: "result",
+            op: "openEnvelope",
+            result: err("CANCELLED", "CANCELLED", "Operation cancelled."),
+          };
+        } else if (res.ok) {
           const payload = detachSafeOutput(res.value.payload, inputBackingSet);
           const buffersToTransfer: Uint8Array[] = [payload];
           let archiveEntries: ArchiveFileEntry[] | undefined;
@@ -233,27 +626,32 @@ export async function handleCryptoWorkerMessage(
               };
             });
           }
-          const opened: OpenedEnvelope =
-            archiveEntries !== undefined
+          const opened: OpenedEnvelope = {
+            kind: res.value.kind,
+            payload,
+            ...(archiveEntries !== undefined ? { archiveEntries } : {}),
+            filename: res.value.filename,
+            mimeType: res.value.mimeType,
+            aead: res.value.aead,
+            padded: res.value.padded,
+            authenticated: true,
+            ...(res.value.envelopeVersion !== undefined
+              ? { envelopeVersion: res.value.envelopeVersion }
+              : {}),
+            ...(res.value.policy !== undefined
               ? {
-                  kind: res.value.kind,
-                  payload,
-                  archiveEntries,
-                  filename: res.value.filename,
-                  mimeType: res.value.mimeType,
-                  aead: res.value.aead,
-                  padded: res.value.padded,
-                  authenticated: true,
+                  policy: {
+                    policyIdHex: res.value.policy.policyIdHex,
+                    expiresAtMs: res.value.policy.expiresAtMs,
+                    maxExtractions: res.value.policy.maxExtractions,
+                    usedExtractions: res.value.policy.usedExtractions,
+                    remainingExtractions: res.value.policy.remainingExtractions,
+                    isDeviceBound: res.value.policy.isDeviceBound,
+                    expireOnSessionEnd: res.value.policy.expireOnSessionEnd,
+                  },
                 }
-              : {
-                  kind: res.value.kind,
-                  payload,
-                  filename: res.value.filename,
-                  mimeType: res.value.mimeType,
-                  aead: res.value.aead,
-                  padded: res.value.padded,
-                  authenticated: true,
-                };
+              : {}),
+          };
           transfers = collectUniqueTransferBuffers(buffersToTransfer);
           resultEvent = { kind: "result", op: "openEnvelope", result: ok(opened) };
         } else {
@@ -385,7 +783,10 @@ export async function handleCryptoWorkerMessage(
     } as CryptoWorkerResultEvent;
     transfers = [];
   } finally {
-    safeWipeBytes(...inputBuffers);
+    if (activeJobId !== undefined) {
+      clearPendingRpcsForJob(scope, activeJobId, false);
+    }
+    safeWipeBytes(...inputBuffers, ...receivedRpcBuffers);
   }
 
   if (resultEvent) {

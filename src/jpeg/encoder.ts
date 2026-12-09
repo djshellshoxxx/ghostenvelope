@@ -1,0 +1,920 @@
+/**
+ * Canonical Baseline (`SOF0`) pure-TypeScript ITU-T T.81 JPEG encoder.
+ *
+ * Features:
+ * - Encodes quantized `Int16Array` DCT block grids directly with zero re-quantization
+ *   using original 8-bit `DQT` tables + freshly computed frequency-optimal canonical
+ *   `DHT` tables (ITU-T T.81 Annex K.2 — guaranteed to cover every emitted symbol
+ *   with <= 16-bit codes and zero all-1s codewords).
+ * - Emits standards-compliant `SOI -> APP0 (JFIF 1.01, density synced to DPI/EXIF)
+ *   -> optional validated APP1 (Exif\0\0) -> DQT -> SOF0 -> DHT -> [DRI] -> SOS
+ *   + 0xFF00 byte-stuffed entropy stream -> EOI`.
+ * - Provides `encodeRgba8ToDct` and `encodeRgba8ToJpeg` (BT.601 RGB -> YCbCr `4:4:4`
+ *   or `4:2:0`, separable 8x8 FDCT, Annex K quality `50..100` quantization, strict
+ *   Baseline AC `[-1023, 1023]` and DC `[-1024, 1023]` clamping).
+ *
+ * Pure domain module: zero DOM, Canvas, network, storage, or external dependencies.
+ */
+
+import {
+  EXIF_APP1_PREFIX,
+  parseExifTiff,
+  wrapExifApp1,
+  type ParsedExif,
+} from "../metadata/index.js";
+import {
+  APP_JPEG_LIMITS,
+  err,
+  isSharedBuffer,
+  isUint8Array,
+  ok,
+  type Result,
+} from "../shared/index.js";
+import { fdctQuantizeBlockToZigzag, rgba8ToYCbCrPlanes } from "./dct.js";
+import {
+  DEFAULT_JPEG_QUALITY,
+  bitCategory,
+  buildCanonicalHuffmanTable,
+  buildQuantTableZigzag,
+  encodeAdditionalBits,
+  validateJpegQuality,
+  type HuffmanEncodeTable,
+} from "./tables.js";
+
+export interface JpegQuantTableInput {
+  /** 64 8-bit quantization values (`1..255`) in zigzag scan order. */
+  readonly values: Uint16Array;
+  readonly precision?: 8 | 16;
+}
+
+export interface JpegComponentEncodeInput {
+  readonly id: number;
+  readonly h: 1 | 2;
+  readonly v: 1 | 2;
+  readonly quantTableId: number;
+  readonly blocksW: number;
+  readonly blocksH: number;
+  /** Quantized DCT blocks in strict block raster order `[(by * blocksW + bx) * 64 + k]` (zigzag `k = 0..63`). */
+  readonly blocks: Int16Array;
+}
+
+export interface JpegDctEncodeInput {
+  readonly width: number;
+  readonly height: number;
+  readonly components: readonly JpegComponentEncodeInput[];
+  readonly quantTables: ReadonlyArray<JpegQuantTableInput | undefined>;
+}
+
+export interface JpegEncodeOptions {
+  /** Optional DPI (`1..65535`) written to APP0 JFIF (units=1). Automatically synced with EXIF when omitted. */
+  readonly dpi?: number;
+  /** Optional EXIF APP1 payload (`"Exif\0\0" + TIFF` or raw `"II"/"MM"` TIFF). Omitted by default ("strip-all"). */
+  readonly exifApp1Bytes?: Uint8Array;
+  /** Optional restart interval in MCUs (`0..65535`, default `0` = disabled). */
+  readonly restartInterval?: number;
+  /** Maximum encoded JPEG output size in bytes (clamped to `APP_JPEG_LIMITS.maxFileBytes`). */
+  readonly maxFileBytes?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface JpegRgbaEncodeOptions extends JpegEncodeOptions {
+  /** JPEG quality `50..100` (default `92`). */
+  readonly quality?: number;
+  /** Chroma subsampling (`"4:2:0"` or `"4:4:4"`, default `"4:2:0"`). */
+  readonly subsampling?: "4:4:4" | "4:2:0";
+}
+
+const MAX_JPEG_APP1_PAYLOAD_BYTES = 65_533; // 65535 - 2-byte length field
+const ABORT_CHECK_MASK = 0xff;
+
+class BoundedByteWriter {
+  private buf: Uint8Array;
+  private len = 0;
+  private readonly maxBytes: number;
+  overflowed = false;
+
+  constructor(initialCapacity: number, maxBytes: number) {
+    this.maxBytes = maxBytes;
+    const cap = Math.min(Math.max(1024, initialCapacity), maxBytes);
+    this.buf = new Uint8Array(cap);
+  }
+
+  private ensure(extra: number): boolean {
+    const needed = this.len + extra;
+    if (needed > this.maxBytes) {
+      this.overflowed = true;
+      return false;
+    }
+    if (needed <= this.buf.length) return true;
+    let newCap = this.buf.length * 2;
+    while (newCap < needed) newCap *= 2;
+    if (newCap > this.maxBytes) newCap = this.maxBytes;
+    const next = new Uint8Array(newCap);
+    next.set(this.buf.subarray(0, this.len), 0);
+    this.buf = next;
+    return true;
+  }
+
+  writeU8(v: number): void {
+    if (this.overflowed || !this.ensure(1)) return;
+    this.buf[this.len++] = v & 0xff;
+  }
+
+  writeU16BE(v: number): void {
+    if (this.overflowed || !this.ensure(2)) return;
+    this.buf[this.len++] = (v >>> 8) & 0xff;
+    this.buf[this.len++] = v & 0xff;
+  }
+
+  writeBytes(data: Uint8Array): void {
+    if (this.overflowed || !this.ensure(data.length)) return;
+    this.buf.set(data, this.len);
+    this.len += data.length;
+  }
+
+  toUint8Array(): Uint8Array {
+    return this.buf.slice(0, this.len);
+  }
+}
+
+class JpegBitWriter {
+  private readonly out: BoundedByteWriter;
+  private bitBuf = 0;
+  private bitCount = 0;
+
+  constructor(out: BoundedByteWriter) {
+    this.out = out;
+  }
+
+  writeBits(val: number, len: number): void {
+    if (len === 0 || this.out.overflowed) return;
+    this.bitBuf = (this.bitBuf << len) | (val & ((1 << len) - 1));
+    this.bitCount += len;
+    while (this.bitCount >= 8) {
+      this.bitCount -= 8;
+      const b = (this.bitBuf >>> this.bitCount) & 0xff;
+      this.out.writeU8(b);
+      if (b === 0xff) {
+        this.out.writeU8(0x00);
+      }
+    }
+    if (this.bitCount > 0) {
+      this.bitBuf &= (1 << this.bitCount) - 1;
+    } else {
+      this.bitBuf = 0;
+    }
+  }
+
+  /**
+   * Flush trailing partial byte by padding with `1`-bits per ITU-T T.81 F.1.2.3.
+   */
+  flushToByteBoundary(): void {
+    if (this.bitCount === 0 || this.out.overflowed) return;
+    const pad = 8 - this.bitCount;
+    const b = ((this.bitBuf << pad) | ((1 << pad) - 1)) & 0xff;
+    this.out.writeU8(b);
+    if (b === 0xff) {
+      this.out.writeU8(0x00);
+    }
+    this.bitBuf = 0;
+    this.bitCount = 0;
+  }
+}
+
+function hasExifPrefix(bytes: Uint8Array): boolean {
+  if (bytes.length < EXIF_APP1_PREFIX.length) return false;
+  for (let i = 0; i < EXIF_APP1_PREFIX.length; i++) {
+    if (bytes[i] !== EXIF_APP1_PREFIX[i]) return false;
+  }
+  return true;
+}
+
+function normalizeAndValidateExifApp1(
+  input: Uint8Array,
+): Result<{ readonly app1Bytes: Uint8Array; readonly parsed: ParsedExif }> {
+  if (!isUint8Array(input) || isSharedBuffer(input)) {
+    return err("UNSUPPORTED_FORMAT", "INVALID_EXIF_BUFFER", "EXIF APP1 input must be a non-shared Uint8Array.");
+  }
+  const raw: ArrayBufferView = input;
+  const bytes =
+    raw instanceof Uint8Array ? raw : new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+
+  let app1Bytes: Uint8Array;
+  if (hasExifPrefix(bytes)) {
+    app1Bytes = bytes;
+  } else {
+    const wrapped = wrapExifApp1(bytes);
+    if (!wrapped.ok) return wrapped;
+    app1Bytes = wrapped.value;
+  }
+
+  if (app1Bytes.length > MAX_JPEG_APP1_PAYLOAD_BYTES || app1Bytes.length > APP_JPEG_LIMITS.maxExifBytes) {
+    return err(
+      "RESOURCE_LIMIT",
+      "EXIF_TOO_LARGE",
+      "EXIF APP1 payload exceeds maximum JPEG segment size.",
+    );
+  }
+
+  const parsedRes = parseExifTiff(app1Bytes);
+  if (!parsedRes.ok) return parsedRes;
+
+  return ok({ app1Bytes, parsed: parsedRes.value });
+}
+
+function writeApp0Jfif(
+  out: BoundedByteWriter,
+  units: number,
+  xDensity: number,
+  yDensity: number,
+): void {
+  out.writeU8(0xff);
+  out.writeU8(0xe0);
+  out.writeU16BE(16); // length including 2-byte length field
+  // "JFIF\0"
+  out.writeU8(0x4a);
+  out.writeU8(0x46);
+  out.writeU8(0x49);
+  out.writeU8(0x46);
+  out.writeU8(0x00);
+  // Version 1.01
+  out.writeU8(0x01);
+  out.writeU8(0x01);
+  // Density units & X/Y density
+  out.writeU8(units);
+  out.writeU16BE(xDensity);
+  out.writeU16BE(yDensity);
+  // Thumbnail 0x0
+  out.writeU8(0x00);
+  out.writeU8(0x00);
+}
+
+function writeDqtSegment(
+  out: BoundedByteWriter,
+  referencedIds: readonly number[],
+  quantTables: ReadonlyArray<JpegQuantTableInput | undefined>,
+): void {
+  // 1 byte (Pq|Tq) + 64 bytes per 8-bit table
+  const segLen = 2 + referencedIds.length * 65;
+  out.writeU8(0xff);
+  out.writeU8(0xdb);
+  out.writeU16BE(segLen);
+  for (const id of referencedIds) {
+    const qt = quantTables[id]!;
+    out.writeU8(id & 0x0f); // Pq = 0 (8-bit)
+    for (let k = 0; k < 64; k++) {
+      out.writeU8(qt.values[k]! & 0xff);
+    }
+  }
+}
+
+function writeSof0Segment(
+  out: BoundedByteWriter,
+  width: number,
+  height: number,
+  components: readonly JpegComponentEncodeInput[],
+): void {
+  const segLen = 8 + components.length * 3;
+  out.writeU8(0xff);
+  out.writeU8(0xc0);
+  out.writeU16BE(segLen);
+  out.writeU8(8); // 8-bit sample precision
+  out.writeU16BE(height);
+  out.writeU16BE(width);
+  out.writeU8(components.length);
+  for (const comp of components) {
+    out.writeU8(comp.id & 0xff);
+    out.writeU8(((comp.h & 0x0f) << 4) | (comp.v & 0x0f));
+    out.writeU8(comp.quantTableId & 0x03);
+  }
+}
+
+function writeDhtSegment(
+  out: BoundedByteWriter,
+  tables: ReadonlyArray<{ readonly tc: 0 | 1; readonly th: 0 | 1; readonly table: HuffmanEncodeTable }>,
+): void {
+  let payloadLen = 0;
+  for (const entry of tables) {
+    payloadLen += 1 + 16 + entry.table.values.length;
+  }
+  out.writeU8(0xff);
+  out.writeU8(0xc4);
+  out.writeU16BE(2 + payloadLen);
+  for (const entry of tables) {
+    out.writeU8(((entry.tc & 0x01) << 4) | (entry.th & 0x03));
+    out.writeBytes(entry.table.bits);
+    out.writeBytes(entry.table.values);
+  }
+}
+
+function writeDriSegment(out: BoundedByteWriter, restartInterval: number): void {
+  out.writeU8(0xff);
+  out.writeU8(0xdd);
+  out.writeU16BE(4);
+  out.writeU16BE(restartInterval);
+}
+
+function writeSosSegment(
+  out: BoundedByteWriter,
+  components: readonly JpegComponentEncodeInput[],
+): void {
+  const segLen = 6 + components.length * 2;
+  out.writeU8(0xff);
+  out.writeU8(0xda);
+  out.writeU16BE(segLen);
+  out.writeU8(components.length);
+  for (let i = 0; i < components.length; i++) {
+    const comp = components[i]!;
+    const th = i === 0 ? 0 : 1;
+    out.writeU8(comp.id & 0xff);
+    out.writeU8((th << 4) | th);
+  }
+  out.writeU8(0); // Ss = 0
+  out.writeU8(63); // Se = 63
+  out.writeU8(0); // Ah = 0, Al = 0
+}
+
+function encodeBlockHuffman(
+  bw: JpegBitWriter,
+  blocks: Int16Array,
+  blockOffset: number,
+  inBounds: boolean,
+  prevDc: Int32Array,
+  compIdx: number,
+  dcTable: HuffmanEncodeTable,
+  acTable: HuffmanEncodeTable,
+): void {
+  if (!inBounds) {
+    // Padding block outside [0..width) x [0..height): repeat previous DC (diff=0) + EOB.
+    bw.writeBits(dcTable.codes[0]!, dcTable.lengths[0]!);
+    bw.writeBits(acTable.codes[0x00]!, acTable.lengths[0x00]!);
+    return;
+  }
+
+  const dc = blocks[blockOffset]!;
+  const dcDiff = dc - prevDc[compIdx]!;
+  prevDc[compIdx] = dc;
+  const dcCat = bitCategory(dcDiff);
+  bw.writeBits(dcTable.codes[dcCat]!, dcTable.lengths[dcCat]!);
+  if (dcCat > 0) {
+    bw.writeBits(encodeAdditionalBits(dcDiff, dcCat), dcCat);
+  }
+
+  let zeroRun = 0;
+  for (let k = 1; k < 64; k++) {
+    const ac = blocks[blockOffset + k]!;
+    if (ac === 0) {
+      zeroRun++;
+      continue;
+    }
+    while (zeroRun >= 16) {
+      bw.writeBits(acTable.codes[0xf0]!, acTable.lengths[0xf0]!);
+      zeroRun -= 16;
+    }
+    const acCat = bitCategory(ac);
+    const sym = (zeroRun << 4) | acCat;
+    bw.writeBits(acTable.codes[sym]!, acTable.lengths[sym]!);
+    bw.writeBits(encodeAdditionalBits(ac, acCat), acCat);
+    zeroRun = 0;
+  }
+  if (zeroRun > 0) {
+    bw.writeBits(acTable.codes[0x00]!, acTable.lengths[0x00]!);
+  }
+}
+
+/**
+ * Encode quantized `Int16Array` DCT block grids into a canonical Baseline (`SOF0`)
+ * ITU-T T.81 JPEG using frequency-optimal canonical Huffman tables (`DHT`).
+ */
+export function encodeDctToBaselineJpeg(
+  dct: JpegDctEncodeInput,
+  options?: JpegEncodeOptions,
+): Result<Uint8Array> {
+  if (options?.signal?.aborted) {
+    return err("CANCELLED", "ENCODE_CANCELLED", "JPEG encoding cancelled.");
+  }
+
+  const { width, height, components, quantTables } = dct;
+  if (
+    !Number.isSafeInteger(width) ||
+    width < 1 ||
+    width > APP_JPEG_LIMITS.maxWidth ||
+    !Number.isSafeInteger(height) ||
+    height < 1 ||
+    height > APP_JPEG_LIMITS.maxHeight ||
+    BigInt(width) * BigInt(height) > BigInt(APP_JPEG_LIMITS.maxPixels)
+  ) {
+    return err(
+      "RESOURCE_LIMIT",
+      "INVALID_DIMENSIONS",
+      "JPEG output dimensions exceed allowed limits.",
+    );
+  }
+
+  const numComps = components.length;
+  if (numComps !== 1 && numComps !== 3) {
+    return err(
+      "UNSUPPORTED_FORMAT",
+      "UNSUPPORTED_COMPONENTS",
+      "Baseline JPEG encoder supports 1 (grayscale) or 3 (YCbCr) components.",
+    );
+  }
+
+  const effectiveMaxFileBytes =
+    options?.maxFileBytes !== undefined
+      ? Math.min(APP_JPEG_LIMITS.maxFileBytes, Math.max(1, Math.trunc(options.maxFileBytes)))
+      : APP_JPEG_LIMITS.maxFileBytes;
+
+  const restartInterval = options?.restartInterval ?? 0;
+  if (!Number.isSafeInteger(restartInterval) || restartInterval < 0 || restartInterval > 65_535) {
+    return err(
+      "MALFORMED_CARRIER",
+      "INVALID_RESTART_INTERVAL",
+      "JPEG restart interval must be an integer in [0..65535].",
+    );
+  }
+
+  // Validate optional EXIF APP1 payload and compute synced JFIF APP0 density.
+  let exifApp1: Uint8Array | undefined;
+  let parsedExif: ParsedExif | undefined;
+  if (options?.exifApp1Bytes !== undefined) {
+    const exifRes = normalizeAndValidateExifApp1(options.exifApp1Bytes);
+    if (!exifRes.ok) return exifRes;
+    exifApp1 = exifRes.value.app1Bytes;
+    parsedExif = exifRes.value.parsed;
+  }
+
+  let jfifUnits = 0;
+  let jfifXDensity = 1;
+  let jfifYDensity = 1;
+  if (options?.dpi !== undefined) {
+    if (!Number.isFinite(options.dpi) || options.dpi < 1 || options.dpi > 65_535) {
+      return err(
+        "MALFORMED_CARRIER",
+        "INVALID_DPI",
+        "JPEG DPI must be a finite number in [1..65535].",
+      );
+    }
+    jfifUnits = 1;
+    jfifXDensity = Math.round(options.dpi);
+    jfifYDensity = Math.round(options.dpi);
+  } else if (parsedExif?.xResolution !== undefined || parsedExif?.yResolution !== undefined) {
+    const xRes = parsedExif.xResolution ?? parsedExif.yResolution ?? 72;
+    const yRes = parsedExif.yResolution ?? parsedExif.xResolution ?? 72;
+    const unit = parsedExif.resolutionUnit ?? 2;
+    jfifUnits = unit === 3 ? 2 : unit === 2 ? 1 : 0;
+    jfifXDensity = Math.max(1, Math.min(65_535, Math.round(xRes)));
+    jfifYDensity = Math.max(1, Math.min(65_535, Math.round(yRes)));
+  }
+
+  // Validate components, sampling factors, and 8-bit quantization tables.
+  let maxH: 1 | 2 = 1;
+  let maxV: 1 | 2 = 1;
+  let sumHV = 0;
+  const referencedQtIds = new Set<number>();
+  const seenIds = new Set<number>();
+
+  for (const comp of components) {
+    if (seenIds.has(comp.id)) {
+      return err("MALFORMED_CARRIER", "DUPLICATE_COMPONENT_ID", "Duplicate JPEG component ID.");
+    }
+    seenIds.add(comp.id);
+    if ((comp.h !== 1 && comp.h !== 2) || (comp.v !== 1 && comp.v !== 2)) {
+      return err("UNSUPPORTED_FORMAT", "UNSUPPORTED_SAMPLING_FACTOR", "Sampling factors H, V must be 1 or 2.");
+    }
+    sumHV += comp.h * comp.v;
+    if (comp.h > maxH) maxH = comp.h;
+    if (comp.v > maxV) maxV = comp.v;
+    if (comp.quantTableId < 0 || comp.quantTableId > 3) {
+      return err("MALFORMED_CARRIER", "INVALID_DQT_ID", "Quantization table ID must be in [0..3].");
+    }
+    referencedQtIds.add(comp.quantTableId);
+  }
+  if (sumHV > 10) {
+    return err("MALFORMED_CARRIER", "MCU_BLOCKS_EXCEED_LIMIT", "MCU sum(H*V) exceeds 10.");
+  }
+
+  const sortedQtIds = Array.from(referencedQtIds).sort((a, b) => a - b);
+  for (const qtId of sortedQtIds) {
+    const qt = quantTables[qtId];
+    if (!qt || qt.values.length !== 64) {
+      return err("MALFORMED_CARRIER", "UNDEFINED_DQT", "Referenced JPEG quantization table is missing.");
+    }
+    if (qt.precision === 16) {
+      return err(
+        "UNSUPPORTED_FORMAT",
+        "NON_BASELINE_DQT",
+        "Baseline SOF0 encoder requires 8-bit quantization tables.",
+      );
+    }
+    for (let k = 0; k < 64; k++) {
+      const q = qt.values[k]!;
+      if (q < 1 || q > 255) {
+        return err(
+          "MALFORMED_CARRIER",
+          "NON_BASELINE_DQT",
+          "Baseline SOF0 quantization table values must be in [1..255].",
+        );
+      }
+    }
+  }
+
+  const mcuCols = Math.ceil(width / (maxH * 8));
+  const mcuRows = Math.ceil(height / (maxV * 8));
+
+  let totalBlocks = 0n;
+  for (const comp of components) {
+    const expectedBlocksW = Math.ceil(Math.ceil((width * comp.h) / maxH) / 8);
+    const expectedBlocksH = Math.ceil(Math.ceil((height * comp.v) / maxV) / 8);
+    if (comp.blocksW !== expectedBlocksW || comp.blocksH !== expectedBlocksH) {
+      return err(
+        "MALFORMED_CARRIER",
+        "INVALID_BLOCK_GRID",
+        "Component block dimensions do not match image dimensions and sampling factors.",
+      );
+    }
+    if (comp.blocks.length !== comp.blocksW * comp.blocksH * 64) {
+      return err(
+        "MALFORMED_CARRIER",
+        "INVALID_BLOCK_BUFFER",
+        "Component DCT block array length does not match blocksW * blocksH * 64.",
+      );
+    }
+    totalBlocks += BigInt(mcuCols) * BigInt(comp.h) * BigInt(mcuRows) * BigInt(comp.v);
+  }
+  if (totalBlocks > BigInt(APP_JPEG_LIMITS.maxTotalDctBlocks)) {
+    return err("RESOURCE_LIMIT", "TOO_MANY_DCT_BLOCKS", "Total DCT blocks exceed safety limit.");
+  }
+
+  // Pass 1: Count exact DC and AC Huffman symbol frequencies (using Float64Array to avoid u32 overflow)
+  // and verify all DC diffs fit [-2047, 2047] and all ACs fit [-1023, 1023].
+  const dcFreqs = [new Float64Array(256), new Float64Array(256)] as const;
+  const acFreqs = [new Float64Array(256), new Float64Array(256)] as const;
+  const prevDc = new Int32Array(numComps);
+  let mcuIndex = 0;
+
+  for (let mcuRow = 0; mcuRow < mcuRows; mcuRow++) {
+    for (let mcuCol = 0; mcuCol < mcuCols; mcuCol++) {
+      if ((mcuIndex & ABORT_CHECK_MASK) === 0 && options?.signal?.aborted) {
+        return err("CANCELLED", "ENCODE_CANCELLED", "JPEG encoding cancelled.");
+      }
+      if (restartInterval > 0 && mcuIndex > 0 && mcuIndex % restartInterval === 0) {
+        prevDc.fill(0);
+      }
+
+      for (let c = 0; c < numComps; c++) {
+        const comp = components[c]!;
+        const th = c === 0 ? 0 : 1;
+        const dcF = dcFreqs[th]!;
+        const acF = acFreqs[th]!;
+        const blocks = comp.blocks;
+
+        for (let v = 0; v < comp.v; v++) {
+          const by = mcuRow * comp.v + v;
+          for (let h = 0; h < comp.h; h++) {
+            const bx = mcuCol * comp.h + h;
+            if (bx >= comp.blocksW || by >= comp.blocksH) {
+              dcF[0] = dcF[0]! + 1;
+              acF[0x00] = acF[0x00]! + 1;
+              continue;
+            }
+
+            const base = (by * comp.blocksW + bx) * 64;
+            const dc = blocks[base]!;
+            const dcDiff = dc - prevDc[c]!;
+            if (dcDiff < -2047 || dcDiff > 2047) {
+              return err(
+                "MALFORMED_CARRIER",
+                "BASELINE_COEFF_OUT_OF_RANGE",
+                "JPEG DC difference exceeds Baseline SOF0 category limit ([-2047, 2047]).",
+              );
+            }
+            prevDc[c] = dc;
+            const dcCat = bitCategory(dcDiff);
+            dcF[dcCat] = dcF[dcCat]! + 1;
+
+            let zeroRun = 0;
+            for (let k = 1; k < 64; k++) {
+              const ac = blocks[base + k]!;
+              if (ac < -1023 || ac > 1023) {
+                return err(
+                  "MALFORMED_CARRIER",
+                  "BASELINE_COEFF_OUT_OF_RANGE",
+                  "JPEG AC coefficient exceeds Baseline SOF0 category limit ([-1023, 1023]).",
+                );
+              }
+              if (ac === 0) {
+                zeroRun++;
+                continue;
+              }
+              while (zeroRun >= 16) {
+                acF[0xf0] = acF[0xf0]! + 1;
+                zeroRun -= 16;
+              }
+              const acCat = bitCategory(ac);
+              const sym = (zeroRun << 4) | acCat;
+              acF[sym] = acF[sym]! + 1;
+              zeroRun = 0;
+            }
+            if (zeroRun > 0) {
+              acF[0x00] = acF[0x00]! + 1;
+            }
+          }
+        }
+      }
+      mcuIndex++;
+    }
+  }
+
+  // Build frequency-optimal canonical Huffman tables (guaranteed <= 16-bit codes, no all-1s).
+  const dcTable0 = buildCanonicalHuffmanTable(dcFreqs[0]);
+  const acTable0 = buildCanonicalHuffmanTable(acFreqs[0]);
+  const dcTable1 = numComps === 3 ? buildCanonicalHuffmanTable(dcFreqs[1]) : undefined;
+  const acTable1 = numComps === 3 ? buildCanonicalHuffmanTable(acFreqs[1]) : undefined;
+
+  const dhtEntries: Array<{ readonly tc: 0 | 1; readonly th: 0 | 1; readonly table: HuffmanEncodeTable }> = [
+    { tc: 0, th: 0, table: dcTable0 },
+    { tc: 1, th: 0, table: acTable0 },
+  ];
+  if (dcTable1 && acTable1) {
+    dhtEntries.push({ tc: 0, th: 1, table: dcTable1 });
+    dhtEntries.push({ tc: 1, th: 1, table: acTable1 });
+  }
+
+  // Estimate initial buffer size cleanly.
+  const estSize = Math.min(
+    effectiveMaxFileBytes,
+    Math.max(4096, Math.trunc(Number(totalBlocks) * 16) + 2048 + (exifApp1?.length ?? 0)),
+  );
+  const out = new BoundedByteWriter(estSize, effectiveMaxFileBytes);
+
+  // SOI
+  out.writeU8(0xff);
+  out.writeU8(0xd8);
+
+  // APP0 (JFIF 1.01)
+  writeApp0Jfif(out, jfifUnits, jfifXDensity, jfifYDensity);
+
+  // Optional validated APP1 (Exif\0\0)
+  if (exifApp1 !== undefined) {
+    out.writeU8(0xff);
+    out.writeU8(0xe1);
+    out.writeU16BE(2 + exifApp1.length);
+    out.writeBytes(exifApp1);
+  }
+
+  // DQT, SOF0, DHT, optional DRI, SOS
+  writeDqtSegment(out, sortedQtIds, quantTables);
+  writeSof0Segment(out, width, height, components);
+  writeDhtSegment(out, dhtEntries);
+  if (restartInterval > 0) {
+    writeDriSegment(out, restartInterval);
+  }
+  writeSosSegment(out, components);
+
+  // Pass 2: Emit entropy-coded bitstream with 0xFF -> 0xFF 0x00 stuffing.
+  const bw = new JpegBitWriter(out);
+  prevDc.fill(0);
+  mcuIndex = 0;
+  let rstCounter = 0;
+
+  for (let mcuRow = 0; mcuRow < mcuRows; mcuRow++) {
+    for (let mcuCol = 0; mcuCol < mcuCols; mcuCol++) {
+      if ((mcuIndex & ABORT_CHECK_MASK) === 0) {
+        if (options?.signal?.aborted) {
+          return err("CANCELLED", "ENCODE_CANCELLED", "JPEG encoding cancelled.");
+        }
+        if (out.overflowed) {
+          return err(
+            "RESOURCE_LIMIT",
+            "FILE_TOO_LARGE",
+            "Encoded JPEG exceeds maximum allowed file size.",
+          );
+        }
+      }
+
+      if (restartInterval > 0 && mcuIndex > 0 && mcuIndex % restartInterval === 0) {
+        bw.flushToByteBoundary();
+        out.writeU8(0xff);
+        out.writeU8(0xd0 + (rstCounter & 7));
+        rstCounter++;
+        prevDc.fill(0);
+      }
+
+      for (let c = 0; c < numComps; c++) {
+        const comp = components[c]!;
+        const dcT = c === 0 ? dcTable0 : dcTable1!;
+        const acT = c === 0 ? acTable0 : acTable1!;
+        for (let v = 0; v < comp.v; v++) {
+          const by = mcuRow * comp.v + v;
+          for (let h = 0; h < comp.h; h++) {
+            const bx = mcuCol * comp.h + h;
+            const inBounds = bx < comp.blocksW && by < comp.blocksH;
+            const blockOffset = inBounds ? (by * comp.blocksW + bx) * 64 : 0;
+            encodeBlockHuffman(bw, comp.blocks, blockOffset, inBounds, prevDc, c, dcT, acT);
+          }
+        }
+      }
+      mcuIndex++;
+    }
+  }
+
+  bw.flushToByteBoundary();
+
+  // EOI
+  out.writeU8(0xff);
+  out.writeU8(0xd9);
+
+  if (out.overflowed) {
+    return err(
+      "RESOURCE_LIMIT",
+      "FILE_TOO_LARGE",
+      "Encoded JPEG exceeds maximum allowed file size.",
+    );
+  }
+
+  return ok(out.toUint8Array());
+}
+
+function quantizePlaneToBlocks(
+  plane: Float64Array,
+  planeWidth: number,
+  blocksW: number,
+  blocksH: number,
+  quantZigzag: Uint16Array,
+  signal?: AbortSignal,
+): Int16Array | null {
+  const blocks = new Int16Array(blocksW * blocksH * 64);
+  const blockSamples = new Float64Array(64);
+  const dctBuf = new Float64Array(64);
+  const scratchBuf = new Float64Array(64);
+
+  for (let by = 0; by < blocksH; by++) {
+    if ((by & 0x0f) === 0 && signal?.aborted) {
+      return null;
+    }
+    const baseY = by * 8;
+    for (let bx = 0; bx < blocksW; bx++) {
+      const baseX = bx * 8;
+      for (let py = 0; py < 8; py++) {
+        const srcRow = (baseY + py) * planeWidth + baseX;
+        const dstRow = py * 8;
+        blockSamples[dstRow] = plane[srcRow]!;
+        blockSamples[dstRow + 1] = plane[srcRow + 1]!;
+        blockSamples[dstRow + 2] = plane[srcRow + 2]!;
+        blockSamples[dstRow + 3] = plane[srcRow + 3]!;
+        blockSamples[dstRow + 4] = plane[srcRow + 4]!;
+        blockSamples[dstRow + 5] = plane[srcRow + 5]!;
+        blockSamples[dstRow + 6] = plane[srcRow + 6]!;
+        blockSamples[dstRow + 7] = plane[srcRow + 7]!;
+      }
+      fdctQuantizeBlockToZigzag(
+        blockSamples,
+        quantZigzag,
+        blocks,
+        (by * blocksW + bx) * 64,
+        dctBuf,
+        scratchBuf,
+      );
+    }
+  }
+  return blocks;
+}
+
+/**
+ * Convert non-premultiplied RGBA8 pixels into a Baseline-valid quantized `JpegDctEncodeInput`
+ * using ITU-R BT.601 RGB -> YCbCr (`4:4:4` or `4:2:0`), exact separable 8x8 FDCT, and
+ * Annex K quantization tables scaled by `quality` (`50..100`, default `92`).
+ */
+export function encodeRgba8ToDct(
+  width: number,
+  height: number,
+  rgbaInput: Uint8Array,
+  options?: {
+    readonly quality?: number;
+    readonly subsampling?: "4:4:4" | "4:2:0";
+    readonly signal?: AbortSignal;
+  },
+): Result<JpegDctEncodeInput> {
+  if (!isUint8Array(rgbaInput) || isSharedBuffer(rgbaInput)) {
+    return err("UNSUPPORTED_FORMAT", "INVALID_RGBA_BUFFER", "RGBA8 input must be a non-shared Uint8Array.");
+  }
+  const raw: ArrayBufferView = rgbaInput;
+  const rgba =
+    raw instanceof Uint8Array ? raw : new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+
+  if (options?.signal?.aborted) {
+    return err("CANCELLED", "ENCODE_CANCELLED", "JPEG FDCT encoding cancelled.");
+  }
+
+  if (
+    !Number.isSafeInteger(width) ||
+    width < 1 ||
+    width > APP_JPEG_LIMITS.maxWidth ||
+    !Number.isSafeInteger(height) ||
+    height < 1 ||
+    height > APP_JPEG_LIMITS.maxHeight ||
+    BigInt(width) * BigInt(height) > BigInt(APP_JPEG_LIMITS.maxPixels)
+  ) {
+    return err("RESOURCE_LIMIT", "INVALID_DIMENSIONS", "Image dimensions exceed JPEG limits.");
+  }
+  if (rgba.length !== width * height * 4) {
+    return err("MALFORMED_CARRIER", "INVALID_RGBA_LENGTH", "RGBA8 buffer length does not match width * height * 4.");
+  }
+
+  const qualityRes = validateJpegQuality(options?.quality ?? DEFAULT_JPEG_QUALITY);
+  if (!qualityRes.ok) return qualityRes;
+  const quality = qualityRes.value;
+
+  const subsampling = options?.subsampling ?? "4:2:0";
+  if (subsampling !== "4:4:4" && subsampling !== "4:2:0") {
+    return err(
+      "UNSUPPORTED_FORMAT",
+      "INVALID_SUBSAMPLING",
+      "JPEG chroma subsampling must be '4:2:0' or '4:4:4'.",
+    );
+  }
+
+  const planes = rgba8ToYCbCrPlanes(width, height, rgba, subsampling, options?.signal);
+  if (planes === null) {
+    return err("CANCELLED", "ENCODE_CANCELLED", "JPEG color conversion cancelled.");
+  }
+
+  const lumaQt = buildQuantTableZigzag(false, quality);
+  const chromaQt = buildQuantTableZigzag(true, quality);
+
+  const yBlocksW = planes.yWidth >>> 3;
+  const yBlocksH = planes.yHeight >>> 3;
+  const cBlocksW = planes.chromaWidth >>> 3;
+  const cBlocksH = planes.chromaHeight >>> 3;
+
+  const yBlocks = quantizePlaneToBlocks(
+    planes.yPlane,
+    planes.yWidth,
+    yBlocksW,
+    yBlocksH,
+    lumaQt,
+    options?.signal,
+  );
+  if (yBlocks === null) {
+    return err("CANCELLED", "ENCODE_CANCELLED", "JPEG Y-channel FDCT cancelled.");
+  }
+
+  const cbBlocks = quantizePlaneToBlocks(
+    planes.cbPlane,
+    planes.chromaWidth,
+    cBlocksW,
+    cBlocksH,
+    chromaQt,
+    options?.signal,
+  );
+  if (cbBlocks === null) {
+    return err("CANCELLED", "ENCODE_CANCELLED", "JPEG Cb-channel FDCT cancelled.");
+  }
+
+  const crBlocks = quantizePlaneToBlocks(
+    planes.crPlane,
+    planes.chromaWidth,
+    cBlocksW,
+    cBlocksH,
+    chromaQt,
+    options?.signal,
+  );
+  if (crBlocks === null) {
+    return err("CANCELLED", "ENCODE_CANCELLED", "JPEG Cr-channel FDCT cancelled.");
+  }
+
+  const yHv: 1 | 2 = subsampling === "4:2:0" ? 2 : 1;
+
+  return ok({
+    width,
+    height,
+    components: [
+      { id: 1, h: yHv, v: yHv, quantTableId: 0, blocksW: yBlocksW, blocksH: yBlocksH, blocks: yBlocks },
+      { id: 2, h: 1, v: 1, quantTableId: 1, blocksW: cBlocksW, blocksH: cBlocksH, blocks: cbBlocks },
+      { id: 3, h: 1, v: 1, quantTableId: 1, blocksW: cBlocksW, blocksH: cBlocksH, blocks: crBlocks },
+    ],
+    quantTables: [
+      { values: lumaQt, precision: 8 },
+      { values: chromaQt, precision: 8 },
+    ],
+  });
+}
+
+/**
+ * Encode non-premultiplied RGBA8 pixels directly to a canonical Baseline (`SOF0`) JPEG.
+ */
+export function encodeRgba8ToJpeg(
+  width: number,
+  height: number,
+  rgba: Uint8Array,
+  options?: JpegRgbaEncodeOptions,
+): Result<Uint8Array> {
+  const dctRes = encodeRgba8ToDct(width, height, rgba, {
+    quality: options?.quality,
+    subsampling: options?.subsampling,
+    signal: options?.signal,
+  });
+  if (!dctRes.ok) return dctRes;
+  return encodeDctToBaselineJpeg(dctRes.value, options);
+}

@@ -1,7 +1,8 @@
 /**
- * Frozen Web Worker message protocol, KDF-scaled timeout calculator,
- * bounded progress sanitization, and fail-closed error sanitization
- * (docs/ARCHITECTURE.md §4 & §5).
+ * Web Worker message protocol (v1 frozen + v2 deniable/policy RPC & unified
+ * multi-carrier adapters), KDF-scaled timeout calculator (including 2x v2
+ * dual-password seal scaling), bounded progress sanitization, and fail-closed
+ * error sanitization (docs/ARCHITECTURE.md §1 #4–5, §4 & §5).
  */
 
 import {
@@ -18,9 +19,16 @@ import {
 } from "../shared/index.js";
 import type { KeyPair } from "../crypto/index.js";
 import type {
+  AuthenticatedEnvelopePolicy,
+  DeviceKeyLookupResult,
+  PolicyClaimResult,
+} from "../policy/index.js";
+import type {
   EnvelopeInspection,
   OpenedEnvelope,
+  SealDeniableRequest,
   SealRequest,
+  SealedDeniableEnvelope,
   UnlockCredential,
 } from "../envelope/index.js";
 import type { GhostPayInspection } from "../ghostpay/index.js";
@@ -31,8 +39,14 @@ import type {
   StegoExtractOptions,
   StegoExtractResult,
 } from "../stego/index.js";
+import type {
+  CarrierEmbedResult,
+  CarrierExportOptions,
+  CarrierExtractResult,
+  CarrierInspection,
+} from "../carriers/index.js";
 
-// --- Timeout constants (docs/ARCHITECTURE.md §5) ---
+// --- Timeout & Watchdog constants (docs/ARCHITECTURE.md §4–§5) ---
 
 export const PNG_INSPECT_DEFAULT_TIMEOUT_MS = 15_000;
 export const PNG_INSPECT_MAX_TIMEOUT_MS = 45_000;
@@ -40,8 +54,20 @@ export const PNG_EXTRACT_DEFAULT_TIMEOUT_MS = 15_000;
 export const PNG_EXTRACT_MAX_TIMEOUT_MS = 45_000;
 export const PNG_EMBED_DEFAULT_TIMEOUT_MS = 45_000;
 export const PNG_EMBED_MAX_TIMEOUT_MS = 90_000;
+
+export const CARRIER_INSPECT_DEFAULT_TIMEOUT_MS = 15_000;
+export const CARRIER_INSPECT_MAX_TIMEOUT_MS = 45_000;
+export const CARRIER_EXTRACT_DEFAULT_TIMEOUT_MS = 15_000;
+export const CARRIER_EXTRACT_MAX_TIMEOUT_MS = 45_000;
+export const CARRIER_EMBED_DEFAULT_TIMEOUT_MS = 45_000;
+export const CARRIER_EMBED_MAX_TIMEOUT_MS = 90_000;
+
 export const CRYPTO_BASE_TIMEOUT_MS = 60_000;
 export const CRYPTO_MAX_TIMEOUT_MS = 180_000;
+export const CRYPTO_DUAL_KDF_MAX_TIMEOUT_MS = CRYPTO_MAX_TIMEOUT_MS * 2; // 360_000 ms for v2 dual-password seal
+
+/** Online worker boot watchdog raised from 2.5s -> 10s for high-latency multi-hop I2P tunnels. */
+export const WORKER_BOOT_WATCHDOG_MS = 10_000;
 
 export const MAX_PROGRESS_EVENTS_PER_JOB = 250;
 
@@ -78,15 +104,23 @@ export interface WorkerProgressEvent {
 
 // --- Crypto Worker protocol ---
 
-export type CryptoWorkerRequest =
+export type CryptoWorkerJobRequest =
   | {
       readonly op: "sealEnvelope";
       readonly req: SealRequest;
     }
   | {
+      readonly op: "sealDeniable";
+      readonly req: SealDeniableRequest;
+    }
+  | {
       readonly op: "openEnvelope";
       readonly bytes: Uint8Array;
       readonly cred: UnlockCredential;
+      /** Active job identifier enabling two-phase policy RPC for GENV v2 envelopes. */
+      readonly jobId?: string;
+      /** Optional wall-clock override in Unix epoch ms (used when no claimPolicy RPC is active). */
+      readonly nowMs?: number;
     }
   | {
       readonly op: "inspectEnvelope";
@@ -110,13 +144,53 @@ export type CryptoWorkerRequest =
       readonly passphrase?: string;
     };
 
-export type CryptoWorkerOp = CryptoWorkerRequest["op"];
+/** Main-thread -> Crypto Worker two-phase policy RPC replies & cancellation control messages. */
+export type CryptoWorkerRpcReply =
+  | {
+      readonly kind: "lookup-device-key-reply";
+      readonly op?: never;
+      readonly jobId: string;
+      readonly result: DeviceKeyLookupResult;
+    }
+  | {
+      readonly kind: "claim-policy-reply";
+      readonly op?: never;
+      readonly jobId: string;
+      readonly result: PolicyClaimResult;
+    }
+  | {
+      readonly kind: "cancel";
+      readonly op?: never;
+      readonly jobId: string;
+    };
+
+export type CryptoWorkerRequest = CryptoWorkerJobRequest | CryptoWorkerRpcReply;
+
+export type CryptoWorkerOp = CryptoWorkerJobRequest["op"];
+
+/** Crypto Worker -> Main-thread two-phase policy RPC requests (zero localStorage in workers). */
+export type CryptoWorkerRpcRequestEvent =
+  | {
+      readonly kind: "lookup-device-key";
+      readonly jobId: string;
+      readonly policyIdHex: string;
+    }
+  | {
+      readonly kind: "claim-policy";
+      readonly jobId: string;
+      readonly policy: AuthenticatedEnvelopePolicy;
+    };
 
 export type CryptoWorkerResultEvent =
   | {
       readonly kind: "result";
       readonly op: "sealEnvelope";
       readonly result: Result<Uint8Array>;
+    }
+  | {
+      readonly kind: "result";
+      readonly op: "sealDeniable";
+      readonly result: Result<SealedDeniableEnvelope>;
     }
   | {
       readonly kind: "result";
@@ -148,7 +222,11 @@ export interface WorkerReadyEvent {
   readonly kind: "ready";
 }
 
-export type CryptoWorkerEvent = WorkerReadyEvent | WorkerProgressEvent | CryptoWorkerResultEvent;
+export type CryptoWorkerEvent =
+  | WorkerReadyEvent
+  | WorkerProgressEvent
+  | CryptoWorkerRpcRequestEvent
+  | CryptoWorkerResultEvent;
 
 // --- Stego Worker protocol ---
 
@@ -170,6 +248,21 @@ export type StegoWorkerRequest =
       readonly pngBytes: Uint8Array;
       readonly extractOpts?: StegoExtractOptions;
       readonly maxDurationMs?: number;
+    }
+  | {
+      readonly op: "inspectCarrier";
+      readonly carrierBytes: Uint8Array;
+    }
+  | {
+      readonly op: "embedCarrier";
+      readonly sourceBytes: Uint8Array;
+      readonly envelopeBytes: Uint8Array;
+      readonly options: CarrierExportOptions;
+    }
+  | {
+      readonly op: "extractCarrier";
+      readonly carrierBytes: Uint8Array;
+      readonly placementKey?: string;
     };
 
 export type StegoWorkerOp = StegoWorkerRequest["op"];
@@ -189,6 +282,21 @@ export type StegoWorkerResultEvent =
       readonly kind: "result";
       readonly op: "extractFromPng";
       readonly result: Result<StegoExtractResult>;
+    }
+  | {
+      readonly kind: "result";
+      readonly op: "inspectCarrier";
+      readonly result: Result<CarrierInspection>;
+    }
+  | {
+      readonly kind: "result";
+      readonly op: "embedCarrier";
+      readonly result: Result<CarrierEmbedResult>;
+    }
+  | {
+      readonly kind: "result";
+      readonly op: "extractCarrier";
+      readonly result: Result<CarrierExtractResult>;
     };
 
 export type StegoWorkerEvent = WorkerReadyEvent | WorkerProgressEvent | StegoWorkerResultEvent;
@@ -203,7 +311,7 @@ export interface WorkerMessageScope<TReq, TEvent> {
 // --- KDF-scaled timeout helper ---
 
 export type CryptoKdfTimeoutHint =
-  | Pick<Argon2Params, "memoryKiB" | "iterations">
+  | (Pick<Argon2Params, "memoryKiB" | "iterations"> & { readonly kdfCount?: 1 | 2 })
   | { readonly scryptN: number };
 
 const STANDARD_ARGON2_WORK =
@@ -216,6 +324,8 @@ const BASE_SCRYPT_N = 32_768;
  * Uses a 60,000 ms base and scales smoothly up to 180,000 ms when Argon2id
  * `m * t` or GhostPay scrypt `N` is large so pure-JS no-JIT Tor Browser Safer
  * can unlock legitimate envelopes while `AbortSignal` allows instant cancel.
+ * When sealing a dual-password `GENV` v2 envelope (`kdfCount === 2`), scales
+ * the computed Argon2id timeout by `2x` up to `CRYPTO_DUAL_KDF_MAX_TIMEOUT_MS`.
  */
 export function computeCryptoTimeoutMs(
   baseMs: number = CRYPTO_BASE_TIMEOUT_MS,
@@ -239,6 +349,10 @@ export function computeCryptoTimeoutMs(
     return Math.min(CRYPTO_MAX_TIMEOUT_MS, Math.max(safeBase, scaled));
   }
 
+  const kdfMultiplier = kdf.kdfCount === 2 ? 2 : 1;
+  const maxCeiling =
+    kdfMultiplier === 2 ? CRYPTO_DUAL_KDF_MAX_TIMEOUT_MS : CRYPTO_MAX_TIMEOUT_MS;
+
   const { memoryKiB, iterations } = kdf;
   if (
     typeof memoryKiB !== "number" ||
@@ -248,18 +362,21 @@ export function computeCryptoTimeoutMs(
     memoryKiB <= 0 ||
     iterations <= 0
   ) {
-    return safeBase;
+    return Math.min(maxCeiling, safeBase * kdfMultiplier);
   }
 
   const work = memoryKiB * iterations;
+  let singleMs: number;
   if (work <= STANDARD_ARGON2_WORK) {
-    return safeBase;
+    singleMs = safeBase;
+  } else {
+    const clampedWork = Math.min(work, MAX_ARGON2_WORK);
+    const ratio = (clampedWork - STANDARD_ARGON2_WORK) / (MAX_ARGON2_WORK - STANDARD_ARGON2_WORK);
+    const scaled = Math.round(safeBase * (1 + ratio * 2));
+    singleMs = Math.min(CRYPTO_MAX_TIMEOUT_MS, Math.max(safeBase, scaled));
   }
 
-  const clampedWork = Math.min(work, MAX_ARGON2_WORK);
-  const ratio = (clampedWork - STANDARD_ARGON2_WORK) / (MAX_ARGON2_WORK - STANDARD_ARGON2_WORK);
-  const scaled = Math.round(safeBase * (1 + ratio * 2));
-  return Math.min(CRYPTO_MAX_TIMEOUT_MS, Math.max(safeBase, scaled));
+  return Math.min(maxCeiling, singleMs * kdfMultiplier);
 }
 
 // --- Static error sanitization across the worker boundary ---
@@ -295,7 +412,8 @@ const STATIC_CODE_MESSAGES: Readonly<Record<GhostEnvelopeErrorCode, string>> = O
   CANCELLED: "Operation cancelled.",
   INVALID_KEY: "Key or passphrase is invalid.",
   GHOSTPAY_VALIDATION_FAILED: "GhostPay artifact validation failed.",
-  ENVELOPE_EXPIRED: "Envelope has expired, reached its extraction limit, been revoked locally, or its local key was deleted.",
+  ENVELOPE_EXPIRED:
+    "Envelope has expired, reached its extraction limit, been revoked locally, or its local key was deleted.",
   STORAGE_UNAVAILABLE: "Local browser policy storage is unavailable, full, or corrupted.",
 });
 
@@ -314,6 +432,8 @@ const STATIC_REASON_MESSAGES: Readonly<Record<string, string>> = Object.freeze({
   CARRIER_CORRUPTED: "Steganographic carrier header or payload is corrupted.",
   ROUND_TRIP_VERIFY_FAILED: "Embedded carrier failed mandatory local round-trip verification.",
   ROUND_TRIP_MISMATCH: "Embedded carrier round-trip verification bytes did not match input envelope.",
+  UNSUPPORTED_CARRIER_FORMAT: "Unsupported carrier format. Supported formats are PNG, BMP, and JPEG.",
+  CARRIER_FORMAT_MISMATCH: "Requested carrier output format does not match the selected adapter.",
   INVALID_GENV_MAGIC: "Data is not a GhostEnvelope (GENV) file.",
   INVALID_GEKB_MAGIC: "File is not a GhostEnvelope key backup (GEKB).",
   INVALID_GEKB_LENGTH: "Key backup must be exactly 103 bytes.",
@@ -321,8 +441,19 @@ const STATIC_REASON_MESSAGES: Readonly<Record<string, string>> = Object.freeze({
   ARGON2_ITERATIONS_LIMIT_EXCEEDED: "Argon2id iterations parameter exceeds the maximum ceiling of 6.",
   ARGON2_WORK_PRODUCT_EXCEEDED: "Argon2id work product (memory * iterations) exceeds the safety ceiling.",
   ENVELOPE_FILE_SIZE_EXCEEDED: "Envelope exceeds the maximum allowed file size ceiling.",
+  SLOT_CAPACITY_EXCEEDED: "Compartment content exceeds the 32 MiB GENV v2 compartment ceiling.",
+  INVALID_V2_ENVELOPE_LENGTH: "GENV v2 envelope byte length does not match its declared compartment layout.",
   PAYLOAD_KIND_LIMIT_EXCEEDED: "Payload exceeds the per-kind protocol size ceiling.",
   FILE_TOO_LARGE: "Carrier file exceeds the maximum allowed size.",
+  DIMENSION_TOO_LARGE: "Image dimension exceeds allowed limit.",
+  TOO_MANY_PIXELS: "Image pixel count exceeds allowed limit.",
+  INVALID_CROP_BOUNDS: "Crop rectangle is outside image bounds.",
+  INVALID_EXIF_ORIENTATION: "EXIF orientation must be an integer between 1 and 8.",
+  INVALID_SUBSAMPLING: "JPEG chroma subsampling must be '4:2:0' or '4:4:4'.",
+  INVALID_JPEG_QUALITY: "JPEG quality must be an integer between 50 and 100.",
+  BAD_PALETTE_INDEX: "BMP pixel references an out-of-range palette index.",
+  FORBIDDEN_FABRICATION_FIELD:
+    "Fabricating provenance, C2PA, signatures, GPS, serial numbers, unique IDs, owner names, or MakerNotes is strictly forbidden.",
   ARTIFACT_TOO_LARGE: "GhostPay artifact exceeds the maximum allowed size.",
   PASSPHRASE_TOO_LONG: "Passphrase exceeds maximum allowed length.",
   INVALID_X25519_PUBLIC_KEY: "X25519 public key is invalid or non-canonical.",
@@ -333,9 +464,14 @@ const STATIC_REASON_MESSAGES: Readonly<Record<string, string>> = Object.freeze({
   TIMESTAMP_EXPIRED: "This envelope has passed its authenticated expiration time.",
   EXTRACTION_LIMIT_REACHED: "This envelope has reached its local extraction limit.",
   REVOKED_LOCALLY: "This envelope was manually revoked in this browser profile.",
-  DEVICE_KEY_MISSING_OR_DELETED: "This device-bound envelope cannot be opened because its local key is missing or deleted.",
+  DEVICE_KEY_MISSING_OR_DELETED:
+    "This device-bound envelope cannot be opened because its local key is missing or deleted.",
+  DEVICE_BINDING_FLAG_MISMATCH: "Envelope device-binding metadata does not match slot binding.",
+  POLICY_DEVICE_ID_MISMATCH: "Envelope policy identifier does not match slot device key identifier.",
   CONCURRENT_EXTRACTION_CONFLICT: "Another tab extracted this limited-use envelope concurrently.",
   POLICY_RECORD_CORRUPTED: "Local policy storage record is corrupted; refusing to open fail-closed.",
+  POLICY_HOOK_FAILED: "Local expiration policy evaluation failed.",
+  STORAGE_UNAVAILABLE: "Local browser policy storage is unavailable, full, or corrupted.",
   STORAGE_BLOCKED: "Local policy storage is blocked or unavailable in this browser context.",
   STORAGE_QUOTA_EXCEEDED: "Local browser storage quota exceeded.",
 });

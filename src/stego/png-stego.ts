@@ -1,30 +1,30 @@
 /**
- * GhostEnvelope v1 PNG LSB Steganography Engine (`GES1`).
+ * GhostEnvelope PNG LSB Steganography Engine (`GES1`, supporting GENV v1 & v2).
  *
- * Strictly conforms to docs/STEGANOGRAPHY.md §3 and docs/ARCHITECTURE.md §4:
- * - Encrypt-first invariant: rejects any payload that fails `inspectEnvelope`.
- * - Single-pass bounded RGBA8 decode + deterministic stripped RGB8/RGBA8 encode.
+ * Strictly conforms to docs/STEGANOGRAPHY.md §3 and docs/CARRIER_FORMATS.md §3:
+ * - Encrypt-first invariant: rejects any payload that fails `inspectEnvelope` (GENV v1 or v2).
+ * - Reuses shared `src/stego/pixel-ges1.ts` LSB engine identically with BMP.
+ * - Single-pass bounded RGBA8 decode + deterministic stripped (or opt-in ancillary-chunk)
+ *   RGB8/RGBA8 PNG encode with configurable deflate compression level (`0 | 3 | 6 | 9`).
+ * - Supports direct `embedEnvelopeInRgba8ToPng` for pre-transformed / cross-format RGBA8 inputs.
  * - Zero Canvas `getImageData`, DOM, network, or storage usage.
  * - Exact 10-step fail-closed extraction validation order.
  * - In-place PSNR / modified-channel tracking + mandatory local round-trip verification.
  */
 
-import { constantTimeEqual, validatePasswordBytes } from "../crypto/index.js";
-import { inspectEnvelope } from "../envelope/index.js";
+import { constantTimeEqual } from "../crypto/index.js";
 import {
   decodePngToRgba8,
   encodeRgba8ToPng,
   inspectPngMetadata,
   type AncillaryChunkInfo,
+  type PngAncillaryChunk,
   type PngCodecOptions,
+  type PngCompressionLevel,
+  type PngEncodeOptions,
 } from "../png/index.js";
 import {
   APP_PNG_LIMITS,
-  GES1_HEADER_BYTES,
-  GES1_HEADER_PIXELS,
-  GES1_MAGIC,
-  MIN_GENV_V1_BYTES,
-  crc24,
   err,
   isSharedBuffer,
   isUint8Array,
@@ -32,23 +32,27 @@ import {
   wipeBytes,
   type Result,
 } from "../shared/index.js";
+import { calculateStegoCapacityBytes, countEligibleOpaquePixels } from "./capacity.js";
 import {
-  calculateStegoCapacityBytes,
-  collectEligiblePixelIndices,
-  countEligibleOpaquePixels,
-} from "./capacity.js";
-import {
-  SequentialPixelSequence,
-  createKeyedPermutation,
-  type PixelSequence,
-} from "./permutation.js";
+  embedGes1InRgba8InPlace,
+  extractGes1FromRgba8,
+  hasValidStandardGes1Header,
+  validateGes1Envelope,
+  validateGes1LsbDepth,
+  validateGes1PlacementOptions,
+  type PlacementMode,
+  type StegoProgressCallback,
+  type StegoProgressStage,
+} from "./pixel-ges1.js";
 
-export type PlacementMode = "standard" | "keyed";
+export type { PlacementMode, StegoProgressCallback, StegoProgressStage };
 
 export interface StegoEmbedOptions {
   readonly lsbDepth?: 1 | 2;
   readonly placement?: PlacementMode;
   readonly placementKey?: string;
+  readonly compressionLevel?: PngCompressionLevel;
+  readonly ancillaryChunks?: readonly PngAncillaryChunk[];
 }
 
 export interface StegoExtractOptions {
@@ -92,272 +96,17 @@ export interface PngCarrierInspection {
   readonly ancillaryChunks: readonly AncillaryChunkInfo[];
 }
 
-interface EmbedMetrics {
-  sse: number;
-  modifiedChannels: number;
-}
-
-const ABORT_CHECK_BYTE_MASK = 0xfff; // Check AbortSignal every 4096 bytes.
-
-function readU32BE(bytes: Uint8Array, offset: number): number {
-  return (
-    ((bytes[offset]! << 24) |
-      (bytes[offset + 1]! << 16) |
-      (bytes[offset + 2]! << 8) |
-      bytes[offset + 3]!) >>>
-    0
-  );
-}
-
-function writeU32BE(bytes: Uint8Array, offset: number, value: number): void {
-  bytes[offset] = (value >>> 24) & 0xff;
-  bytes[offset + 1] = (value >>> 16) & 0xff;
-  bytes[offset + 2] = (value >>> 8) & 0xff;
-  bytes[offset + 3] = value & 0xff;
-}
-
-function hasGes1Magic(header: Uint8Array): boolean {
-  return (
-    header.length >= 4 &&
-    header[0] === GES1_MAGIC[0] &&
-    header[1] === GES1_MAGIC[1] &&
-    header[2] === GES1_MAGIC[2] &&
-    header[3] === GES1_MAGIC[3]
-  );
-}
-
-function validatePlacementOptions(
-  placement: unknown,
-  placementKey: unknown,
-): Result<{ readonly placement: PlacementMode; readonly placementKey?: string }> {
-  if (placement !== "standard" && placement !== "keyed") {
-    return err(
-      "UNSUPPORTED_VERSION",
-      "INVALID_PLACEMENT_MODE",
-      "Steganographic placement mode must be 'standard' or 'keyed'.",
-    );
+function resolvePngEncodeOptions(embedOpts?: StegoEmbedOptions): PngEncodeOptions | undefined {
+  if (
+    embedOpts?.compressionLevel === undefined &&
+    embedOpts?.ancillaryChunks === undefined
+  ) {
+    return undefined;
   }
-  if (placement === "keyed") {
-    const keyRes = validatePasswordBytes(placementKey);
-    if (!keyRes.ok) {
-      return err(
-        "INVALID_KEY",
-        keyRes.error.reason,
-        "Placement key must be a non-empty UTF-8 string (1..1024 bytes, no lone surrogates).",
-      );
-    }
-    wipeBytes(keyRes.value);
-    return ok({ placement: "keyed", placementKey: placementKey as string });
-  }
-  if (placementKey !== undefined) {
-    return err(
-      "INVALID_KEY",
-      "UNEXPECTED_PLACEMENT_KEY",
-      "Placement key must only be provided when placement mode is 'keyed'.",
-    );
-  }
-  return ok({ placement: "standard" });
-}
-
-function createPixelSequence(
-  placement: PlacementMode,
-  placementKey: string | undefined,
-  width: number,
-  height: number,
-  eligiblePixels: number,
-  rgba: Uint8Array,
-): Result<PixelSequence> {
-  if (placement === "standard") {
-    return ok(new SequentialPixelSequence(rgba, eligiblePixels));
-  }
-  const eligibleIndices = collectEligiblePixelIndices(rgba, eligiblePixels);
-  return createKeyedPermutation({
-    width,
-    height,
-    eligiblePixels,
-    rgba,
-    eligibleIndices,
-    placementKey: placementKey!,
-  });
-}
-
-/**
- * Embed `data` MSB-first across RGB channels of pixels yielded by `seq`,
- * accumulating `sse` and `modifiedChannels` in-place.
- * Returns `false` if cancelled via `signal`.
- */
-function embedBytesInPlace(
-  rgba: Uint8Array,
-  seq: PixelSequence,
-  data: Uint8Array,
-  lsbDepth: 1 | 2,
-  metrics: EmbedMetrics,
-  signal?: AbortSignal,
-): boolean {
-  let ch = 3;
-  let pixelOffset = 0;
-  let sse = metrics.sse;
-  let modifiedChannels = metrics.modifiedChannels;
-  const len = data.length;
-
-  if (lsbDepth === 1) {
-    for (let i = 0; i < len; i++) {
-      if ((i & ABORT_CHECK_BYTE_MASK) === 0 && signal?.aborted) {
-        return false;
-      }
-      const byteVal = data[i]!;
-      for (let shift = 7; shift >= 0; shift--) {
-        if (ch === 3) {
-          pixelOffset = seq.nextPixelIndex() * 4;
-          ch = 0;
-        }
-        const idx = pixelOffset + ch;
-        const oldVal = rgba[idx]!;
-        const newVal = (oldVal & 0xfe) | ((byteVal >>> shift) & 1);
-        if (newVal !== oldVal) {
-          rgba[idx] = newVal;
-          const diff = oldVal - newVal;
-          sse += diff * diff;
-          modifiedChannels++;
-        }
-        ch++;
-      }
-    }
-  } else {
-    for (let i = 0; i < len; i++) {
-      if ((i & ABORT_CHECK_BYTE_MASK) === 0 && signal?.aborted) {
-        return false;
-      }
-      const byteVal = data[i]!;
-      for (let shift = 6; shift >= 0; shift -= 2) {
-        if (ch === 3) {
-          pixelOffset = seq.nextPixelIndex() * 4;
-          ch = 0;
-        }
-        const idx = pixelOffset + ch;
-        const oldVal = rgba[idx]!;
-        const newVal = (oldVal & 0xfc) | ((byteVal >>> shift) & 0x03);
-        if (newVal !== oldVal) {
-          rgba[idx] = newVal;
-          const diff = oldVal - newVal;
-          sse += diff * diff;
-          modifiedChannels++;
-        }
-        ch++;
-      }
-    }
-  }
-
-  metrics.sse = sse;
-  metrics.modifiedChannels = modifiedChannels;
-  return true;
-}
-
-/**
- * Extract `byteLength` bytes MSB-first across RGB channels of pixels yielded by `seq`.
- * Returns `null` if cancelled via `signal`.
- */
-function extractBytesFromSequence(
-  rgba: Uint8Array,
-  seq: PixelSequence,
-  byteLength: number,
-  lsbDepth: 1 | 2,
-  signal?: AbortSignal,
-): Uint8Array | null {
-  const out = new Uint8Array(byteLength);
-  let ch = 3;
-  let pixelOffset = 0;
-
-  if (lsbDepth === 1) {
-    for (let i = 0; i < byteLength; i++) {
-      if ((i & ABORT_CHECK_BYTE_MASK) === 0 && signal?.aborted) {
-        wipeBytes(out);
-        return null;
-      }
-      let byteVal = 0;
-      for (let bit = 0; bit < 8; bit++) {
-        if (ch === 3) {
-          pixelOffset = seq.nextPixelIndex() * 4;
-          ch = 0;
-        }
-        byteVal = (byteVal << 1) | (rgba[pixelOffset + ch]! & 1);
-        ch++;
-      }
-      out[i] = byteVal;
-    }
-  } else {
-    for (let i = 0; i < byteLength; i++) {
-      if ((i & ABORT_CHECK_BYTE_MASK) === 0 && signal?.aborted) {
-        wipeBytes(out);
-        return null;
-      }
-      let byteVal = 0;
-      for (let pair = 0; pair < 4; pair++) {
-        if (ch === 3) {
-          pixelOffset = seq.nextPixelIndex() * 4;
-          ch = 0;
-        }
-        byteVal = (byteVal << 2) | (rgba[pixelOffset + ch]! & 0x03);
-        ch++;
-      }
-      out[i] = byteVal;
-    }
-  }
-
-  return out;
-}
-
-function buildGes1Header(
-  lsbDepth: 1 | 2,
-  placement: PlacementMode,
-  payloadLength: number,
-): Uint8Array {
-  const header = new Uint8Array(GES1_HEADER_BYTES);
-  header[0] = GES1_MAGIC[0];
-  header[1] = GES1_MAGIC[1];
-  header[2] = GES1_MAGIC[2];
-  header[3] = GES1_MAGIC[3];
-  const placementBit = placement === "keyed" ? 1 : 0;
-  header[4] = lsbDepth | (placementBit << 2);
-  writeU32BE(header, 5, payloadLength);
-  const checksum = crc24(header, 0, 9);
-  header[9] = (checksum >>> 16) & 0xff;
-  header[10] = (checksum >>> 8) & 0xff;
-  header[11] = checksum & 0xff;
-  return header;
-}
-
-function hasValidStandardHeader(rgba: Uint8Array, eligiblePixels: number): boolean {
-  if (eligiblePixels < GES1_HEADER_PIXELS) {
-    return false;
-  }
-  const seq = new SequentialPixelSequence(rgba, eligiblePixels);
-  let header: Uint8Array | null = null;
-  try {
-    header = extractBytesFromSequence(rgba, seq, GES1_HEADER_BYTES, 1);
-    if (header === null || !hasGes1Magic(header)) {
-      return false;
-    }
-    const storedCrc24 = (header[9]! << 16) | (header[10]! << 8) | header[11]!;
-    if (storedCrc24 !== crc24(header, 0, 9)) {
-      return false;
-    }
-    const stegoFlags = header[4]!;
-    const lsbDepthRaw = stegoFlags & 0x03;
-    if ((stegoFlags & 0xf8) !== 0 || (lsbDepthRaw !== 1 && lsbDepthRaw !== 2)) {
-      return false;
-    }
-    const placementBit = (stegoFlags >>> 2) & 1;
-    if (placementBit !== 0) {
-      return false;
-    }
-    const payloadLength = readU32BE(header, 5);
-    const maxPayloadBytes = calculateStegoCapacityBytes(eligiblePixels, lsbDepthRaw);
-    return payloadLength >= MIN_GENV_V1_BYTES && payloadLength <= maxPayloadBytes;
-  } finally {
-    wipeBytes(header);
-    seq.wipe();
-  }
+  return {
+    compressionLevel: embedOpts.compressionLevel,
+    ancillaryChunks: embedOpts.ancillaryChunks,
+  };
 }
 
 /**
@@ -387,7 +136,7 @@ export function inspectPngCarrier(
     const eligiblePixels = countEligibleOpaquePixels(rgba);
     const capacity1BitBytes = calculateStegoCapacityBytes(eligiblePixels, 1);
     const capacity2BitBytes = calculateStegoCapacityBytes(eligiblePixels, 2);
-    const hasStandardStegoHeader = hasValidStandardHeader(rgba, eligiblePixels);
+    const hasStandardStegoHeader = hasValidStandardGes1Header(rgba, eligiblePixels);
 
     return ok({
       width: info.width,
@@ -406,11 +155,8 @@ export function inspectPngCarrier(
   }
 }
 
-export type StegoProgressStage = "decoding" | "embedding" | "verifying" | "extracting";
-export type StegoProgressCallback = (percent: number, stage: StegoProgressStage) => void;
-
 /**
- * Extract an embedded `GENV` v1 envelope from a PNG carrier following the exact
+ * Extract an embedded `GENV` v1 or v2 envelope from a PNG carrier following the exact
  * 10-step fail-closed validation order in docs/STEGANOGRAPHY.md §3.5.
  */
 export function extractEnvelopeFromPng(
@@ -423,8 +169,8 @@ export function extractEnvelopeFromPng(
     return err("MALFORMED_CARRIER", "INVALID_STEGO_OPTIONS", "Steganography options must be an object.");
   }
 
-  const placementCheck = validatePlacementOptions(
-    extractOpts?.placement ?? "standard",
+  const placementCheck = validateGes1PlacementOptions(
+    extractOpts?.placement,
     extractOpts?.placementKey,
   );
   if (!placementCheck.ok) {
@@ -443,273 +189,51 @@ export function extractEnvelopeFromPng(
   onProgress?.(55, "extracting");
 
   const { width, height, rgba } = decodeRes.value;
-  let seq: PixelSequence | undefined;
-  let header: Uint8Array | null = null;
-
   try {
-    // Step 2: Require at least 32 eligible opaque pixels for the GES1 header.
-    const eligiblePixels = countEligibleOpaquePixels(rgba);
-    if (eligiblePixels < GES1_HEADER_PIXELS) {
-      return err(
-        "MALFORMED_CARRIER",
-        "NO_EMBEDDED_ENVELOPE",
-        "PNG carrier does not contain enough opaque pixels for an embedded envelope.",
-      );
-    }
-
-    // Normalize invisible transparent pixels (alpha === 0) to RGB=(0, 0, 0) prior
-    // to computing top6Hash for symmetry with embedEnvelopeInPng (Phase 8 L-5).
-    if (eligiblePixels < width * height) {
-      for (let i = 0; i < rgba.length; i += 4) {
-        if (rgba[i + 3] === 0) {
-          rgba[i] = 0;
-          rgba[i + 1] = 0;
-          rgba[i + 2] = 0;
-        }
-      }
-    }
-
-    const seqRes = createPixelSequence(placement, placementKey, width, height, eligiblePixels, rgba);
-    if (!seqRes.ok) {
-      return seqRes;
-    }
-    seq = seqRes.value;
-
-    // Step 3: Extract 12-byte header from seq[0, 32) at 1 LSB/channel.
-    header = extractBytesFromSequence(rgba, seq, GES1_HEADER_BYTES, 1, codecOpts?.signal);
-    if (header === null) {
-      return err("CANCELLED", "EXTRACT_CANCELLED", "PNG steganographic extraction cancelled.");
-    }
-
-    // Step 4: Check "GES1" magic.
-    if (!hasGes1Magic(header)) {
-      return err(
-        "MALFORMED_CARRIER",
-        "NO_EMBEDDED_ENVELOPE",
-        "No GhostEnvelope steganographic header found in PNG.",
-      );
-    }
-
-    // Step 5: Check 24-bit structural header checksum.
-    const storedCrc24 = (header[9]! << 16) | (header[10]! << 8) | header[11]!;
-    if (storedCrc24 !== crc24(header, 0, 9)) {
-      return err(
-        "MALFORMED_CARRIER",
-        "CARRIER_CORRUPTED",
-        "Steganographic carrier header checksum is invalid.",
-      );
-    }
-
-    // Step 6: Validate stegoFlags reserved bits and lsbDepth in {1, 2}.
-    const stegoFlags = header[4]!;
-    const lsbDepthRaw = stegoFlags & 0x03;
-    if ((stegoFlags & 0xf8) !== 0 || (lsbDepthRaw !== 1 && lsbDepthRaw !== 2)) {
-      return err(
-        "UNSUPPORTED_VERSION",
-        "UNSUPPORTED_STEGO_FLAGS",
-        "Unsupported steganographic carrier header flags.",
-      );
-    }
-    const lsbDepth: 1 | 2 = lsbDepthRaw;
-
-    // Step 7: Check placementMode matches requested extraction mode.
-    const headerPlacementBit = (stegoFlags >>> 2) & 1;
-    const expectedPlacementBit = placement === "keyed" ? 1 : 0;
-    if (headerPlacementBit !== expectedPlacementBit) {
-      return err(
-        "MALFORMED_CARRIER",
-        "PLACEMENT_MODE_MISMATCH",
-        "Steganographic placement mode does not match carrier header.",
-      );
-    }
-
-    // Step 8: Validate payloadLength in [MIN_GENV_V1_BYTES, maxPayloadBytes].
-    const payloadLength = readU32BE(header, 5);
-    const maxPayloadBytes = calculateStegoCapacityBytes(eligiblePixels, lsbDepth);
-    if (payloadLength < MIN_GENV_V1_BYTES || payloadLength > maxPayloadBytes) {
-      return err(
-        "MALFORMED_CARRIER",
-        "CARRIER_CORRUPTED",
-        "Steganographic payload length is outside valid carrier capacity.",
-      );
-    }
-
-    // Step 9: Extract payloadLength bytes from seq[32, 32 + bodyPixels) at lsbDepth.
-    const envelopeBytes = extractBytesFromSequence(
-      rgba,
-      seq,
-      payloadLength,
-      lsbDepth,
-      codecOpts?.signal,
-    );
-    if (envelopeBytes === null) {
-      return err("CANCELLED", "EXTRACT_CANCELLED", "PNG steganographic extraction cancelled.");
-    }
-
-    // Step 10: Verify extracted bytes pass GENV v1 outer framing inspection.
-    const envCheck = inspectEnvelope(envelopeBytes);
-    if (!envCheck.ok) {
-      wipeBytes(envelopeBytes);
-      return err(
-        "MALFORMED_ENVELOPE",
-        envCheck.error.reason,
-        "Extracted steganographic payload is not a valid GhostEnvelope.",
-        envCheck.error.offset,
-      );
-    }
-
-    return ok({
-      envelopeBytes,
-      lsbDepth,
-      placement,
-      width,
-      height,
-    });
+    return extractGes1FromRgba8(width, height, rgba, placement, placementKey, codecOpts?.signal);
   } finally {
-    wipeBytes(header, rgba);
-    seq?.wipe();
+    wipeBytes(rgba);
   }
 }
 
-/**
- * Embed a structurally valid encrypted `GENV` v1 envelope into a PNG carrier,
- * emit a deterministic metadata-stripped PNG, and perform mandatory local
- * round-trip verification before returning.
- */
-export function embedEnvelopeInPng(
-  pngBytes: Uint8Array,
-  envelopeBytes: Uint8Array,
-  embedOpts?: StegoEmbedOptions,
+function embedIntoOwnedRgba8ToPng(
+  width: number,
+  height: number,
+  ownedRgba: Uint8Array,
+  envelope: Uint8Array,
+  lsbDepth: 1 | 2,
+  placement: PlacementMode,
+  placementKey: string | undefined,
+  encodeOpts: PngEncodeOptions | undefined,
+  strippedChunks: readonly string[],
   codecOpts?: PngCodecOptions,
   onProgress?: StegoProgressCallback,
 ): Result<StegoEmbedResult> {
-  // Encrypt-first invariant: reject any non-Uint8Array, shared, or non-GENV input.
-  if (!isUint8Array(envelopeBytes) || isSharedBuffer(envelopeBytes)) {
-    return err(
-      "MALFORMED_ENVELOPE",
-      "INVALID_ENVELOPE_BUFFER",
-      "Envelope input must be a non-shared Uint8Array.",
-    );
-  }
-  const rawEnvelope: ArrayBufferView = envelopeBytes;
-  const envelope =
-    rawEnvelope instanceof Uint8Array
-      ? rawEnvelope
-      : new Uint8Array(rawEnvelope.buffer, rawEnvelope.byteOffset, rawEnvelope.byteLength);
-
-  const envCheck = inspectEnvelope(envelope);
-  if (!envCheck.ok) {
-    if (envCheck.error.code === "RESOURCE_LIMIT") {
-      return envCheck;
-    }
-    return err(
-      "MALFORMED_ENVELOPE",
-      envCheck.error.reason,
-      "Only valid encrypted GhostEnvelope (GENV v1) bytes may be embedded in a PNG.",
-      envCheck.error.offset,
-    );
-  }
-  if (envelope.length < MIN_GENV_V1_BYTES) {
-    return err(
-      "MALFORMED_ENVELOPE",
-      "ENVELOPE_TOO_SHORT",
-      "Envelope is shorter than the minimum GENV v1 size.",
-    );
-  }
-
-  // Validate embed options.
-  if (embedOpts !== undefined && (embedOpts === null || typeof embedOpts !== "object")) {
-    return err("MALFORMED_CARRIER", "INVALID_STEGO_OPTIONS", "Steganography options must be an object.");
-  }
-  const lsbDepthRaw = embedOpts?.lsbDepth ?? 1;
-  if (lsbDepthRaw !== 1 && lsbDepthRaw !== 2) {
-    return err("UNSUPPORTED_VERSION", "INVALID_LSB_DEPTH", "LSB depth must be 1 or 2.");
-  }
-  const lsbDepth: 1 | 2 = lsbDepthRaw;
-
-  const placementCheck = validatePlacementOptions(
-    embedOpts?.placement ?? "standard",
-    embedOpts?.placementKey,
-  );
-  if (!placementCheck.ok) {
-    return placementCheck;
-  }
-  const { placement, placementKey } = placementCheck.value;
-
-  onProgress?.(10, "decoding");
-
-  // Single-pass bounded RGBA8 decode under APP_PNG_LIMITS.
-  const decodeRes = decodePngToRgba8(pngBytes, codecOpts);
-  if (!decodeRes.ok) {
-    return decodeRes;
-  }
-
-  onProgress?.(35, "embedding");
-
-  const { width, height, ancillaryChunkTypes } = decodeRes.value;
-  let rgba: Uint8Array | undefined = decodeRes.value.rgba;
-  let seq: PixelSequence | undefined;
-  let header: Uint8Array | undefined;
+  let rgba: Uint8Array | undefined = ownedRgba;
   let outputPng: Uint8Array | undefined;
-
-  let eligiblePixels = 0;
-  let capacityMaxBytes = 0;
-  const metrics: EmbedMetrics = { sse: 0, modifiedChannels: 0 };
+  let embedMetrics: ReturnType<typeof embedGes1InRgba8InPlace>;
 
   try {
-    // Check capacity strictly BEFORE mutating pixels.
-    eligiblePixels = countEligibleOpaquePixels(rgba);
-    capacityMaxBytes = calculateStegoCapacityBytes(eligiblePixels, lsbDepth);
-    if (envelope.length > capacityMaxBytes) {
-      return err(
-        "CAPACITY_EXCEEDED",
-        "CAPACITY_EXCEEDED",
-        "Envelope exceeds PNG carrier steganographic capacity.",
-      );
-    }
+    onProgress?.(35, "embedding");
 
-    // Normalize invisible transparent pixels (alpha === 0) to RGB=(0, 0, 0) prior
-    // to computing top6Hash so keyed placement matches encodeRgba8ToPng's output.
-    if (eligiblePixels < width * height) {
-      for (let i = 0; i < rgba.length; i += 4) {
-        if (rgba[i + 3] === 0) {
-          rgba[i] = 0;
-          rgba[i + 1] = 0;
-          rgba[i + 2] = 0;
-        }
-      }
-    }
-
-    header = buildGes1Header(lsbDepth, placement, envelope.length);
-
-    const seqRes = createPixelSequence(placement, placementKey, width, height, eligiblePixels, rgba);
-    if (!seqRes.ok) {
-      return seqRes;
-    }
-    seq = seqRes.value;
-
-    // Embed 12-byte header at 1 LSB/channel into seq[0, 32).
-    if (!embedBytesInPlace(rgba, seq, header, 1, metrics, codecOpts?.signal)) {
-      return err("CANCELLED", "EMBED_CANCELLED", "PNG steganographic embedding cancelled.");
-    }
-    // Embed GENV body at lsbDepth bits/channel into seq[32, 32 + bodyPixels).
-    if (!embedBytesInPlace(rgba, seq, envelope, lsbDepth, metrics, codecOpts?.signal)) {
-      return err("CANCELLED", "EMBED_CANCELLED", "PNG steganographic embedding cancelled.");
-    }
-
-    seq.wipe();
-    seq = undefined;
-    wipeBytes(header);
-    header = undefined;
-
-    if (codecOpts?.signal?.aborted) {
-      return err("CANCELLED", "EMBED_CANCELLED", "PNG steganographic embedding cancelled.");
+    embedMetrics = embedGes1InRgba8InPlace(
+      width,
+      height,
+      rgba,
+      envelope,
+      lsbDepth,
+      placement,
+      placementKey,
+      codecOpts?.signal,
+    );
+    if (!embedMetrics.ok) {
+      return embedMetrics;
     }
 
     onProgress?.(60, "embedding");
 
-    const encodedRes = encodeRgba8ToPng(width, height, rgba);
-    // Release and wipe the decoded RGBA buffer before mandatory round-trip verify.
+    const encodedRes = encodeRgba8ToPng(width, height, rgba, encodeOpts);
+    // Release and wipe the RGBA working buffer before mandatory round-trip verify.
     wipeBytes(rgba);
     rgba = undefined;
 
@@ -731,8 +255,7 @@ export function embedEnvelopeInPng(
       );
     }
   } finally {
-    wipeBytes(header, rgba);
-    seq?.wipe();
+    wipeBytes(rgba);
   }
 
   onProgress?.(80, "verifying");
@@ -774,24 +297,177 @@ export function embedEnvelopeInPng(
 
   onProgress?.(100, "verifying");
 
-  const totalEligibleChannels = eligiblePixels * 3;
-  const mse = metrics.sse / (width * height * 3);
-  const psnrDb =
-    metrics.sse === 0 ? Number.POSITIVE_INFINITY : 10 * Math.log10((255 * 255) / mse);
-  const utilizationPercent = (envelope.length / capacityMaxBytes) * 100;
-
   return ok({
     outputPng,
     verifiedRoundTrip: true,
     width,
     height,
-    eligiblePixels,
-    totalEligibleChannels,
-    modifiedChannels: metrics.modifiedChannels,
-    capacityMaxBytes,
-    capacityUsedBytes: envelope.length,
-    utilizationPercent,
-    psnrDb,
-    strippedChunks: ancillaryChunkTypes,
+    eligiblePixels: embedMetrics.value.eligiblePixels,
+    totalEligibleChannels: embedMetrics.value.totalEligibleChannels,
+    modifiedChannels: embedMetrics.value.modifiedChannels,
+    capacityMaxBytes: embedMetrics.value.capacityMaxBytes,
+    capacityUsedBytes: embedMetrics.value.capacityUsedBytes,
+    utilizationPercent: embedMetrics.value.utilizationPercent,
+    psnrDb: embedMetrics.value.psnrDb,
+    strippedChunks,
   });
+}
+
+/**
+ * Embed a structurally valid encrypted `GENV` v1 or v2 envelope directly into
+ * pre-decoded / pre-transformed non-premultiplied RGBA8 pixels, emit a canonical
+ * PNG (with optional deflate level and validated ancillary chunks), and perform
+ * mandatory local round-trip verification before returning.
+ * Does not mutate caller's `rgba` buffer.
+ */
+export function embedEnvelopeInRgba8ToPng(
+  width: number,
+  height: number,
+  rgba: Uint8Array,
+  envelopeBytes: Uint8Array,
+  embedOpts?: StegoEmbedOptions,
+  codecOpts?: PngCodecOptions,
+  onProgress?: StegoProgressCallback,
+): Result<StegoEmbedResult> {
+  // Encrypt-first invariant: reject any non-Uint8Array, shared, or non-GENV input.
+  const envRes = validateGes1Envelope(envelopeBytes);
+  if (!envRes.ok) return envRes;
+  const envelope = envRes.value;
+
+  if (embedOpts !== undefined && (embedOpts === null || typeof embedOpts !== "object")) {
+    return err("MALFORMED_CARRIER", "INVALID_STEGO_OPTIONS", "Steganography options must be an object.");
+  }
+  const lsbRes = validateGes1LsbDepth(embedOpts?.lsbDepth);
+  if (!lsbRes.ok) return lsbRes;
+  const lsbDepth = lsbRes.value;
+
+  const placementCheck = validateGes1PlacementOptions(
+    embedOpts?.placement,
+    embedOpts?.placementKey,
+  );
+  if (!placementCheck.ok) return placementCheck;
+  const { placement, placementKey } = placementCheck.value;
+
+  if (codecOpts?.signal?.aborted) {
+    return err("CANCELLED", "EMBED_CANCELLED", "PNG steganographic embedding cancelled.");
+  }
+
+  if (!isUint8Array(rgba)) {
+    return err("UNSUPPORTED_FORMAT", "NOT_BYTES", "RGBA buffer is not a Uint8Array.");
+  }
+  if (isSharedBuffer(rgba)) {
+    return err("UNSUPPORTED_FORMAT", "SHARED_INPUT", "SharedArrayBuffer input is not supported.");
+  }
+  if (!Number.isSafeInteger(width) || width < 1 || !Number.isSafeInteger(height) || height < 1) {
+    return err(
+      "MALFORMED_CARRIER",
+      "INVALID_DIMENSIONS",
+      "PNG dimensions must be positive safe integers.",
+    );
+  }
+  const maxWidth = codecOpts?.limits?.maxWidth ?? APP_PNG_LIMITS.maxWidth;
+  const maxHeight = codecOpts?.limits?.maxHeight ?? APP_PNG_LIMITS.maxHeight;
+  const maxPixels = codecOpts?.limits?.maxPixels ?? APP_PNG_LIMITS.maxPixels;
+  if (width > maxWidth || height > maxHeight) {
+    return err("RESOURCE_LIMIT", "DIMENSION_TOO_LARGE", "Image dimension exceeds PNG limit.");
+  }
+  if (BigInt(width) * BigInt(height) > BigInt(maxPixels)) {
+    return err("RESOURCE_LIMIT", "TOO_MANY_PIXELS", "Pixel count exceeds PNG limit.");
+  }
+  if (rgba.length !== width * height * 4) {
+    return err(
+      "MALFORMED_CARRIER",
+      "INVALID_PIXEL_BUFFER",
+      "RGBA buffer length does not match image dimensions.",
+    );
+  }
+
+  const rawRgba: ArrayBufferView = rgba;
+  const pixels =
+    rawRgba instanceof Uint8Array
+      ? rawRgba
+      : new Uint8Array(rawRgba.buffer, rawRgba.byteOffset, rawRgba.byteLength);
+
+  // Check capacity before allocating working copy.
+  const eligiblePixels = countEligibleOpaquePixels(pixels);
+  const capacityMaxBytes = calculateStegoCapacityBytes(eligiblePixels, lsbDepth);
+  if (envelope.length > capacityMaxBytes) {
+    return err(
+      "CAPACITY_EXCEEDED",
+      "CAPACITY_EXCEEDED",
+      "Envelope exceeds PNG carrier steganographic capacity.",
+    );
+  }
+
+  const workRgba = pixels.slice();
+  return embedIntoOwnedRgba8ToPng(
+    width,
+    height,
+    workRgba,
+    envelope,
+    lsbDepth,
+    placement,
+    placementKey,
+    resolvePngEncodeOptions(embedOpts),
+    [],
+    codecOpts,
+    onProgress,
+  );
+}
+
+/**
+ * Embed a structurally valid encrypted `GENV` v1 or v2 envelope into a PNG carrier,
+ * emit a deterministic PNG (stripped by default, or with validated opt-in ancillary
+ * chunks / compression level), and perform mandatory local round-trip verification
+ * before returning.
+ */
+export function embedEnvelopeInPng(
+  pngBytes: Uint8Array,
+  envelopeBytes: Uint8Array,
+  embedOpts?: StegoEmbedOptions,
+  codecOpts?: PngCodecOptions,
+  onProgress?: StegoProgressCallback,
+): Result<StegoEmbedResult> {
+  // Encrypt-first invariant: reject any non-Uint8Array, shared, or non-GENV input.
+  const envRes = validateGes1Envelope(envelopeBytes);
+  if (!envRes.ok) return envRes;
+  const envelope = envRes.value;
+
+  // Validate embed options.
+  if (embedOpts !== undefined && (embedOpts === null || typeof embedOpts !== "object")) {
+    return err("MALFORMED_CARRIER", "INVALID_STEGO_OPTIONS", "Steganography options must be an object.");
+  }
+  const lsbRes = validateGes1LsbDepth(embedOpts?.lsbDepth);
+  if (!lsbRes.ok) return lsbRes;
+  const lsbDepth = lsbRes.value;
+
+  const placementCheck = validateGes1PlacementOptions(
+    embedOpts?.placement,
+    embedOpts?.placementKey,
+  );
+  if (!placementCheck.ok) return placementCheck;
+  const { placement, placementKey } = placementCheck.value;
+
+  onProgress?.(10, "decoding");
+
+  // Single-pass bounded RGBA8 decode under APP_PNG_LIMITS.
+  const decodeRes = decodePngToRgba8(pngBytes, codecOpts);
+  if (!decodeRes.ok) {
+    return decodeRes;
+  }
+
+  const { width, height, rgba, ancillaryChunkTypes } = decodeRes.value;
+  return embedIntoOwnedRgba8ToPng(
+    width,
+    height,
+    rgba,
+    envelope,
+    lsbDepth,
+    placement,
+    placementKey,
+    resolvePngEncodeOptions(embedOpts),
+    ancillaryChunkTypes,
+    codecOpts,
+    onProgress,
+  );
 }

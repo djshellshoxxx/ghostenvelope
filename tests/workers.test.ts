@@ -22,9 +22,19 @@ import {
   type ReceiptPayload,
   type SignedReceipt,
 } from "../src/ghostpay/index.js";
+import { encodeRgba8ToBmp } from "../src/bmp/index.js";
+import { encodeRgba8ToJpeg } from "../src/jpeg/index.js";
 import { encodeRgba8ToPng } from "../src/png/index.js";
+import { LocalPolicyManager, type StorageLike } from "../src/policy-store/index.js";
 import {
+  CARRIER_EMBED_DEFAULT_TIMEOUT_MS,
+  CARRIER_EMBED_MAX_TIMEOUT_MS,
+  CARRIER_EXTRACT_DEFAULT_TIMEOUT_MS,
+  CARRIER_EXTRACT_MAX_TIMEOUT_MS,
+  CARRIER_INSPECT_DEFAULT_TIMEOUT_MS,
+  CARRIER_INSPECT_MAX_TIMEOUT_MS,
   CRYPTO_BASE_TIMEOUT_MS,
+  CRYPTO_DUAL_KDF_MAX_TIMEOUT_MS,
   CRYPTO_MAX_TIMEOUT_MS,
   PNG_EMBED_DEFAULT_TIMEOUT_MS,
   PNG_EMBED_MAX_TIMEOUT_MS,
@@ -32,6 +42,7 @@ import {
   PNG_EXTRACT_MAX_TIMEOUT_MS,
   PNG_INSPECT_DEFAULT_TIMEOUT_MS,
   PNG_INSPECT_MAX_TIMEOUT_MS,
+  WORKER_BOOT_WATCHDOG_MS,
   computeCryptoTimeoutMs,
   createWorkerClient,
   sanitizeProgressEvent,
@@ -1454,3 +1465,707 @@ describe("cancellation, timeouts, crashes, malformed replies, and fallback", () 
     expect(stages).toContain("decoding");
   });
 });
+
+// ============================================================================
+// 5. v2 Deniable Seal, Two-Phase Policy RPC, 2x KDF Timeout, 10s I2P Watchdog
+//    & Unified Multi-Carrier Worker Operations (PNG / BMP / JPEG)
+// ============================================================================
+
+function createInMemoryStorage(): StorageLike {
+  const map = new Map<string, string>();
+  return {
+    get length(): number {
+      return map.size;
+    },
+    getItem(key: string): string | null {
+      return map.has(key) ? map.get(key)! : null;
+    },
+    setItem(key: string, value: string): void {
+      map.set(key, value);
+    },
+    removeItem(key: string): void {
+      map.delete(key);
+    },
+    key(index: number): string | null {
+      return Array.from(map.keys())[index] ?? null;
+    },
+  };
+}
+
+function makeRichCarrierRgba(width = 128, height = 96): Uint8Array {
+  const rgba = new Uint8Array(width * height * 4);
+  let s = 0x51a7c0de;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+      const o = (y * width + x) * 4;
+      const wave = Math.round(52 * Math.sin(x * 0.41) * Math.cos(y * 0.37));
+      rgba[o] = Math.max(0, Math.min(255, 128 + wave + (((s >>> 24) & 0x7f) - 64)));
+      rgba[o + 1] = Math.max(0, Math.min(255, 122 - wave + (((s >>> 16) & 0x7f) - 64)));
+      rgba[o + 2] = Math.max(0, Math.min(255, 130 + (((s >>> 8) & 0x7f) - 64)));
+      rgba[o + 3] = 255;
+    }
+  }
+  return rgba;
+}
+
+describe("v2 deniable envelopes, two-phase policy RPC, I2P watchdog & unified carrier workers", () => {
+  it("sealDeniable, inspectEnvelope (v2), and openEnvelope unlock primary & decoy without leaking compartmentIndex", async () => {
+    const { client, cryptoWorkers } = createRealTestHarness();
+    const realPayload = enc.encode("Top-secret v2 primary payload across worker boundary");
+    const decoyPayload = enc.encode("Innocent v2 decoy recipe notes");
+
+    const sealed = await client.sealDeniable({
+      primary: {
+        kind: "note",
+        payload: realPayload,
+        filename: "real.txt",
+        mimeType: "text/plain",
+        password: "primary-strong-passphrase",
+      },
+      decoy: {
+        kind: "note",
+        payload: decoyPayload,
+        filename: "recipe.txt",
+        mimeType: "text/plain",
+        password: "decoy-strong-passphrase",
+      },
+      aead: "aes-256-gcm",
+      kdfPreset: "mobile-tor",
+    });
+
+    expect(sealed.ok).toBe(true);
+    if (!sealed.ok) return;
+    expect(sealed.value.aead).toBe("aes-256-gcm");
+    expect(sealed.value.slotCapacityBytes).toBeGreaterThanOrEqual(512);
+    expect(sealed.value.createdPolicies).toHaveLength(2);
+    expect(sealed.value.deviceKeyRegistrations).toHaveLength(0);
+
+    // Caller buffers untouched; worker-side payload copies wiped!
+    expect(dec.decode(realPayload)).toBe("Top-secret v2 primary payload across worker boundary");
+    const sealWorker = cryptoWorkers[0]!;
+    expect(sealWorker.terminated).toBe(1);
+    expect(sealWorker.inputTransfersDetached).toBe(true);
+    const sealReq = sealWorker.lastReceivedRequest;
+    if (sealReq?.op === "sealDeniable") {
+      expect(sealReq.req.primary.payload?.every((b) => b === 0)).toBe(true);
+      expect(sealReq.req.decoy?.payload?.every((b) => b === 0)).toBe(true);
+    }
+
+    // inspectEnvelope recognizes GENV v2 with slotCapacityBytes & deniableFormat
+    const inspected = await client.inspectEnvelope(sealed.value.bytes);
+    expect(inspected.ok).toBe(true);
+    if (!inspected.ok) return;
+    expect(inspected.value.version).toBe(2);
+    expect(inspected.value.padded).toBe(true);
+    expect(inspected.value.hasPasswordSlot).toBe(true);
+    expect(inspected.value.slotCapacityBytes).toBe(sealed.value.slotCapacityBytes);
+    expect(inspected.value.deniableFormat).toBe(true);
+    expect(inspected.value.passwordKdf).toEqual(ARGON2_PRESETS["mobile-tor"]);
+
+    // Open primary compartment
+    const openReal = await client.openEnvelope(sealed.value.bytes, {
+      type: "password",
+      password: "primary-strong-passphrase",
+    });
+    expect(openReal.ok).toBe(true);
+    if (openReal.ok) {
+      expect(openReal.value.envelopeVersion).toBe(2);
+      expect(dec.decode(openReal.value.payload)).toBe(
+        "Top-secret v2 primary payload across worker boundary",
+      );
+      expect(openReal.value).not.toHaveProperty("compartmentIndex");
+      expect(openReal.value.policy).toBeDefined();
+    }
+
+    // Open decoy compartment
+    const openDecoy = await client.openEnvelope(sealed.value.bytes, {
+      type: "password",
+      password: "decoy-strong-passphrase",
+    });
+    expect(openDecoy.ok).toBe(true);
+    if (openDecoy.ok) {
+      expect(openDecoy.value.envelopeVersion).toBe(2);
+      expect(dec.decode(openDecoy.value.payload)).toBe("Innocent v2 decoy recipe notes");
+      expect(openDecoy.value).not.toHaveProperty("compartmentIndex");
+    }
+  });
+
+  it("bridges two-phase lookup-device-key & claim-policy RPC with LocalPolicyManager and enforces single-use & session-only policies", async () => {
+    const { client } = createRealTestHarness();
+    const storage = createInMemoryStorage();
+    let clockMs = 1_750_000_000_000;
+    const policyMgr = new LocalPolicyManager({
+      storage,
+      eventSource: null,
+      nowMs: () => clockMs,
+      settleWindowMs: 0,
+    });
+    const kp = generateKeyPair();
+
+    // 1. Device-bound single-use persistent envelope
+    const sealedSingle = await client.sealDeniable({
+      primary: {
+        kind: "note",
+        payload: enc.encode("Burn-after-reading device-bound secret"),
+        filename: "once.txt",
+        mimeType: "text/plain",
+        x25519PublicKeys: [kp.publicKey],
+        policy: { maxExtractions: 1, isDeviceBound: true },
+      },
+      nowMs: clockMs,
+    });
+    expect(sealedSingle.ok).toBe(true);
+    if (!sealedSingle.ok) return;
+    expect(sealedSingle.value.deviceKeyRegistrations).toHaveLength(1);
+    const reg = sealedSingle.value.deviceKeyRegistrations[0]!;
+    expect(reg.deviceKey.byteLength).toBe(32);
+
+    const regRes = policyMgr.registerSealedPolicy({
+      policyIdHex: reg.policyIdHex,
+      deviceKey: reg.deviceKey,
+      expiresAtMs: reg.expiresAtMs,
+      maxExtractions: reg.maxExtractions,
+      isDeviceBound: true,
+      expireOnSessionEnd: false,
+    });
+    expect(regRes.ok).toBe(true);
+
+    // Without policyHooks, opening device-bound fails closed!
+    const noHooks = await client.openEnvelope(sealedSingle.value.bytes, {
+      type: "x25519",
+      privateKey: kp.privateKey,
+    });
+    expect(noHooks.ok).toBe(false);
+    if (!noHooks.ok) {
+      expect(noHooks.error.code).toBe("ENVELOPE_EXPIRED");
+      expect(noHooks.error.reason).toBe("DEVICE_KEY_MISSING_OR_DELETED");
+    }
+
+    // First open with policyHooks succeeds via lookup-device-key -> claim-policy RPC
+    const hooks = policyMgr.createEnvelopePolicyHooks();
+    const firstOpen = await client.openEnvelope(
+      sealedSingle.value.bytes,
+      { type: "x25519", privateKey: kp.privateKey },
+      { policyHooks: hooks },
+    );
+    expect(firstOpen.ok).toBe(true);
+    if (firstOpen.ok) {
+      expect(dec.decode(firstOpen.value.payload)).toBe("Burn-after-reading device-bound secret");
+      expect(firstOpen.value.policy?.usedExtractions).toBe(1);
+      expect(firstOpen.value.policy?.remainingExtractions).toBe(0);
+      expect(firstOpen.value.policy?.isDeviceBound).toBe(true);
+    }
+
+    // Second open is denied fail-closed because single-use DWK was deleted & exhausted!
+    const secondOpen = await client.openEnvelope(
+      sealedSingle.value.bytes,
+      { type: "x25519", privateKey: kp.privateKey },
+      { policyHooks: hooks },
+    );
+    expect(secondOpen.ok).toBe(false);
+    if (!secondOpen.ok) {
+      expect(secondOpen.error.code).toBe("ENVELOPE_EXPIRED");
+    }
+
+    // 2. Session-only volatile RAM envelope (zero localStorage writes!)
+    const sessionStorage = createInMemoryStorage();
+    const sessionMgr = new LocalPolicyManager({
+      storage: sessionStorage,
+      eventSource: null,
+      nowMs: () => clockMs,
+      settleWindowMs: 0,
+    });
+    const sealedSession = await client.sealDeniable({
+      primary: {
+        kind: "note",
+        payload: enc.encode("Volatile tab-RAM only note"),
+        x25519PublicKeys: [kp.publicKey],
+        policy: { isDeviceBound: true, expireOnSessionEnd: true },
+      },
+      nowMs: clockMs,
+    });
+    expect(sealedSession.ok).toBe(true);
+    if (!sealedSession.ok) return;
+    const sReg = sealedSession.value.deviceKeyRegistrations[0]!;
+    expect(
+      sessionMgr.registerSealedPolicy({
+        policyIdHex: sReg.policyIdHex,
+        deviceKey: sReg.deviceKey,
+        expiresAtMs: sReg.expiresAtMs,
+        maxExtractions: sReg.maxExtractions,
+        isDeviceBound: true,
+        expireOnSessionEnd: true,
+      }).ok,
+    ).toBe(true);
+    expect(sessionStorage.length).toBe(0);
+
+    const openSession1 = await client.openEnvelope(
+      sealedSession.value.bytes,
+      { type: "x25519", privateKey: kp.privateKey },
+      { policyHooks: sessionMgr.createEnvelopePolicyHooks() },
+    );
+    expect(openSession1.ok).toBe(true);
+    expect(sessionStorage.length).toBe(0);
+
+    // Clearing volatile session vault immediately destroys key and blocks future opens
+    sessionMgr.volatileVault.clear();
+    const openSession2 = await client.openEnvelope(
+      sealedSession.value.bytes,
+      { type: "x25519", privateKey: kp.privateKey },
+      { policyHooks: sessionMgr.createEnvelopePolicyHooks() },
+    );
+    expect(openSession2.ok).toBe(false);
+    if (!openSession2.ok) {
+      expect(openSession2.error.code).toBe("ENVELOPE_EXPIRED");
+      expect(openSession2.error.reason).toBe("DEVICE_KEY_MISSING_OR_DELETED");
+    }
+    clockMs += 1000;
+  });
+
+  it("wipes plaintext inside crypto-worker on claimPolicy denial, direct RPC cancel, and client abort (worker & offline fallback)", async () => {
+    const { client, cryptoWorkers } = createRealTestHarness();
+    const kp = generateKeyPair();
+
+    const sealed = await client.sealDeniable({
+      primary: {
+        kind: "note",
+        payload: enc.encode("Plaintext that MUST never leave worker if denied"),
+        filename: "secret.txt",
+        mimeType: "text/plain",
+        x25519PublicKeys: [kp.publicKey],
+      },
+    });
+    expect(sealed.ok).toBe(true);
+    if (!sealed.ok) return;
+
+    // 1. Denial during claimPolicy -> worker transfers ZERO payload buffers and wipes plaintext in finally
+    const denied = await client.openEnvelope(
+      sealed.value.bytes,
+      { type: "x25519", privateKey: kp.privateKey },
+      {
+        policyHooks: {
+          claimPolicy: async () => ({
+            ok: false,
+            code: "ENVELOPE_EXPIRED",
+            reason: "REVOKED_LOCALLY",
+            message: "Revoked",
+          }),
+        },
+      },
+    );
+    expect(denied.ok).toBe(false);
+    if (!denied.ok) {
+      expect(denied.error.code).toBe("ENVELOPE_EXPIRED");
+      expect(denied.error.reason).toBe("REVOKED_LOCALLY");
+    }
+    const deniedWorker = cryptoWorkers.at(-1)!;
+    // Final result message transferred 0 ArrayBuffers (no plaintext crossed boundary!)
+    expect(deniedWorker.outputTransferCounts.at(-1)).toBe(0);
+
+    // 2. Direct crypto-worker RPC cancellation via { kind: "cancel", jobId } settles cleanly without hanging
+    const directEvents: CryptoWorkerEvent[] = [];
+    let resolveRpcSeen!: () => void;
+    const rpcSeen = new Promise<void>((r) => {
+      resolveRpcSeen = r;
+    });
+    const directScope: WorkerMessageScope<CryptoWorkerRequest, CryptoWorkerEvent> = {
+      onmessage: null,
+      postMessage: (msg) => {
+        directEvents.push(msg);
+        if (msg.kind === "claim-policy") {
+          resolveRpcSeen();
+        }
+      },
+    };
+    attachCryptoWorker(directScope);
+    const workerPromise = handleCryptoWorkerMessage(
+      {
+        op: "openEnvelope",
+        bytes: sealed.value.bytes.slice(),
+        cred: { type: "x25519", privateKey: kp.privateKey.slice() },
+        jobId: "direct-cancel-job",
+      },
+      directScope,
+    );
+    await rpcSeen;
+    // Send cancel while worker awaits claim-policy-reply
+    directScope.onmessage!({
+      data: { kind: "cancel", jobId: "direct-cancel-job" },
+    } as MessageEvent<CryptoWorkerRequest>);
+    await workerPromise;
+    const finalEv = directEvents.at(-1);
+    expect(finalEv?.kind).toBe("result");
+    if (finalEv?.kind === "result" && finalEv.op === "openEnvelope") {
+      expect(finalEv.result.ok).toBe(false);
+      if (!finalEv.result.ok) expect(finalEv.result.error.code).toBe("CANCELLED");
+    }
+
+    // 3. Offline fallback cleanly bridges policyHooks AND handles AbortSignal during pending claimPolicy!
+    const offlineClient = createWorkerClient({
+      allowOfflineStartupFallback: true,
+      createCryptoWorker: () => {
+        const w = new ControlledMockWorker();
+        queueMicrotask(() => {
+          w.onerror?.({ preventDefault() {} } as ErrorEvent);
+        });
+        return w;
+      },
+    });
+
+    // 3a. Offline fallback success with policyHooks
+    let offlineClaimCalled = false;
+    const offlineOk = await offlineClient.openEnvelope(
+      sealed.value.bytes,
+      { type: "x25519", privateKey: kp.privateKey },
+      {
+        policyHooks: {
+          claimPolicy: async (policy) => {
+            offlineClaimCalled = true;
+            return {
+              ok: true,
+              summary: {
+                policyIdHex: policy.policyIdHex,
+                expiresAtMs: policy.expiresAtMs,
+                maxExtractions: policy.maxExtractions,
+                usedExtractions: 1,
+                remainingExtractions: null,
+                isDeviceBound: policy.isDeviceBound,
+                expireOnSessionEnd: policy.expireOnSessionEnd,
+              },
+            };
+          },
+        },
+      },
+    );
+    expect(offlineOk.ok).toBe(true);
+    expect(offlineClaimCalled).toBe(true);
+    if (offlineOk.ok) {
+      expect(dec.decode(offlineOk.value.payload)).toBe(
+        "Plaintext that MUST never leave worker if denied",
+      );
+    }
+
+    // 3b. Offline fallback abort while waiting on pending claimPolicy -> CANCELLED & slot released
+    const ac = new AbortController();
+    let releaseDeferred!: () => void;
+    const deferred = new Promise<void>((r) => {
+      releaseDeferred = r;
+    });
+    const abortJob = offlineClient.openEnvelope(
+      sealed.value.bytes,
+      { type: "x25519", privateKey: kp.privateKey },
+      {
+        signal: ac.signal,
+        policyHooks: {
+          claimPolicy: async (policy) => {
+            ac.abort();
+            await deferred;
+            return {
+              ok: true,
+              summary: {
+                policyIdHex: policy.policyIdHex,
+                expiresAtMs: policy.expiresAtMs,
+                maxExtractions: policy.maxExtractions,
+                usedExtractions: 1,
+                remainingExtractions: null,
+                isDeviceBound: policy.isDeviceBound,
+                expireOnSessionEnd: policy.expireOnSessionEnd,
+              },
+            };
+          },
+        },
+      },
+    );
+    const abortRes = await abortJob;
+    releaseDeferred();
+    expect(abortRes.ok).toBe(false);
+    if (!abortRes.ok) {
+      expect(abortRes.error.code).toBe("CANCELLED");
+    }
+  });
+
+  it("scales 2x dual-password seal timeout, peeks GENV v2 [32,41) KDF hint, and uses 10s I2P worker boot watchdog", async () => {
+    // 1. Protocol helper 2x dual-KDF scaling
+    expect(computeCryptoTimeoutMs(60_000, { ...ARGON2_PRESETS.standard, kdfCount: 2 })).toBe(120_000);
+    const highSingle = computeCryptoTimeoutMs(60_000, ARGON2_PRESETS.high);
+    expect(computeCryptoTimeoutMs(60_000, { ...ARGON2_PRESETS.high, kdfCount: 2 })).toBe(
+      highSingle * 2,
+    );
+    expect(
+      computeCryptoTimeoutMs(60_000, { memoryKiB: 131_072, iterations: 3, kdfCount: 2 }),
+    ).toBe(CRYPTO_DUAL_KDF_MAX_TIMEOUT_MS);
+    expect(WORKER_BOOT_WATCHDOG_MS).toBe(10_000);
+
+    // 2. Verify client.sealDeniable 2x timeout and client.openEnvelope GENV v2 KDF peek [32, 41)
+    vi.useFakeTimers();
+    const now = 5_000;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    const timeoutDelays: number[] = [];
+    const origSetTimeout = globalThis.setTimeout;
+    vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: () => void, ms?: number) => {
+      timeoutDelays.push(ms ?? 0);
+      return origSetTimeout(fn, ms);
+    }) as typeof setTimeout);
+
+    const cryptoWorkers: ControlledMockWorker[] = [];
+    const client = createWorkerClient({
+      createCryptoWorker: () => {
+        const w = new ControlledMockWorker();
+        cryptoWorkers.push(w);
+        return w;
+      },
+    });
+    const settle = (w: ControlledMockWorker, op: string) => {
+      w.sendRaw({
+        kind: "result",
+        op,
+        result: { ok: false, error: { code: "MALFORMED_ENVELOPE", reason: "TEST_DONE", message: "x" } },
+      });
+    };
+
+    // Dual-password sealDeniable with `high` preset -> 2x timeout!
+    const dualSeal = client.sealDeniable({
+      primary: { kind: "note", payload: enc.encode("a"), password: "password-one-123" },
+      decoy: { kind: "note", payload: enc.encode("b"), password: "password-two-456" },
+      kdfPreset: "high",
+    });
+    expect(timeoutDelays.at(-1)).toBe(highSingle * 2);
+    settle(cryptoWorkers.at(-1)!, "sealDeniable");
+    await dualSeal;
+
+    // Single-password sealDeniable with `high` preset -> 1x timeout
+    const singleSeal = client.sealDeniable({
+      primary: { kind: "note", payload: enc.encode("a"), password: "password-one-123" },
+      kdfPreset: "high",
+    });
+    expect(timeoutDelays.at(-1)).toBe(highSingle);
+    settle(cryptoWorkers.at(-1)!, "sealDeniable");
+    await singleSeal;
+
+    // GENV v2 header with `high` Argon2id at [32, 41) -> openEnvelope peeks and scales timeout!
+    const fakeV2Header = new Uint8Array(64);
+    fakeV2Header.set(GENV_MAGIC, 0);
+    fakeV2Header[4] = 2; // version 2
+    writeU32BE(fakeV2Header, 32, ARGON2_PRESETS.high.memoryKiB);
+    writeU32BE(fakeV2Header, 36, ARGON2_PRESETS.high.iterations);
+    fakeV2Header[40] = ARGON2_PRESETS.high.parallelism;
+
+    const openV2 = client.openEnvelope(fakeV2Header, {
+      type: "password",
+      password: "any-password",
+    });
+    expect(timeoutDelays.at(-1)).toBe(highSingle);
+    settle(cryptoWorkers.at(-1)!, "openEnvelope");
+    await openV2;
+
+    // 3. Verify 10s I2P online worker boot watchdog (does NOT trigger at 2.5s or 9.9s; triggers at 10s)
+    let fallbackWorkerCount = 0;
+    const i2pClient = createWorkerClient({
+      allowOfflineStartupFallback: true,
+      createStegoWorker: () => {
+        fallbackWorkerCount++;
+        return new ControlledMockWorker(); // hangs silently, simulating slow I2P tunnel fetch
+      },
+    });
+    let resolved = false;
+    const i2pJob = i2pClient.inspectCarrier(makeCarrierPng(16, 16)).then((r) => {
+      resolved = true;
+      return r;
+    });
+    expect(fallbackWorkerCount).toBe(1);
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(resolved).toBe(false);
+    await vi.advanceTimersByTimeAsync(7_400); // total 9,900 ms
+    expect(resolved).toBe(false);
+    await vi.advanceTimersByTimeAsync(200); // crosses 10,000 ms watchdog + fallback setTimeout(0)
+    const i2pRes = await i2pJob;
+    expect(resolved).toBe(true);
+    expect(i2pRes.ok).toBe(true);
+    if (i2pRes.ok) {
+      expect(i2pRes.value.format).toBe("png");
+      expect(i2pRes.value.width).toBe(16);
+    }
+  });
+
+  it("executes unified inspectCarrier, embedCarrier, and extractCarrier across PNG, BMP, and JPEG in stego-worker", async () => {
+    const { client, stegoWorkers } = createRealTestHarness();
+    const kp = generateKeyPair();
+    const rgba = makeRichCarrierRgba(240, 180);
+
+    const pngRes = encodeRgba8ToPng(240, 180, rgba);
+    const bmpRes = encodeRgba8ToBmp(240, 180, rgba, { dpi: 96 });
+    const jpegRes = encodeRgba8ToJpeg(240, 180, rgba, { quality: 92 });
+    expect(pngRes.ok && bmpRes.ok && jpegRes.ok).toBe(true);
+    if (!pngRes.ok || !bmpRes.ok || !jpegRes.ok) return;
+
+    const sealedV2 = await client.sealDeniable({
+      primary: {
+        kind: "note",
+        payload: enc.encode("Unified worker multi-carrier secret"),
+        filename: "carrier.txt",
+        mimeType: "text/plain",
+        x25519PublicKeys: [kp.publicKey],
+      },
+    });
+    expect(sealedV2.ok).toBe(true);
+    if (!sealedV2.ok) return;
+
+    // Inspect PNG, BMP, and JPEG through unified inspectCarrier
+    for (const [bytes, expectedFormat] of [
+      [pngRes.value, "png"],
+      [bmpRes.value, "bmp"],
+      [jpegRes.value, "jpeg"],
+    ] as const) {
+      const insp = await client.inspectCarrier(bytes);
+      expect(insp.ok).toBe(true);
+      if (insp.ok) {
+        expect(insp.value.format).toBe(expectedFormat);
+        expect(insp.value.width).toBe(240);
+        expect(insp.value.height).toBe(180);
+        expect(insp.value.capacityBytes.primary).toBeGreaterThan(sealedV2.value.bytes.length);
+      }
+    }
+
+    // Embed & extract across PNG, BMP, JPEG (including cross-format PNG -> JPEG with profile metadata!)
+    const embedCases = [
+      { src: pngRes.value, target: "png" as const, key: undefined },
+      { src: bmpRes.value, target: "bmp" as const, key: "bmp-worker-key" },
+      { src: jpegRes.value, target: "jpeg" as const, key: "jpeg-worker-key" },
+      { src: pngRes.value, target: "jpeg" as const, key: undefined },
+    ];
+
+    for (const tc of embedCases) {
+      const stages: string[] = [];
+      const embedded = await client.embedCarrier(
+        tc.src,
+        sealedV2.value.bytes,
+        {
+          format: tc.target,
+          ...(tc.key !== undefined ? { placementKey: tc.key } : {}),
+          metadataPlan: { mode: "profile-and-user", profileId: "gen-web" },
+        },
+        { onProgress: (_pct, stage) => stages.push(stage) },
+      );
+      expect(embedded.ok).toBe(true);
+      if (!embedded.ok) continue;
+
+      expect(embedded.value.format).toBe(tc.target);
+      expect(embedded.value.roundTripVerified).toBe(true);
+      expect(embedded.value.metadataDiff.length).toBeGreaterThan(0);
+      expect(stages).toContain("embedding");
+      expect(stages).toContain("verifying");
+
+      // Verify worker wiped transferred inputs and transferred output cleanly
+      const w = stegoWorkers.at(-1)!;
+      expect(w.terminated).toBe(1);
+      expect(w.inputTransfersDetached).toBe(true);
+      expect(w.outputTransferCounts.at(-1)).toBe(1);
+      const req = w.lastReceivedRequest;
+      if (req?.op === "embedCarrier") {
+        expect(req.sourceBytes.every((b) => b === 0)).toBe(true);
+        expect(req.envelopeBytes.every((b) => b === 0)).toBe(true);
+      }
+
+      const extracted = await client.extractCarrier(
+        embedded.value.outputBytes,
+        tc.key !== undefined ? { placementKey: tc.key } : undefined,
+      );
+      expect(extracted.ok).toBe(true);
+      if (!extracted.ok) continue;
+      expect(extracted.value.format).toBe(tc.target);
+      expect(extracted.value.placementMode).toBe(tc.key !== undefined ? "keyed" : "standard");
+      expect(extracted.value.envelopeBytes).toEqual(sealedV2.value.bytes);
+
+      const opened = await client.openEnvelope(extracted.value.envelopeBytes, {
+        type: "x25519",
+        privateKey: kp.privateKey,
+      });
+      expect(opened.ok).toBe(true);
+      if (opened.ok) {
+        expect(dec.decode(opened.value.payload)).toBe("Unified worker multi-carrier secret");
+      }
+    }
+
+    // Verify carrier timeout constants exported & SharedArrayBuffer rejected pre-worker
+    expect(CARRIER_INSPECT_DEFAULT_TIMEOUT_MS).toBe(15_000);
+    expect(CARRIER_INSPECT_MAX_TIMEOUT_MS).toBe(45_000);
+    expect(CARRIER_EXTRACT_DEFAULT_TIMEOUT_MS).toBe(15_000);
+    expect(CARRIER_EXTRACT_MAX_TIMEOUT_MS).toBe(45_000);
+    expect(CARRIER_EMBED_DEFAULT_TIMEOUT_MS).toBe(45_000);
+    expect(CARRIER_EMBED_MAX_TIMEOUT_MS).toBe(90_000);
+
+    const shared = new Uint8Array(new SharedArrayBuffer(64));
+    const sharedResults = await Promise.all([
+      client.inspectCarrier(shared),
+      client.embedCarrier(shared, sealedV2.value.bytes, { format: "png" }),
+      client.embedCarrier(pngRes.value, shared, { format: "png" }),
+      client.extractCarrier(shared),
+      client.sealDeniable({
+        primary: { kind: "note", payload: shared, x25519PublicKeys: [kp.publicKey] },
+      }),
+    ]);
+    for (const r of sharedResults) {
+      expect(r.ok).toBe(false);
+      if (!r.ok) {
+        expect(r.error.code).toBe("UNSUPPORTED_FORMAT");
+        expect(r.error.reason).toBe("SHARED_INPUT");
+      }
+    }
+  });
+
+  it("rejects unsolicited/duplicate policy RPC and strips smuggled compartmentIndex from untrusted worker replies", async () => {
+    const workers: ControlledMockWorker[] = [];
+    const client = createWorkerClient({
+      createCryptoWorker: () => {
+        const w = new ControlledMockWorker();
+        workers.push(w);
+        return w;
+      },
+    });
+
+    // 1. Unsolicited lookup-device-key during inspectEnvelope -> fail-closed WORKER_FAILED
+    const inspectJob = client.inspectEnvelope(new Uint8Array(32));
+    workers.at(-1)!.sendRaw({
+      kind: "lookup-device-key",
+      jobId: "bogus",
+      policyIdHex: "aa".repeat(16),
+    });
+    const inspectRes = await inspectJob;
+    expect(inspectRes.ok).toBe(false);
+    if (!inspectRes.ok) expect(inspectRes.error.reason).toBe("WORKER_FAILED");
+
+    // 2. Smuggled compartmentIndex on OpenedEnvelope reply is stripped by strict validator!
+    const openJob = client.openEnvelope(new Uint8Array(64), {
+      type: "password",
+      password: "test-password",
+    });
+    workers.at(-1)!.sendRaw({
+      kind: "result",
+      op: "openEnvelope",
+      result: {
+        ok: true,
+        value: {
+          kind: "note",
+          payload: enc.encode("clean"),
+          filename: "note.txt",
+          mimeType: "text/plain",
+          aead: "aes-256-gcm",
+          padded: true,
+          authenticated: true,
+          envelopeVersion: 2,
+          compartmentIndex: 1,
+          isDecoy: true,
+        },
+      },
+    });
+    const openRes = await openJob;
+    expect(openRes.ok).toBe(true);
+    if (openRes.ok) {
+      expect(openRes.value).not.toHaveProperty("compartmentIndex");
+      expect(openRes.value).not.toHaveProperty("isDecoy");
+      expect(openRes.value.envelopeVersion).toBe(2);
+    }
+  });
+});
+
