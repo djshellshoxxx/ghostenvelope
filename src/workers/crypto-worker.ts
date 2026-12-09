@@ -413,7 +413,14 @@ if (
   globalThis instanceof maybeWorkerGlobal.WorkerGlobalScope &&
   typeof maybeWorkerGlobal.postMessage === "function"
 ) {
-  attachCryptoWorker(
-    globalThis as unknown as WorkerMessageScope<CryptoWorkerRequest, CryptoWorkerEvent>,
-  );
+  const workerScope = globalThis as unknown as WorkerMessageScope<
+    CryptoWorkerRequest,
+    CryptoWorkerEvent
+  >;
+  attachCryptoWorker(workerScope);
+  try {
+    workerScope.postMessage({ kind: "ready" });
+  } catch {
+    // Ignore if worker was terminated during boot.
+  }
 }

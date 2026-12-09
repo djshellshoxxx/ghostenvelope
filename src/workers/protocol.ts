@@ -144,7 +144,11 @@ export type CryptoWorkerResultEvent =
       readonly result: Result<GhostPayInspection>;
     };
 
-export type CryptoWorkerEvent = WorkerProgressEvent | CryptoWorkerResultEvent;
+export interface WorkerReadyEvent {
+  readonly kind: "ready";
+}
+
+export type CryptoWorkerEvent = WorkerReadyEvent | WorkerProgressEvent | CryptoWorkerResultEvent;
 
 // --- Stego Worker protocol ---
 
@@ -187,7 +191,7 @@ export type StegoWorkerResultEvent =
       readonly result: Result<StegoExtractResult>;
     };
 
-export type StegoWorkerEvent = WorkerProgressEvent | StegoWorkerResultEvent;
+export type StegoWorkerEvent = WorkerReadyEvent | WorkerProgressEvent | StegoWorkerResultEvent;
 
 // --- Narrow worker global scope interface (avoids DOM/WebWorker lib clashes) ---
 

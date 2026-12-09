@@ -806,12 +806,21 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
     return new Promise<Result<TOut>>((resolve) => {
       let worker: WorkerLike | undefined;
       let timer: ReturnType<typeof setTimeout> | undefined;
+      let bootTimer: ReturnType<typeof setTimeout> | undefined;
       let settled = false;
       const snapshots: Uint8Array[] = [];
+
+      const clearBootTimer = (): void => {
+        if (bootTimer !== undefined) {
+          clearTimeout(bootTimer);
+          bootTimer = undefined;
+        }
+      };
 
       const finish = (result: Result<TOut>): void => {
         if (settled) return;
         settled = true;
+        clearBootTimer();
         if (timer !== undefined) {
           clearTimeout(timer);
           timer = undefined;
@@ -841,34 +850,10 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
         return;
       }
 
-      const transfers: ArrayBuffer[] = [];
-      let request: TReq;
-      try {
-        request = buildRequest(transfers, snapshots);
-      } catch {
-        finish(workerFailedErr<TOut>());
-        return;
-      }
-
-      if (expired()) {
-        finish(timeoutErr<TOut>());
-        return;
-      }
-
-      const factory =
-        customFactory ??
-        (domain === "crypto" ? defaultCreateCryptoWorker : defaultCreateStegoWorker);
-      try {
-        worker = factory();
-      } catch {
-        finish(unavailableErr<TOut>());
-        return;
-      }
-
-      if (expired()) {
-        finish(timeoutErr<TOut>());
-        return;
-      }
+      const allowOfflineFallback =
+        factories?.allowOfflineStartupFallback ?? customFactory === undefined;
+      const browserOffline =
+        typeof navigator !== "undefined" && navigator.onLine === false;
 
       const wipeUntrustedReplyBuffers = (value: unknown, depth = 0): void => {
         if (depth > 4 || value === null || typeof value !== "object") return;
@@ -889,11 +874,10 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
 
       let receivedAnyMessage = false;
       let usedOfflineFallback = false;
-      const allowOfflineFallback =
-        factories?.allowOfflineStartupFallback ?? customFactory === undefined;
 
       const handleMessageData = (data: unknown): void => {
         receivedAnyMessage = true;
+        clearBootTimer();
         if (settled) {
           wipeUntrustedReplyBuffers(data);
           return;
@@ -919,6 +903,10 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
           readonly op?: unknown;
           readonly result?: unknown;
         };
+
+        if (msg.kind === "ready") {
+          return;
+        }
 
         if (msg.kind === "progress") {
           const progress = sanitizeProgressEvent(msg);
@@ -974,7 +962,9 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
       };
 
       const runOfflineStartupFallback = (): void => {
+        if (usedOfflineFallback || settled) return;
         usedOfflineFallback = true;
+        clearBootTimer();
         if (worker) {
           worker.onmessage = null;
           worker.onerror = null;
@@ -986,7 +976,6 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
           }
           worker = undefined;
         }
-        if (settled) return;
         if (opts?.signal?.aborted) {
           onAbort();
           return;
@@ -1003,6 +992,11 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
         } catch {
           finish(workerFailedErr<TOut>());
           return;
+        }
+
+        if (timer === undefined) {
+          const rem = Math.max(0, timeoutMs - (performance.now() - started));
+          timer = setTimeout(() => finish(timeoutErr<TOut>()), rem);
         }
 
         setTimeout(() => {
@@ -1032,6 +1026,43 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
         }, 0);
       };
 
+      // When the browser is explicitly offline (e.g. Airplane mode / WebKit setOffline(true)),
+      // avoid hanging on an uncached ES-module Worker script fetch and execute via the identical
+      // bounded local worker handler immediately.
+      if (allowOfflineFallback && browserOffline) {
+        runOfflineStartupFallback();
+        return;
+      }
+
+      const transfers: ArrayBuffer[] = [];
+      let request: TReq;
+      try {
+        request = buildRequest(transfers, snapshots);
+      } catch {
+        finish(workerFailedErr<TOut>());
+        return;
+      }
+
+      if (expired()) {
+        finish(timeoutErr<TOut>());
+        return;
+      }
+
+      const factory =
+        customFactory ??
+        (domain === "crypto" ? defaultCreateCryptoWorker : defaultCreateStegoWorker);
+      try {
+        worker = factory();
+      } catch {
+        finish(unavailableErr<TOut>());
+        return;
+      }
+
+      if (expired()) {
+        finish(timeoutErr<TOut>());
+        return;
+      }
+
       worker.onmessage = (event: MessageEvent<unknown>): void => {
         handleMessageData(event?.data);
       };
@@ -1056,6 +1087,15 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
 
       const remainingMs = Math.max(0, timeoutMs - (performance.now() - started));
       timer = setTimeout(() => finish(timeoutErr<TOut>()), remainingMs);
+
+      if (allowOfflineFallback && remainingMs > 500) {
+        // Watchdog for offline browsers where new Worker() hangs silently instead of firing onerror.
+        bootTimer = setTimeout(() => {
+          if (!settled && !receivedAnyMessage && !usedOfflineFallback) {
+            runOfflineStartupFallback();
+          }
+        }, Math.min(2_500, remainingMs - 100));
+      }
 
       try {
         if (transfers.length > 0) {

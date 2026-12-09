@@ -283,7 +283,14 @@ if (
   globalThis instanceof maybeWorkerGlobal.WorkerGlobalScope &&
   typeof maybeWorkerGlobal.postMessage === "function"
 ) {
-  attachStegoWorker(
-    globalThis as unknown as WorkerMessageScope<StegoWorkerRequest, StegoWorkerEvent>,
-  );
+  const workerScope = globalThis as unknown as WorkerMessageScope<
+    StegoWorkerRequest,
+    StegoWorkerEvent
+  >;
+  attachStegoWorker(workerScope);
+  try {
+    workerScope.postMessage({ kind: "ready" });
+  } catch {
+    // Ignore if worker was terminated during boot.
+  }
 }
