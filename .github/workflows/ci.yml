@@ -1,26 +1,86 @@
 name: ci
-on: [push, pull_request]
-permissions: { contents: read }
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
 jobs:
-  test:
+  test-and-audit:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with: { node-version: 22, cache: npm }
-      - run: npm ci
-      - run: npm run typecheck
-      - run: npm test
-      - run: npm run build
-      - run: node -e "import('./dist/png/index.js').then(m=>{if(m.validatePngPreflight(new Uint8Array(3)).ok)process.exit(1)})"
-      - run: npm audit --audit-level=high
-  png-browser-workers:
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies reproducibly (scripts disabled)
+        run: npm ci --ignore-scripts
+      - name: Type check
+        run: npm run typecheck
+      - name: Lint
+        run: npm run lint
+      - name: Verify architecture module boundaries
+        run: npm run check:boundaries
+      - name: Verify production licenses and notices
+        run: npm run check:licenses
+      - name: Run unit, property, KAT, and seeded fuzz test suites
+        run: npm test
+      - name: Build library ESM outputs and smoke-test exports
+        run: |
+          npm run build
+          node -e "
+            Promise.all([
+              import('./dist/png/index.js'),
+              import('./dist/crypto/index.js'),
+              import('./dist/envelope/index.js'),
+              import('./dist/stego/index.js'),
+              import('./dist/ghostpay/index.js'),
+            ]).then(([png, crypto, env, stego, gp]) => {
+              if (png.validatePngPreflight(new Uint8Array(3)).ok) process.exit(1);
+              if (typeof crypto.generateKeyPair !== 'function') process.exit(1);
+              if (typeof env.sealEnvelope !== 'function') process.exit(1);
+              if (typeof stego.embedEnvelopeInPng !== 'function') process.exit(1);
+              if (typeof gp.inspectGhostPayArtifact !== 'function') process.exit(1);
+            });
+          "
+      - name: Build static web app and deterministic offline bundles
+        run: npm run build:offline
+      - name: Verify static dist-web CSP and zero-network/storage invariants
+        run: npm run check:dist
+      - name: Verify offline archive checksums and byte-reproducibility
+        run: |
+          (cd dist-offline && sha256sum -c SHA256SUMS.txt)
+          (cd dist-web/offline && sha256sum -c SHA256SUMS.txt)
+          cp dist-offline/SHA256SUMS.txt /tmp/ge-sums-1.txt
+          node scripts/build-offline.mjs
+          diff -u /tmp/ge-sums-1.txt dist-offline/SHA256SUMS.txt
+      - name: Audit production dependencies
+        run: npm audit --audit-level=high
+      - name: Secret-pattern check on tracked source
+        run: |
+          ! grep -rnE 'BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|ghp_[A-Za-z0-9]{36}|AKIA[0-9A-Z]{16}' src/ scripts/ .github/
+
+  browser-qualification:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with: { node-version: 22, cache: npm }
-      - run: npm ci
-      - run: npx playwright install --with-deps chromium firefox webkit
-      - run: npm run test:browser
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies reproducibly (scripts disabled)
+        run: npm ci --ignore-scripts
+      - name: Install Playwright browsers
+        run: npx playwright install --with-deps chromium firefox webkit
+      - name: Run GE05-B 3-browser PNG worker qualification
+        run: npm run test:browser
+      - name: Build web app and offline distribution
+        run: npm run build:offline
+      - name: Run full E2E, Tor Safer, GhostPay, offline, mobile, and a11y suite across Chromium, Firefox, and WebKit
+        env:
+          E2E_BROWSERS: all
+        run: npm run test:e2e

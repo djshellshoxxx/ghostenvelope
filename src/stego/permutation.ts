@@ -8,8 +8,8 @@
 
 import {
   chacha20Keystream,
+  createSha256Hasher,
   hkdfSha256,
-  sha256,
   sha256Concat,
   validatePasswordBytes,
 } from "../crypto/index.js";
@@ -83,31 +83,44 @@ export class SequentialPixelSequence implements PixelSequence {
   }
 }
 
+const TOP6_HASH_SCRATCH_BYTES = 65_536; // 64 KiB (multiple of 4)
+
 /**
  * Compute the 32-byte LSB-invariant cover digest:
  * `SHA-256` over `width * height * 4` masked bytes `[R & 0xFC, G & 0xFC, B & 0xFC, A]`.
  *
- * 100% invariant across both 1-bit and 2-bit RGB LSB embedding (alpha is never
- * modified), preventing coordinate reuse across distinct same-dimension covers.
- * The temporary masked buffer is wiped immediately before returning.
+ * Streams through a single 64 KiB scratch buffer (docs/STEGANOGRAPHY.md §3.4) to avoid
+ * duplicating up to 64 MiB RGBA images in memory. 100% invariant across both 1-bit and
+ * 2-bit RGB LSB embedding (alpha is never modified), preventing coordinate reuse across
+ * distinct same-dimension covers. Scratch buffer and hasher state are wiped in `finally`.
  */
 export function computeLsbInvariantTop6Hash(rgba: Uint8Array): Uint8Array {
   const len = rgba.length;
-  const masked = new Uint8Array(len);
+  const scratch = new Uint8Array(Math.min(len, TOP6_HASH_SCRATCH_BYTES));
+  const hasher = createSha256Hasher();
   try {
-    let i = 0;
-    for (; i + 3 < len; i += 4) {
-      masked[i] = rgba[i]! & 0xfc;
-      masked[i + 1] = rgba[i + 1]! & 0xfc;
-      masked[i + 2] = rgba[i + 2]! & 0xfc;
-      masked[i + 3] = rgba[i + 3]!;
+    let offset = 0;
+    while (offset < len) {
+      const chunkLen = Math.min(scratch.length, len - offset);
+      let j = 0;
+      for (; j + 3 < chunkLen; j += 4) {
+        const src = offset + j;
+        scratch[j] = rgba[src]! & 0xfc;
+        scratch[j + 1] = rgba[src + 1]! & 0xfc;
+        scratch[j + 2] = rgba[src + 2]! & 0xfc;
+        scratch[j + 3] = rgba[src + 3]!;
+      }
+      for (; j < chunkLen; j++) {
+        const src = offset + j;
+        scratch[j] = (src & 3) === 3 ? rgba[src]! : rgba[src]! & 0xfc;
+      }
+      hasher.update(chunkLen === scratch.length ? scratch : scratch.subarray(0, chunkLen));
+      offset += chunkLen;
     }
-    for (; i < len; i++) {
-      masked[i] = (i & 3) === 3 ? rgba[i]! : rgba[i]! & 0xfc;
-    }
-    return sha256(masked);
+    return hasher.digest();
   } finally {
-    wipeBytes(masked);
+    wipeBytes(scratch);
+    hasher.destroy();
   }
 }
 

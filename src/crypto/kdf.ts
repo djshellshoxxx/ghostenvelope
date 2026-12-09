@@ -22,6 +22,31 @@ import {
   wipeBytes,
 } from "../shared/index.js";
 
+/** Incremental SHA-256 hasher interface for bounded streaming digests. */
+export interface Sha256Hasher {
+  update(data: Uint8Array): this;
+  digest(): Uint8Array;
+  destroy(): void;
+}
+
+/** Create an incremental SHA-256 hasher (for bounded chunked hashing). */
+export function createSha256Hasher(): Sha256Hasher {
+  const inner = nobleSha256.create();
+  const wrapper: Sha256Hasher = {
+    update(data: Uint8Array): Sha256Hasher {
+      inner.update(data);
+      return wrapper;
+    },
+    digest(): Uint8Array {
+      return inner.digest();
+    },
+    destroy(): void {
+      inner.destroy();
+    },
+  };
+  return wrapper;
+}
+
 /** Compute SHA-256 digest of a byte buffer (32 bytes). */
 export function sha256(data: Uint8Array): Uint8Array {
   return nobleSha256(data);
@@ -30,10 +55,14 @@ export function sha256(data: Uint8Array): Uint8Array {
 /** Compute SHA-256 over the concatenation of multiple buffers without extra copies. */
 export function sha256Concat(...parts: readonly Uint8Array[]): Uint8Array {
   const hasher = nobleSha256.create();
-  for (const part of parts) {
-    hasher.update(part);
+  try {
+    for (const part of parts) {
+      hasher.update(part);
+    }
+    return hasher.digest();
+  } finally {
+    hasher.destroy();
   }
-  return hasher.digest();
 }
 
 /** RFC 5869 HKDF-Extract using SHA-256 (salt first, matching RFC 5869 & RFC 9180). */

@@ -171,17 +171,15 @@ export function handleStegoWorkerMessage(
 
       case "embedInPng": {
         op = "embedInPng";
-        emitProgress(10, "decoding");
         const codecOpts = resolveWorkerCodecOptions(data.maxDurationMs);
         const res = embedEnvelopeInPng(
           data.pngBytes,
           data.envelopeBytes,
           data.embedOpts,
           codecOpts,
+          emitProgress,
         );
         if (res.ok) {
-          emitProgress(65, "embedding");
-          emitProgress(100, "verifying");
           const outputPng = detachSafeOutput(res.value.outputPng, inputBackingSet);
           const embedResult: StegoEmbedResult = {
             outputPng,
@@ -211,9 +209,13 @@ export function handleStegoWorkerMessage(
 
       case "extractFromPng": {
         op = "extractFromPng";
-        emitProgress(10, "decoding");
         const codecOpts = resolveWorkerCodecOptions(data.maxDurationMs);
-        const res = extractEnvelopeFromPng(data.pngBytes, data.extractOpts, codecOpts);
+        const res = extractEnvelopeFromPng(
+          data.pngBytes,
+          data.extractOpts,
+          codecOpts,
+          emitProgress,
+        );
         if (res.ok) {
           emitProgress(100, "extracting");
           const envelopeBytes = detachSafeOutput(res.value.envelopeBytes, inputBackingSet);

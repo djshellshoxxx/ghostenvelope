@@ -654,7 +654,13 @@ describe("all 9 GhostEnvelopeWorkerClient operations end-to-end", () => {
     if (!embedded.ok) return;
     expect(embedded.value.verifiedRoundTrip).toBe(true);
     expect(embedded.value.strippedChunks).toContain("tEXt");
-    expect(embedProgress.map((p) => p.stage)).toEqual(["decoding", "embedding", "verifying"]);
+    expect(embedProgress.map((p) => p.stage)).toEqual([
+      "decoding",
+      "embedding",
+      "embedding",
+      "verifying",
+      "verifying",
+    ]);
     const embedWorker = stegoWorkers.at(-1)!;
     expect(embedWorker.terminated).toBe(1);
     expect(embedWorker.inputTransfersDetached).toBe(true);
@@ -685,7 +691,7 @@ describe("all 9 GhostEnvelopeWorkerClient operations end-to-end", () => {
     expect(extracted.value.lsbDepth).toBe(1);
     expect(extracted.value.placement).toBe("standard");
     expect(extracted.value.envelopeBytes).toEqual(sealed.value);
-    expect(extractProgress.map((p) => p.stage)).toEqual(["decoding", "extracting"]);
+    expect(extractProgress.map((p) => p.stage)).toEqual(["decoding", "extracting", "extracting"]);
 
     // Keyed mode (2-bit) embed + extract + open
     const keyedEmbedded = await client.embedInPng(carrierPng, sealed.value, {
@@ -1392,5 +1398,32 @@ describe("cancellation, timeouts, crashes, malformed replies, and fallback", () 
         if (!ev.result.ok) expect(ev.result.error.reason).toBe("WORKER_FAILED");
       }
     }
+  });
+
+  it("Phase 8 L-5: wipes Uint8Array buffers inside rejected or overdue worker replies", async () => {
+    let now = 1000;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    const workers: ControlledMockWorker[] = [];
+    const client = createWorkerClient({
+      createCryptoWorker: () => {
+        const w = new ControlledMockWorker();
+        workers.push(w);
+        return w;
+      },
+    });
+
+    const p = client.inspectEnvelope(new Uint8Array(32), { timeoutMs: 100 });
+    const overdueBuf = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+    now = 1500; // Past 100 ms deadline
+    workers[0]!.sendRaw({
+      kind: "result",
+      op: "inspectEnvelope",
+      result: { ok: true, value: { payload: overdueBuf } },
+    });
+    const res = await p;
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error.reason).toBe("WORKER_TIMEOUT");
+    // Overdue reply payload buffer must be wiped to all zeroes
+    expect(overdueBuf.every((b) => b === 0)).toBe(true);
   });
 });

@@ -858,18 +858,40 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
         return;
       }
 
+      const wipeUntrustedReplyBuffers = (value: unknown, depth = 0): void => {
+        if (depth > 4 || value === null || typeof value !== "object") return;
+        if (isUint8Array(value) && !isSharedBuffer(value)) {
+          safeWipeBytes(value);
+          return;
+        }
+        if (Array.isArray(value)) {
+          for (let i = 0; i < Math.min(value.length, 64); i++) {
+            wipeUntrustedReplyBuffers(value[i], depth + 1);
+          }
+          return;
+        }
+        for (const v of Object.values(value as Record<string, unknown>)) {
+          wipeUntrustedReplyBuffers(v, depth + 1);
+        }
+      };
+
       worker.onmessage = (event: MessageEvent<unknown>): void => {
-        if (settled) return;
+        const data = event?.data;
+        if (settled) {
+          wipeUntrustedReplyBuffers(data);
+          return;
+        }
         if (opts?.signal?.aborted) {
+          wipeUntrustedReplyBuffers(data);
           onAbort();
           return;
         }
         if (expired()) {
+          wipeUntrustedReplyBuffers(data);
           finish(timeoutErr<TOut>());
           return;
         }
 
-        const data = event?.data;
         if (data === null || typeof data !== "object") {
           finish(workerFailedErr<TOut>());
           return;
@@ -894,12 +916,14 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
         }
 
         if (msg.kind !== "result" || msg.op !== expectedOp) {
+          wipeUntrustedReplyBuffers(data);
           finish(workerFailedErr<TOut>());
           return;
         }
 
         const rawRes = msg.result;
         if (rawRes === null || typeof rawRes !== "object") {
+          wipeUntrustedReplyBuffers(data);
           finish(workerFailedErr<TOut>());
           return;
         }
@@ -911,6 +935,7 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
         };
 
         if (resObj.ok === false) {
+          wipeUntrustedReplyBuffers(resObj.value);
           const safeErr: GhostEnvelopeError = sanitizeWorkerError(resObj.error);
           finish({ ok: false, error: safeErr });
           return;
@@ -919,6 +944,7 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
         if (resObj.ok === true) {
           const validated = validateValue(resObj.value);
           if (validated === null) {
+            wipeUntrustedReplyBuffers(resObj.value);
             finish(workerFailedErr<TOut>());
             return;
           }
@@ -926,6 +952,7 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
           return;
         }
 
+        wipeUntrustedReplyBuffers(data);
         finish(workerFailedErr<TOut>());
       };
 

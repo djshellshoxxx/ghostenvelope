@@ -3,7 +3,13 @@
  * never assigns innerHTML or outerHTML with dynamic content.
  */
 
+import { wipeBytes } from "../shared/index.js";
+
 export type Child = Node | string | number | false | null | undefined;
+
+export interface DownloadUrlTracker {
+  trackDownloadUrl(url: string, delayMs?: number): void;
+}
 
 export function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -67,16 +73,27 @@ export function helpButton(anchorId: string, label: string, onNavigateHelp: (anc
 
 /**
  * Trigger an explicit user-confirmed local file download via Blob URL,
- * revoking the URL shortly after click. Never called automatically.
+ * wiping the temporary copy immediately and revoking the URL via AppSession
+ * (or a bounded timeout fallback) so Clear Session leaves no lingering plaintext URL.
  */
-export function triggerLocalDownload(bytes: Uint8Array, filename: string, mimeType = "application/octet-stream"): void {
+export function triggerLocalDownload(
+  bytes: Uint8Array,
+  filename: string,
+  mimeType = "application/octet-stream",
+  tracker?: DownloadUrlTracker,
+): void {
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
   const blob = new Blob([copy], { type: mimeType });
+  wipeBytes(copy);
   const url = URL.createObjectURL(blob);
   const a = el("a", { href: url, download: filename, rel: "noopener" });
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  if (tracker) {
+    tracker.trackDownloadUrl(url, 10_000);
+  } else {
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  }
 }

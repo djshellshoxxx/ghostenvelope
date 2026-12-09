@@ -27,9 +27,11 @@ export class AppSession {
   };
 
   private readonly objectUrls = new Set<string>();
+  private readonly downloadTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly secretBuffers = new Set<Uint8Array>();
   private readonly listeners = new Set<() => void>();
   private readonly clearCallbacks = new Set<() => void>();
+  private readonly viewUnsubscribers = new Set<() => void>();
 
   public getState(): Readonly<SessionState> {
     return this.state;
@@ -45,8 +47,24 @@ export class AppSession {
     return () => this.clearCallbacks.delete(cb);
   }
 
+  /**
+   * Register a view-scoped subscription or cleanup callback that will be
+   * automatically unsubscribed whenever views are torn down on Clear Session.
+   */
+  public trackViewUnsubscribe(unsub: () => void): void {
+    this.viewUnsubscribers.add(unsub);
+  }
+
+  /** Dispose all view-scoped subscriptions before tearing down mounted view DOM. */
+  public disposeViews(): void {
+    for (const unsub of this.viewUnsubscribers) {
+      unsub();
+    }
+    this.viewUnsubscribers.clear();
+  }
+
   private emit(): void {
-    for (const listener of this.listeners) listener();
+    for (const listener of [...this.listeners]) listener();
   }
 
   public setView(view: ViewId): void {
@@ -85,12 +103,28 @@ export class AppSession {
     const copy = new Uint8Array(bytes.byteLength);
     copy.set(bytes);
     const url = URL.createObjectURL(new Blob([copy], { type: mimeType }));
+    wipeBytes(copy);
     this.objectUrls.add(url);
     return url;
   }
 
+  /** Track a short-lived local download Blob URL so Clear Session revokes it immediately. */
+  public trackDownloadUrl(url: string, delayMs = 10_000): void {
+    this.objectUrls.add(url);
+    const timer = setTimeout(() => {
+      this.downloadTimers.delete(url);
+      this.revokeTrackedObjectUrl(url);
+    }, delayMs);
+    this.downloadTimers.set(url, timer);
+  }
+
   public revokeTrackedObjectUrl(url: string | null | undefined): void {
     if (!url) return;
+    const timer = this.downloadTimers.get(url);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.downloadTimers.delete(url);
+    }
     if (this.objectUrls.delete(url)) {
       URL.revokeObjectURL(url);
     }
@@ -101,7 +135,19 @@ export class AppSession {
     this.secretBuffers.add(buf);
   }
 
+  /** Best-effort zero a sensitive Uint8Array and remove its strong reference from the session. */
+  public releaseSecretBuffer(buf: Uint8Array | null | undefined): void {
+    if (!buf) return;
+    this.secretBuffers.delete(buf);
+    wipeBytes(buf);
+  }
+
   public clearSession(): void {
+    for (const timer of this.downloadTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.downloadTimers.clear();
+
     for (const url of this.objectUrls) {
       URL.revokeObjectURL(url);
     }
@@ -112,9 +158,11 @@ export class AppSession {
     }
     this.secretBuffers.clear();
 
-    for (const cb of this.clearCallbacks) {
+    for (const cb of [...this.clearCallbacks]) {
       cb();
     }
+
+    this.disposeViews();
 
     this.state = {
       ...this.state,

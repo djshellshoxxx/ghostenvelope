@@ -11,8 +11,11 @@
     "test": "vitest run",
     "build": "tsc -p tsconfig.build.json",
     "build:web": "vite build",
+    "build:offline": "npm run build:web && node scripts/build-offline.mjs",
     "check:dist": "node scripts/check-dist.mjs",
-    "test:browser": "npm run build && node scripts/check-png-worker.mjs"
+    "check:licenses": "node scripts/check-licenses.mjs",
+    "test:browser": "npm run build && node scripts/check-png-worker.mjs",
+    "test:e2e": "node scripts/e2e-app.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

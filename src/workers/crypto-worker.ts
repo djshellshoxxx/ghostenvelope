@@ -9,7 +9,7 @@
  * - Best-effort wipes all transferred input secret/payload buffers in `finally`.
  */
 
-import { ok, isUint8Array, type Result } from "../shared/index.js";
+import { HARD_MAX_PAYLOAD_BYTES, ok, isUint8Array, type Result } from "../shared/index.js";
 import {
   exportEncryptedKeyBackup,
   importEncryptedKeyBackup,
@@ -148,6 +148,14 @@ function postSafeResult(
       scope.postMessage(event);
     }
   } catch {
+    // Best-effort wipe any untransferred output buffers before posting generic error.
+    for (const ab of transfer) {
+      try {
+        if (ab.byteLength > 0) safeWipeBytes(new Uint8Array(ab));
+      } catch {
+        // Already detached or inaccessible.
+      }
+    }
     // Fallback without transfer if transfer failed unexpectedly.
     try {
       scope.postMessage({
@@ -207,7 +215,9 @@ export async function handleCryptoWorkerMessage(
 
       case "openEnvelope": {
         op = "openEnvelope";
-        const res = await openEnvelope(data.bytes, data.cred, emitProgress);
+        const res = await openEnvelope(data.bytes, data.cred, emitProgress, {
+          maxPayloadBytes: HARD_MAX_PAYLOAD_BYTES,
+        });
         if (res.ok) {
           const payload = detachSafeOutput(res.value.payload, inputBackingSet);
           const buffersToTransfer: Uint8Array[] = [payload];
@@ -259,7 +269,9 @@ export async function handleCryptoWorkerMessage(
       case "inspectEnvelope": {
         op = "inspectEnvelope";
         emitProgress(0, "inspect");
-        const res = inspectEnvelope(data.bytes);
+        const res = inspectEnvelope(data.bytes, {
+          maxPayloadBytes: HARD_MAX_PAYLOAD_BYTES,
+        });
         if (res.ok) {
           emitProgress(100, "inspect");
           resultEvent = { kind: "result", op: "inspectEnvelope", result: res };

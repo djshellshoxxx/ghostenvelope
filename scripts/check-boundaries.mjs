@@ -81,6 +81,53 @@ const errors = [];
 const files = walkTs(SRC_DIR);
 const importRe = /(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?["']([^"']+)["']|import\(["']([^"']+)["']\)/g;
 
+function stripComments(src, blankStrings = false) {
+  let out = "";
+  let i = 0;
+  const n = src.length;
+  while (i < n) {
+    const ch = src[i];
+    const next = src[i + 1];
+    // Handle string and template literals (ignoring // or /* inside them)
+    if (ch === "\"" || ch === "'" || ch === "`") {
+      const quote = ch;
+      out += ch;
+      i++;
+      while (i < n) {
+        const c = src[i];
+        if (c === "\\" && i + 1 < n) {
+          if (!blankStrings) out += c + src[i + 1];
+          i += 2;
+          continue;
+        }
+        i++;
+        if (c === quote) {
+          out += quote;
+          break;
+        }
+        if (!blankStrings) out += c;
+      }
+      continue;
+    }
+    // Line comment
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < n && src[i] !== "\n") i++;
+      continue;
+    }
+    // Block comment
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i + 1 < n && !(src[i] === "*" && src[i + 1] === "/")) i++;
+      i += 2;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
 for (const file of files) {
   const rel = relative(ROOT, file).replace(/\\/g, "/");
   const mod = getModule(rel);
@@ -89,21 +136,22 @@ for (const file of files) {
     continue;
   }
   const text = readFileSync(file, "utf8");
-  const stripped = text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
+  const codeWithStrings = stripComments(text, false);
+  const codeOnly = stripComments(text, true);
 
   for (const { name, re } of FORBIDDEN_PATTERNS) {
-    if (re.test(stripped)) {
+    if (re.test(codeOnly)) {
       errors.push(`${rel}: forbidden API usage (${name})`);
     }
   }
 
-  if (["shared", "crypto", "envelope", "png", "stego", "ghostpay"].includes(mod) && !PNG_WORKER_CARVEOUT.has(rel)) {
-    if (/\b(document|window|HTMLElement)\b/.test(stripped)) {
+  if (["shared", "crypto", "envelope", "png", "stego", "ghostpay", "workers", "help"].includes(mod) && !PNG_WORKER_CARVEOUT.has(rel)) {
+    if (/\b(document|window|HTMLElement)\b/.test(codeOnly)) {
       errors.push(`${rel}: DOM global used in pure domain module "${mod}"`);
     }
   }
 
-  for (const m of stripped.matchAll(importRe)) {
+  for (const m of codeWithStrings.matchAll(importRe)) {
     const spec = m[1] ?? m[2];
     if (!spec) continue;
     if (spec.startsWith(".")) {

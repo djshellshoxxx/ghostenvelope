@@ -406,6 +406,9 @@ export function inspectPngCarrier(
   }
 }
 
+export type StegoProgressStage = "decoding" | "embedding" | "verifying" | "extracting";
+export type StegoProgressCallback = (percent: number, stage: StegoProgressStage) => void;
+
 /**
  * Extract an embedded `GENV` v1 envelope from a PNG carrier following the exact
  * 10-step fail-closed validation order in docs/STEGANOGRAPHY.md §3.5.
@@ -414,6 +417,7 @@ export function extractEnvelopeFromPng(
   pngBytes: Uint8Array,
   extractOpts?: StegoExtractOptions,
   codecOpts?: PngCodecOptions,
+  onProgress?: StegoProgressCallback,
 ): Result<StegoExtractResult> {
   if (extractOpts !== undefined && (extractOpts === null || typeof extractOpts !== "object")) {
     return err("MALFORMED_CARRIER", "INVALID_STEGO_OPTIONS", "Steganography options must be an object.");
@@ -428,11 +432,15 @@ export function extractEnvelopeFromPng(
   }
   const { placement, placementKey } = placementCheck.value;
 
+  onProgress?.(10, "decoding");
+
   // Step 1: Single-pass bounded RGBA8 decode under APP_PNG_LIMITS.
   const decodeRes = decodePngToRgba8(pngBytes, codecOpts);
   if (!decodeRes.ok) {
     return decodeRes;
   }
+
+  onProgress?.(55, "extracting");
 
   const { width, height, rgba } = decodeRes.value;
   let seq: PixelSequence | undefined;
@@ -447,6 +455,18 @@ export function extractEnvelopeFromPng(
         "NO_EMBEDDED_ENVELOPE",
         "PNG carrier does not contain enough opaque pixels for an embedded envelope.",
       );
+    }
+
+    // Normalize invisible transparent pixels (alpha === 0) to RGB=(0, 0, 0) prior
+    // to computing top6Hash for symmetry with embedEnvelopeInPng (Phase 8 L-5).
+    if (eligiblePixels < width * height) {
+      for (let i = 0; i < rgba.length; i += 4) {
+        if (rgba[i + 3] === 0) {
+          rgba[i] = 0;
+          rgba[i + 1] = 0;
+          rgba[i + 2] = 0;
+        }
+      }
     }
 
     const seqRes = createPixelSequence(placement, placementKey, width, height, eligiblePixels, rgba);
@@ -561,6 +581,7 @@ export function embedEnvelopeInPng(
   envelopeBytes: Uint8Array,
   embedOpts?: StegoEmbedOptions,
   codecOpts?: PngCodecOptions,
+  onProgress?: StegoProgressCallback,
 ): Result<StegoEmbedResult> {
   // Encrypt-first invariant: reject any non-Uint8Array, shared, or non-GENV input.
   if (!isUint8Array(envelopeBytes) || isSharedBuffer(envelopeBytes)) {
@@ -615,11 +636,15 @@ export function embedEnvelopeInPng(
   }
   const { placement, placementKey } = placementCheck.value;
 
+  onProgress?.(10, "decoding");
+
   // Single-pass bounded RGBA8 decode under APP_PNG_LIMITS.
   const decodeRes = decodePngToRgba8(pngBytes, codecOpts);
   if (!decodeRes.ok) {
     return decodeRes;
   }
+
+  onProgress?.(35, "embedding");
 
   const { width, height, ancillaryChunkTypes } = decodeRes.value;
   let rgba: Uint8Array | undefined = decodeRes.value.rgba;
@@ -681,6 +706,8 @@ export function embedEnvelopeInPng(
       return err("CANCELLED", "EMBED_CANCELLED", "PNG steganographic embedding cancelled.");
     }
 
+    onProgress?.(60, "embedding");
+
     const encodedRes = encodeRgba8ToPng(width, height, rgba);
     // Release and wipe the decoded RGBA buffer before mandatory round-trip verify.
     wipeBytes(rgba);
@@ -707,6 +734,8 @@ export function embedEnvelopeInPng(
     wipeBytes(header, rgba);
     seq?.wipe();
   }
+
+  onProgress?.(80, "verifying");
 
   // Mandatory local round-trip verification (docs/STEGANOGRAPHY.md §3.6).
   const verifyExtractOpts: StegoExtractOptions =
@@ -742,6 +771,8 @@ export function embedEnvelopeInPng(
       "Embedded PNG round-trip verification bytes did not match input envelope.",
     );
   }
+
+  onProgress?.(100, "verifying");
 
   const totalEligibleChannels = eligiblePixels * 3;
   const mse = metrics.sse / (width * height * 3);

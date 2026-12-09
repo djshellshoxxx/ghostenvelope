@@ -1223,4 +1223,92 @@ describe("security invariants, encrypt-first enforcement, and 10-step extraction
     expect(limitRes.ok).toBe(false);
     if (!limitRes.ok) expect(limitRes.error.code).toBe("RESOURCE_LIMIT");
   });
+
+  it("Phase 8 M-1: streaming 64 KiB computeLsbInvariantTop6Hash matches full-buffer SHA-256 on >64 KiB RGBA images", () => {
+    // 200x200 RGBA = 160,000 bytes (> 2x 65,536-byte streaming chunk, non-multiple of 64 KiB)
+    const rgba = makeRgbaBuffer(200, 200, 4242);
+    // Inject semi-transparent & alpha=0 pixels across chunk boundaries
+    rgba[65_535] = 0;
+    rgba[65_539] = 128;
+    const expectedMasked = new Uint8Array(rgba.length);
+    for (let i = 0; i < rgba.length; i += 4) {
+      expectedMasked[i] = rgba[i]! & 0xfc;
+      expectedMasked[i + 1] = rgba[i + 1]! & 0xfc;
+      expectedMasked[i + 2] = rgba[i + 2]! & 0xfc;
+      expectedMasked[i + 3] = rgba[i + 3]!;
+    }
+    expect(computeLsbInvariantTop6Hash(rgba)).toEqual(sha256(expectedMasked));
+  });
+
+  it("Phase 8 L-1 & L-5: emits ordered stego progress stages and normalizes alpha===0 RGB symmetrically on keyed extract", async () => {
+    const kp = generateKeyPair();
+    const sealed = await sealEnvelope({
+      kind: "note",
+      payload: encoder.encode("Alpha zero keyed extraction symmetry check."),
+      recipients: [{ type: "x25519", publicKey: kp.publicKey }],
+      padding: false,
+    });
+    expect(sealed.ok).toBe(true);
+    if (!sealed.ok) return;
+
+    // Cover with several alpha===0 pixels carrying non-zero RGB channels
+    const rgba = makeRgbaBuffer(48, 48, 31337);
+    for (let p = 0; p < 16; p++) {
+      rgba[p * 4] = 200;
+      rgba[p * 4 + 1] = 150;
+      rgba[p * 4 + 2] = 90;
+      rgba[p * 4 + 3] = 0;
+    }
+    const coverRes = encodeRgba8ToPng(48, 48, rgba);
+    expect(coverRes.ok).toBe(true);
+    if (!coverRes.ok) return;
+
+    const embedStages: string[] = [];
+    const embedRes = embedEnvelopeInPng(
+      coverRes.value,
+      sealed.value,
+      { lsbDepth: 1, placement: "keyed", placementKey: "alpha-zero-sym-key" },
+      undefined,
+      (pct, stage) => embedStages.push(`${stage}:${pct}`),
+    );
+    expect(embedRes.ok).toBe(true);
+    if (!embedRes.ok) return;
+    expect(embedStages).toEqual(["decoding:10", "embedding:35", "embedding:60", "verifying:80", "verifying:100"]);
+
+    // Simulate an external lossless PNG re-encoder that alters invisible RGB under alpha===0
+    const decodedOut = decodePngToRgba8(embedRes.value.outputPng);
+    expect(decodedOut.ok).toBe(true);
+    if (!decodedOut.ok) return;
+    const mutated = decodedOut.value.rgba;
+    for (let p = 0; p < 16; p++) {
+      expect(mutated[p * 4 + 3]).toBe(0);
+      mutated[p * 4] = 250;
+      mutated[p * 4 + 1] = 123;
+      mutated[p * 4 + 2] = 77;
+    }
+    // Manually craft raw RGBA8 PNG keeping non-zero RGB under alpha===0
+    const rawScanlines = new Uint8Array(48 * (1 + 48 * 4));
+    for (let y = 0; y < 48; y++) {
+      rawScanlines[y * (1 + 48 * 4)] = 0; // filter None
+      rawScanlines.set(mutated.subarray(y * 48 * 4, (y + 1) * 48 * 4), y * (1 + 48 * 4) + 1);
+    }
+    const dirtyPng = cat(
+      SIG,
+      ihdr(48, 48, 8, 6),
+      chunk("IDAT", deflateSync(rawScanlines)),
+      chunk("IEND", new Uint8Array(0)),
+    );
+
+    const extractStages: string[] = [];
+    const extRes = extractEnvelopeFromPng(
+      dirtyPng,
+      { placement: "keyed", placementKey: "alpha-zero-sym-key" },
+      undefined,
+      (pct, stage) => extractStages.push(`${stage}:${pct}`),
+    );
+    expect(extRes.ok).toBe(true);
+    if (!extRes.ok) return;
+    expect(extRes.value.envelopeBytes).toEqual(sealed.value);
+    expect(extractStages).toEqual(["decoding:10", "extracting:55"]);
+  });
 });

@@ -182,7 +182,7 @@ export function renderAboutView(session: AppSession): HTMLElement {
     "",
     "# 2. Extract and serve strictly on loopback (never 0.0.0.0)",
     "tar -xzf ghostenvelope-offline.tar.gz",
-    "python3 -m http.server 8080 --bind 127.0.0.1 --directory dist-web",
+    "python3 -m http.server 8080 --bind 127.0.0.1 --directory ghostenvelope-offline",
   ].join("\n");
 
   const offlineCard = el(
@@ -200,15 +200,22 @@ export function renderAboutView(session: AppSession): HTMLElement {
       "GitHub Pages static hosting cannot set custom HTTP response headers (such as frame-ancestors, X-Frame-Options, COOP, or CORP). GhostEnvelope enforces a fail-closed JavaScript top-frame clickjacking guard (refusing to mount inside any iframe) and publishes deterministic offline archives for users who want local checksum verification.",
     ),
     el(
+      "div",
+      { class: "row" },
+      el("a", { class: "btn btn-primary", href: "./offline/ghostenvelope-offline.tar.gz", download: "ghostenvelope-offline.tar.gz" }, "Download Offline (.tar.gz)"),
+      el("a", { class: "btn", href: "./offline/ghostenvelope-offline.zip", download: "ghostenvelope-offline.zip" }, "Download Offline (.zip)"),
+      el("a", { class: "btn", href: "./offline/SHA256SUMS.txt", download: "SHA256SUMS.txt" }, "Download SHA256SUMS.txt"),
+    ),
+    el(
       "p",
       { class: "small muted" },
-      "Browsers restrict ES modules and Web Workers over raw file:// URLs. After checking SHA256SUMS.txt, serve the extracted dist-web/ directory strictly on 127.0.0.1:",
+      "Browsers restrict ES modules and Web Workers over raw file:// URLs. After checking SHA256SUMS.txt, serve the extracted ghostenvelope-offline/ directory strictly on 127.0.0.1:",
     ),
     el("pre", { class: "code-block" }, verifyCommands),
     el(
       "p",
       undefined,
-      "Source code and offline release archives: ",
+      "Source code and release provenance: ",
       el(
         "a",
         { href: REPO_URL, target: "_blank", rel: "noopener noreferrer" },
