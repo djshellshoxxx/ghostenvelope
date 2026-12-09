@@ -325,6 +325,8 @@ code {
   display: flex;
   flex-direction: column;
   gap: 0.85rem;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .row {
@@ -332,6 +334,13 @@ code {
   flex-wrap: wrap;
   align-items: center;
   gap: 0.65rem;
+  min-width: 0;
+  max-width: 100%;
+}
+
+fieldset {
+  min-width: 0;
+  max-width: 100%;
 }
 
 /* Buttons */
@@ -341,12 +350,16 @@ code {
   justify-content: center;
   gap: 0.45rem;
   min-height: 44px;
+  max-width: 100%;
   padding: 0.55rem 1.05rem;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
   background: var(--surface-alt);
   color: var(--text);
   font: 600 0.92rem/1.2 var(--sans);
+  text-align: center;
+  white-space: normal;
+  overflow-wrap: anywhere;
   cursor: pointer;
   text-decoration: none;
 }
@@ -399,6 +412,8 @@ code {
   display: flex;
   flex-direction: column;
   gap: 0.35rem;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .field label {
@@ -410,6 +425,8 @@ code {
 .textarea,
 .select {
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
   min-height: 44px;
   padding: 0.55rem 0.75rem;
   border-radius: var(--radius-sm);
@@ -503,10 +520,13 @@ code {
 .badge {
   display: inline-flex;
   align-items: center;
+  max-width: 100%;
   padding: 0.2rem 0.6rem;
   border-radius: 999px;
   font-size: 0.78rem;
   font-weight: 700;
+  white-space: normal;
+  overflow-wrap: anywhere;
   border: 1px solid var(--border);
 }
 
