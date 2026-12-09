@@ -9,7 +9,7 @@ const ALLOWED_INTERNAL = {
   crypto: new Set(["crypto", "shared"]),
   envelope: new Set(["envelope", "crypto", "shared"]),
   png: new Set(["png", "shared"]),
-  stego: new Set(["stego", "png", "crypto", "shared"]),
+  stego: new Set(["stego", "png", "crypto", "envelope", "shared"]),
   ghostpay: new Set(["ghostpay", "shared"]),
   workers: new Set(["workers", "shared", "crypto", "envelope", "png", "stego", "ghostpay"]),
   help: new Set(["help", "shared", "crypto", "stego"]),
