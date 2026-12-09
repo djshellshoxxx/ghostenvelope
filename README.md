@@ -2,7 +2,7 @@
 
 **Client-side encrypted steganography for discreet exchange of payment requests, receipts, and small private documents.**
 
-> **Status: specification / pre-alpha.** GhostEnvelope is not implemented, audited, or suitable for protecting valuable transactions yet. Steganography is not a guarantee of anonymity or undetectability.
+> **Status: pre-alpha.** Isolated PNG preflight and bounded image-data validation modules exist. The application, cryptography and steganographic workflow are not implemented or audited, and the project is not suitable for protecting valuable transactions yet. Steganography is not a guarantee of anonymity or undetectability.
 
 GhostEnvelope is an independent, open-source Circuit Drift Labs project that lets a sender encrypt a payload locally, embed the ciphertext into an ordinary-looking media file, and give the resulting file to a recipient through any channel they choose. The recipient loads the file into GhostEnvelope, extracts and authenticates the encrypted envelope locally, and explicitly reviews the recovered content. Neither party needs an account, a relay, or a hosted database. The web application should be deployable as static files and also work offline.
 
@@ -44,8 +44,14 @@ GhostEnvelope is an independent, open-source Circuit Drift Labs project that let
 - [Envelope, cryptography, and PNG carrier design](docs/PROTOCOL.md)
 - [Threat model and security controls](docs/THREAT_MODEL.md)
 - [Test plan, CI gates, and engineering milestones](docs/ENGINEERING_PLAN.md)
+- [PNG preflight validator](docs/PNG_PREFLIGHT.md)
+- [Bounded PNG image-data checks and qualification limits](docs/PNG_DECODING.md)
 
-These documents define proposed interfaces and security decisions. **They are not evidence that features, cryptography, audits, or tests exist.** Security-sensitive protocol choices must be resolved through review and versioned test vectors before implementation.
+The product and protocol documents define proposed interfaces and security
+decisions; the PNG module documents separately record implemented validation
+stages and their qualification limits. **Planning documents are not completion
+evidence.** Security-sensitive protocol choices must be resolved through review
+and versioned test vectors before implementation.
 
 ## Development rules
 
@@ -57,6 +63,7 @@ These documents define proposed interfaces and security decisions. **They are no
 
 ## Project phase
 
-Planning only. No published application, completed security audit, or production release is claimed.
+Early implementation of isolated PNG validation stages. No published application,
+completed security audit, or production release is claimed.
 
 Copyright / licensing: choose and commit an explicit open-source license after dependency/license review. No license is implied by this README.

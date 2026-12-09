@@ -1,0 +1,11 @@
+<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8"><title>PNG worker qualification fixture</title></head>
+  <body>
+    <p>Synthetic PNG worker qualification fixture.</p>
+    <script type="module">
+      import { validatePngDecodeInWorker } from "../../dist/png/decode-client.js";
+      window.validatePngDecodeInWorker = validatePngDecodeInWorker;
+    </script>
+  </body>
+</html>

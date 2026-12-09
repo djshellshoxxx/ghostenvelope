@@ -14,3 +14,13 @@ jobs:
       - run: npm run build
       - run: node -e "import('./dist/png/index.js').then(m=>{if(m.validatePngPreflight(new Uint8Array(3)).ok)process.exit(1)})"
       - run: npm audit --audit-level=high
+  png-browser-workers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium firefox webkit
+      - run: npm run test:browser
