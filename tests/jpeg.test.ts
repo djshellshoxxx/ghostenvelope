@@ -18,10 +18,12 @@ import {
   encodeRgba8ToDct,
   encodeRgba8ToJpeg,
   extendSign,
+  fdctQuantizeBlockToZigzag,
   forwardDct8x8,
   inverseDct8x8,
   matchesJpegMagic,
   rgbToYCbCr,
+  rgba8ToYCbCrPlanes,
   validateHuffmanCounts,
   validateJpegQuality,
   ycbcrToRgb,
@@ -1747,6 +1749,255 @@ describe("JPEG tables, DCT, codec, and GEJ1 steganography", () => {
       const badEnv = extractEnvelopeFromJpeg(craftRawGej1Jpeg(makeHeader(0x01, 200), garbageBody));
       expect(badEnv.ok).toBe(false);
       if (!badEnv.ok) expect(badEnv.error.code).toBe("MALFORMED_ENVELOPE");
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // 5. Phase 9–10 & Phase 16 Security/Bug Hardening Regressions
+  // -------------------------------------------------------------------------
+  describe("Hardening regressions (RT-13, RT-06, BUG-04)", () => {
+    it("RT-13 (JPEG): records sensitive warning fields for duplicate APP1 Exif and duplicate COM segments", () => {
+      const baseRes = encodeRgba8ToJpeg(32, 24, makeTexturedRgba(32, 24, 1313), { quality: 90 });
+      expect(baseRes.ok).toBe(true);
+      if (!baseRes.ok) return;
+
+      const exif1Res = buildExifTiff({ make: "Canon" }, { outputWidth: 32, outputHeight: 24 });
+      const exif2Res = buildExifTiff({ make: "HiddenCamera", artist: "Secret" }, { outputWidth: 32, outputHeight: 24 });
+      expect(exif1Res.ok && exif2Res.ok).toBe(true);
+      if (!exif1Res.ok || !exif2Res.ok) return;
+      const app1A = wrapExifApp1(exif1Res.value);
+      const app1B = wrapExifApp1(exif2Res.value);
+      expect(app1A.ok && app1B.ok).toBe(true);
+      if (!app1A.ok || !app1B.ok) return;
+
+      const enc = new TextEncoder();
+
+      // Single APP1 + single COM: NO duplicate warnings emitted
+      const single = concatBytes(
+        baseRes.value.subarray(0, 2),
+        makeSegment(0xe1, app1A.value),
+        makeSegment(0xfe, enc.encode("First comment")),
+        baseRes.value.subarray(2),
+      );
+      const decSingle = decodeJpegDct(single);
+      expect(decSingle.ok).toBe(true);
+      if (!decSingle.ok) return;
+      expect(decSingle.value.metadataFields.some((f) => f.key === "JPEG:AdditionalAPP1Exif")).toBe(false);
+      expect(decSingle.value.metadataFields.some((f) => f.key === "JPEG:AdditionalCOM")).toBe(false);
+      expect(decSingle.value.metadataFields.find((f) => f.key === "JPEG:COM")?.value).toBe("First comment");
+
+      // Duplicate APP1 Exif + duplicate COM: sensitive warnings MUST be surfaced
+      const duplicated = concatBytes(
+        baseRes.value.subarray(0, 2),
+        makeSegment(0xe1, app1A.value),
+        makeSegment(0xe1, app1B.value),
+        makeSegment(0xfe, enc.encode("Primary comment")),
+        makeSegment(0xfe, enc.encode("Hidden secondary comment")),
+        baseRes.value.subarray(2),
+      );
+      const decDup = decodeJpegDct(duplicated);
+      expect(decDup.ok).toBe(true);
+      if (!decDup.ok) return;
+
+      const extraExif = decDup.value.metadataFields.find((f) => f.key === "JPEG:AdditionalAPP1Exif");
+      expect(extraExif).toBeDefined();
+      expect(extraExif?.sensitive).toBe(true);
+      expect(extraExif?.value).toContain("1 additional APP1 Exif");
+
+      const extraCom = decDup.value.metadataFields.find((f) => f.key === "JPEG:AdditionalCOM");
+      expect(extraCom).toBeDefined();
+      expect(extraCom?.sensitive).toBe(true);
+      expect(extraCom?.value).toContain("1 additional JPEG COM");
+    });
+
+    it("RT-06: streaming MCU FDCT matches full-plane reference bit-for-bit across odd/aligned dimensions and avoids large Float64 allocations", () => {
+      const refQuantizePlane = (
+        plane: Float64Array,
+        planeWidth: number,
+        blocksW: number,
+        blocksH: number,
+        quantZigzag: Uint16Array,
+      ): Int16Array => {
+        const blocks = new Int16Array(blocksW * blocksH * 64);
+        const blockSamples = new Float64Array(64);
+        const dctBuf = new Float64Array(64);
+        const scratchBuf = new Float64Array(64);
+        for (let by = 0; by < blocksH; by++) {
+          for (let bx = 0; bx < blocksW; bx++) {
+            for (let py = 0; py < 8; py++) {
+              const srcRow = (by * 8 + py) * planeWidth + bx * 8;
+              const dstRow = py * 8;
+              for (let px = 0; px < 8; px++) {
+                blockSamples[dstRow + px] = plane[srcRow + px]!;
+              }
+            }
+            fdctQuantizeBlockToZigzag(
+              blockSamples,
+              quantZigzag,
+              blocks,
+              (by * blocksW + bx) * 64,
+              dctBuf,
+              scratchBuf,
+            );
+          }
+        }
+        return blocks;
+      };
+
+      const dims: ReadonlyArray<readonly [number, number]> = [
+        [1, 1],
+        [7, 5],
+        [15, 17],
+        [16, 16],
+        [37, 29],
+        [48, 32],
+      ];
+      for (const [w, h] of dims) {
+        const rgba = makeTexturedRgba(w, h, w * 97 + h);
+        for (const subsampling of ["4:2:0", "4:4:4"] as const) {
+          for (const quality of [50, 92, 100] as const) {
+            const streamed = encodeRgba8ToDct(w, h, rgba, { quality, subsampling });
+            expect(streamed.ok).toBe(true);
+            if (!streamed.ok) continue;
+
+            const planes = rgba8ToYCbCrPlanes(w, h, rgba, subsampling)!;
+            const lumaQt = buildQuantTableZigzag(false, quality);
+            const chromaQt = buildQuantTableZigzag(true, quality);
+            const refY = refQuantizePlane(planes.yPlane, planes.yWidth, planes.yWidth >>> 3, planes.yHeight >>> 3, lumaQt);
+            const refCb = refQuantizePlane(planes.cbPlane, planes.chromaWidth, planes.chromaWidth >>> 3, planes.chromaHeight >>> 3, chromaQt);
+            const refCr = refQuantizePlane(planes.crPlane, planes.chromaWidth, planes.chromaWidth >>> 3, planes.chromaHeight >>> 3, chromaQt);
+
+            expect(streamed.value.components[0]!.blocks).toEqual(refY);
+            expect(streamed.value.components[1]!.blocks).toEqual(refCb);
+            expect(streamed.value.components[2]!.blocks).toEqual(refCr);
+          }
+        }
+      }
+
+      // Memory-hygiene check: monitor Float64Array allocations during 512x512 4:4:4 encodeRgba8ToDct
+      // (old full-plane implementation allocated three 262,144-element Float64Arrays = 6 MiB;
+      // streaming implementation MUST NEVER allocate any Float64Array larger than 64 elements!).
+      const largeW = 512;
+      const largeH = 512;
+      const largeRgba = makeTexturedRgba(largeW, largeH, 60606);
+      const OrigFloat64Array = globalThis.Float64Array;
+      let maxFloat64AllocElements = 0;
+      const TrackedFloat64Array = new Proxy(OrigFloat64Array, {
+        construct(target, args, newTarget) {
+          const inst = Reflect.construct(target, args, newTarget) as Float64Array;
+          if (inst.length > maxFloat64AllocElements) {
+            maxFloat64AllocElements = inst.length;
+          }
+          return inst;
+        },
+      });
+      globalThis.Float64Array = TrackedFloat64Array;
+      try {
+        const res444 = encodeRgba8ToDct(largeW, largeH, largeRgba, { quality: 92, subsampling: "4:4:4" });
+        expect(res444.ok).toBe(true);
+        const res420 = encodeRgba8ToDct(largeW, largeH, largeRgba, { quality: 92, subsampling: "4:2:0" });
+        expect(res420.ok).toBe(true);
+      } finally {
+        globalThis.Float64Array = OrigFloat64Array;
+      }
+      expect(maxFloat64AllocElements).toBeLessThanOrEqual(64);
+    });
+
+    it("BUG-04: Adobe APP14 transform=1 with ['R','G','B'] component IDs round-trips via Direct Path as canonical JFIF ycbcr", () => {
+      const w = 128;
+      const h = 96;
+      const rgba = makeTexturedRgba(w, h, 40404);
+      const baseRes = encodeRgba8ToJpeg(w, h, rgba, { quality: 92, subsampling: "4:2:0" });
+      expect(baseRes.ok).toBe(true);
+      if (!baseRes.ok) return;
+
+      // Patch SOF0 and SOS component IDs [1, 2, 3] -> ['R','G','B'] (0x52, 0x47, 0x42)
+      const patched = new Uint8Array(baseRes.value);
+      let patchedSof = false;
+      let patchedSos = false;
+      let pos = 2;
+      while (pos + 4 <= patched.length) {
+        if (patched[pos] !== 0xff) break;
+        const marker = patched[pos + 1]!;
+        if (marker === 0xd9) break;
+        const segLen = (patched[pos + 2]! << 8) | patched[pos + 3]!;
+        const segStart = pos + 4;
+        if (marker === 0xc0) {
+          // SOF0: precision(1) + height(2) + width(2) + numComp(1) + 3 * [id, hv, qt]
+          patched[segStart + 6] = 0x52; // 'R'
+          patched[segStart + 9] = 0x47; // 'G'
+          patched[segStart + 12] = 0x42; // 'B'
+          patchedSof = true;
+        } else if (marker === 0xda) {
+          // SOS: ns(1) + 3 * [cs, tdTa]
+          patched[segStart + 1] = 0x52; // 'R'
+          patched[segStart + 3] = 0x47; // 'G'
+          patched[segStart + 5] = 0x42; // 'B'
+          patchedSos = true;
+          break;
+        }
+        pos += 2 + segLen;
+      }
+      expect(patchedSof).toBe(true);
+      expect(patchedSos).toBe(true);
+
+      // Inject Adobe APP14 with transform = 1 (YCbCr)
+      const adobeYcbcrPayload = new Uint8Array([
+        0x41, 0x64, 0x6f, 0x62, 0x65, // "Adobe"
+        0x00, 0x64, // version 100
+        0x00, 0x00, // flags0
+        0x00, 0x00, // flags1
+        0x01, // transform = 1 (YCbCr!)
+      ]);
+      const adobeYcbcrJpeg = injectSegmentAfterSoi(patched, 0xee, adobeYcbcrPayload);
+
+      // Confirm source parses as ycbcr with ['R','G','B'] component IDs and Direct Path eligible
+      const srcDec = decodeJpegDct(adobeYcbcrJpeg);
+      expect(srcDec.ok).toBe(true);
+      if (!srcDec.ok) return;
+      expect(srcDec.value.adobeTransform).toBe(1);
+      expect(srcDec.value.colorSpace).toBe("ycbcr");
+      expect(srcDec.value.components.map((c) => c.id)).toEqual([0x52, 0x47, 0x42]);
+      expect(isDirectJpegPathEligible(srcDec.value)).toBe(true);
+
+      // 1. Direct encodeDctToBaselineJpeg canonicalizes component IDs to [1, 2, 3]
+      const reEncoded = encodeDctToBaselineJpeg(srcDec.value);
+      expect(reEncoded.ok).toBe(true);
+      if (!reEncoded.ok) return;
+      const reDec = decodeJpegDct(reEncoded.value);
+      expect(reDec.ok).toBe(true);
+      if (!reDec.ok) return;
+      expect(reDec.value.adobeTransform).toBeUndefined();
+      expect(reDec.value.colorSpace).toBe("ycbcr");
+      expect(reDec.value.components.map((c) => c.id)).toEqual([1, 2, 3]);
+
+      // 2. Direct-path embedEnvelopeInJpeg round-trips cleanly as ycbcr (never corrupted as rgb)
+      const emb = embedEnvelopeInJpeg(adobeYcbcrJpeg, validGenvV1);
+      expect(emb.ok).toBe(true);
+      if (!emb.ok) return;
+      expect(emb.value.pathUsed).toBe("direct");
+      expect(emb.value.verifiedRoundTrip).toBe(true);
+
+      const outDec = decodeJpegDct(emb.value.outputJpeg);
+      expect(outDec.ok).toBe(true);
+      if (!outDec.ok) return;
+      expect(outDec.value.adobeTransform).toBeUndefined();
+      expect(outDec.value.colorSpace).toBe("ycbcr");
+      expect(outDec.value.components.map((c) => c.id)).toEqual([1, 2, 3]);
+
+      // Visual sanity: decoded pixels stay faithful to source (YCbCr-as-RGB corruption would crash PSNR < 15 dB)
+      const srcPixels = dctToRgba8(srcDec.value);
+      const outPixels = dctToRgba8(outDec.value);
+      expect(srcPixels.ok && outPixels.ok).toBe(true);
+      if (srcPixels.ok && outPixels.ok) {
+        expect(computePsnrDb(srcPixels.value.rgba, outPixels.value.rgba)).toBeGreaterThan(35);
+      }
+
+      const ext = extractEnvelopeFromJpeg(emb.value.outputJpeg);
+      expect(ext.ok).toBe(true);
+      if (ext.ok) {
+        expect(ext.value.envelopeBytes).toEqual(validGenvV1);
+      }
     });
   });
 });

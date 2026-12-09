@@ -219,6 +219,32 @@ describe("Offline Help structured SVG diagrams", () => {
       expect(HELP_TOPICS.some((t) => t.diagramId === id)).toBe(true);
     }
   });
+
+  it("accurately reflects v2 opt-in storage, GENV v1/v2 AEAD, and PNG/BMP/JPEG carrier defaults (RT-08)", () => {
+    const serializeDiagram = (id: (typeof HELP_DIAGRAM_IDS)[number]): string =>
+      JSON.stringify(getHelpDiagram(id));
+
+    const torDiagram = serializeDiagram("tor-offline-trust");
+    const torLower = torDiagram.toLowerCase();
+    expect(torLower).not.toContain("zero persistent browser storage");
+    expect(torLower).not.toContain("zero persistent storage");
+    expect(torDiagram).toContain("Zero storage writes by default (opt-in policy)");
+
+    const encDiagram = serializeDiagram("encryption-flow");
+    expect(encDiagram).toContain(".genv v1/v2");
+    expect(encDiagram).toContain("AES-256-GCM / XChaCha20");
+
+    const stegoDiagram = serializeDiagram("stego-layers");
+    expect(stegoDiagram).toContain("PNG");
+    expect(stegoDiagram).toContain("BMP");
+    expect(stegoDiagram).toContain("JPEG");
+    expect(stegoDiagram).toContain("Default strip-all metadata (opt-in safe profiles)");
+
+    const forbiddenDistRe = /\b(?:localStorage|sessionStorage|indexedDB|serviceWorker|BroadcastChannel|SharedWorker|getImageData|StorageEvent|innerHTML|outerHTML)\b/;
+    for (const id of HELP_DIAGRAM_IDS) {
+      expect(forbiddenDistRe.test(serializeDiagram(id))).toBe(false);
+    }
+  });
 });
 
 describe("Offline Help local interactive demos", () => {

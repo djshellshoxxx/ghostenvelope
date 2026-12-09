@@ -64,17 +64,37 @@ jobs:
           set -euo pipefail
           URL="${PAGE_URL%/}/"
           echo "Verifying live GitHub Pages deployment at ${URL}"
-          for attempt in 1 2 3 4 5; do
-            if curl -fsSL "${URL}" -o /tmp/live-index.html; then
-              break
+          verify_live_html() {
+            local target_url="$1"
+            local out_file="$2"
+            local fetched=0
+            for attempt in 1 2 3 4 5; do
+              if curl -fsSL "${target_url}" -o "${out_file}"; then
+                fetched=1
+                break
+              fi
+              sleep 5
+            done
+            if [ "${fetched}" -ne 1 ]; then
+              echo "Failed to fetch ${target_url}"
+              exit 1
             fi
-            sleep 5
-          done
-          grep -q "default-src 'none'" /tmp/live-index.html
-          grep -q "connect-src 'none'" /tmp/live-index.html
-          grep -q "worker-src 'self'" /tmp/live-index.html
-          ! grep -iE '<(script|link|img|iframe)[^>]+(src|href)="https?://' /tmp/live-index.html
+            grep -q "default-src 'none'" "${out_file}"
+            grep -q "script-src 'self'" "${out_file}"
+            grep -q "style-src 'self'" "${out_file}"
+            grep -q "img-src 'self' blob:" "${out_file}"
+            grep -q "connect-src 'none'" "${out_file}"
+            grep -q "worker-src 'self'" "${out_file}"
+            grep -q "form-action 'none'" "${out_file}"
+            grep -q "base-uri 'none'" "${out_file}"
+            grep -q "object-src 'none'" "${out_file}"
+            ! grep -qE "'unsafe-inline'|'unsafe-eval'" "${out_file}"
+            ! grep -iE '<(script|link|img|iframe|source|object|embed)[^>]+(src|href)="(https?:)?//' "${out_file}"
+            grep -q "<noscript>" "${out_file}"
+          }
+          verify_live_html "${URL}" /tmp/live-index.html
+          verify_live_html "${URL}extract.html" /tmp/live-extract.html
           curl -fsSL "${URL}offline/SHA256SUMS.txt" -o /tmp/live-sums.txt
           grep -q "ghostenvelope-offline.tar.gz" /tmp/live-sums.txt
           grep -q "ghostenvelope-offline.zip" /tmp/live-sums.txt
-          echo "Live GitHub Pages CSP and offline distribution verification PASSED."
+          echo "Live GitHub Pages CSP (index.html + extract.html) and offline distribution verification PASSED."

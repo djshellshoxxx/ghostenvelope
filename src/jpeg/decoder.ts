@@ -1216,6 +1216,10 @@ export function decodeJpegDct(
   let adobeTransform: number | undefined;
   let jfifDensity: JfifDensityInfo | undefined;
   let parsedExif: ParsedExif | undefined;
+  let exifApp1Count = 0;
+  let extraExifApp1Bytes = 0;
+  let comSegmentCount = 0;
+  let extraComBytes = 0;
   const metadataFields: MetadataField[] = [];
   const seenMetaKeys = new Set<string>();
   const pushMetaField = (field: MetadataField): void => {
@@ -1598,6 +1602,7 @@ export function decodeJpegDct(
             segStart,
           );
         }
+        exifApp1Count++;
         if (parsedExif === undefined) {
           const exifRes = parseExifTiff(bytes.subarray(segStart, segEnd));
           if (!exifRes.ok) return exifRes;
@@ -1605,6 +1610,8 @@ export function decodeJpegDct(
           for (const field of parsedExif.fields) {
             pushMetaField(field);
           }
+        } else {
+          extraExifApp1Bytes += exifLen;
         }
       } else if (hasPrefix(bytes, segStart, segEnd, XMP_PREFIX)) {
         pushMetaField({
@@ -1642,6 +1649,10 @@ export function decodeJpegDct(
 
     // COM: Comment
     if (marker === 0xfe) {
+      comSegmentCount++;
+      if (comSegmentCount > 1) {
+        extraComBytes += segEnd - segStart;
+      }
       const cap = Math.min(segEnd - segStart, 256);
       let rawComment = "";
       for (let i = 0; i < cap; i++) {
@@ -1958,6 +1969,28 @@ export function decodeJpegDct(
     colorSpace = "rgb";
   } else {
     colorSpace = "ycbcr";
+  }
+
+  if (exifApp1Count > 1) {
+    const extraCount = exifApp1Count - 1;
+    pushMetaField({
+      key: "JPEG:AdditionalAPP1Exif",
+      category: "identifier-sensitive",
+      sensitive: true,
+      value: `${extraCount} additional APP1 Exif segment(s) detected (${extraExifApp1Bytes} bytes, not parsed)`,
+      container: "exif",
+    });
+  }
+
+  if (comSegmentCount > 1) {
+    const extraCount = comSegmentCount - 1;
+    pushMetaField({
+      key: "JPEG:AdditionalCOM",
+      category: "descriptive",
+      sensitive: true,
+      value: `${extraCount} additional JPEG COM comment segment(s) detected (${extraComBytes} bytes)`,
+      container: "exif",
+    });
   }
 
   return ok({

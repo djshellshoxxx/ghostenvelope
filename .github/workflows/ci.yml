@@ -43,12 +43,23 @@ jobs:
               import('./dist/envelope/index.js'),
               import('./dist/stego/index.js'),
               import('./dist/ghostpay/index.js'),
-            ]).then(([png, crypto, env, stego, gp]) => {
+              import('./dist/policy/index.js'),
+              import('./dist/metadata/index.js'),
+              import('./dist/bmp/index.js'),
+              import('./dist/jpeg/index.js'),
+              import('./dist/carriers/index.js'),
+            ]).then(([png, crypto, env, stego, gp, policy, metadata, bmp, jpeg, carriers]) => {
               if (png.validatePngPreflight(new Uint8Array(3)).ok) process.exit(1);
               if (typeof crypto.generateKeyPair !== 'function') process.exit(1);
               if (typeof env.sealEnvelope !== 'function') process.exit(1);
+              if (typeof env.sealDeniableEnvelope !== 'function') process.exit(1);
               if (typeof stego.embedEnvelopeInPng !== 'function') process.exit(1);
               if (typeof gp.inspectGhostPayArtifact !== 'function') process.exit(1);
+              if (typeof policy.resolveExpirationPolicyConfig !== 'function') process.exit(1);
+              if (typeof metadata.planMetadataExport !== 'function' || !Array.isArray(metadata.METADATA_PROFILES) || metadata.METADATA_PROFILES.length !== 35) process.exit(1);
+              if (typeof bmp.decodeBmpToRgba8 !== 'function' || typeof bmp.encodeRgba8ToBmp !== 'function') process.exit(1);
+              if (typeof jpeg.decodeJpegDct !== 'function' || typeof jpeg.encodeRgba8ToJpeg !== 'function') process.exit(1);
+              if (typeof carriers.embedEnvelopeInCarrier !== 'function' || typeof carriers.extractEnvelopeFromCarrier !== 'function') process.exit(1);
             });
           "
       - name: Build static web app and deterministic offline bundles

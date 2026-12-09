@@ -56,7 +56,25 @@ function renderCompactPolicyPanel(session: AppSession): HTMLElement {
   const renderPolicyList = (): void => {
     clearChildren(listWrap);
     const policies: readonly ManagedPolicySummary[] = session.policyManager.listManagedPolicies();
-    wipeAllBtn.disabled = policies.length === 0;
+    const health = session.policyManager.inspectStorageHealth();
+    wipeAllBtn.disabled = policies.length === 0 && health.totalPrefixedKeys === 0;
+
+    if (health.corruptedRecordCount > 0 || health.corruptedHwm) {
+      const issues: string[] = [];
+      if (health.corruptedRecordCount > 0) {
+        issues.push(`${health.corruptedRecordCount} corrupted policy record(s)`);
+      }
+      if (health.corruptedHwm) {
+        issues.push("a corrupted high-water clock record");
+      }
+      listWrap.appendChild(
+        createNotice(
+          "error",
+          "Corrupted Local Policy Storage Detected — Recovery Action Required",
+          `Detected ${issues.join(" and ")} in this browser profile (${health.totalPrefixedKeys} total prefixed key(s)). Affected envelopes fail closed until corrupted state is cleared. Click "Wipe All Local Policy & Keys" below to recover (warning: wiping permanently removes any retained local device keys).`,
+        ),
+      );
+    }
 
     if (policies.length === 0) {
       listWrap.appendChild(
@@ -69,9 +87,9 @@ function renderCompactPolicyPanel(session: AppSession): HTMLElement {
       return;
     }
 
-    const nowMs = Date.now();
     for (const item of policies) {
-      const isExpired = item.expiresAtMs > 0 && nowMs >= item.expiresAtMs;
+      const isExpired =
+        item.expiresAtMs > 0 && session.policyManager.isPolicyExpiredNow(item.expiresAtMs);
       const isExhausted = item.maxCount > 0 && item.usedCount >= item.maxCount;
 
       const statusBadge = item.revoked

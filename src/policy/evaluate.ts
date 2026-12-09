@@ -1278,6 +1278,8 @@ export interface CasVerificationInput {
   readonly foreignEvents: readonly CasForeignEventSample[];
   readonly maxExtractions: number;
   readonly isDeviceBound: boolean;
+  readonly baselineRevSeq?: number;
+  readonly baselineUsedCount?: number;
 }
 
 export interface CasVerificationOutcome {
@@ -1288,19 +1290,53 @@ export interface CasVerificationOutcome {
 /**
  * Verify whether our optimistic lease-settle CAS write won (`EXPIRATION_POLICY.md` §5 step 2).
  *
- * Deterministic tie-break rule:
- * - If storage no longer holds our exact `leaseTabId` / `revSeq` / `usedCount`, we lost.
- * - If a foreign `storage` event arrived during the settle window:
- *   - Any removal, corruption, revocation mismatch, `usedCount` mismatch, or differing
- *     `revSeq` causes us to abort fail-closed.
- *   - On an identical-`revSeq` collision, the lexically smaller `leaseTabId` deterministically
- *     loses (`foreign.leaseTabId >= currentTabId` => we lose). Because the other tab observes
- *     our `leaseTabId` in `observed`, at most ONE tab can ever win across all interleavings.
+ * Fail-closed verification rules (100% non-secure-context / I2P compatible; zero `navigator.locks`):
+ * - If storage no longer holds our exact `leaseTabId` / `revSeq` / `usedCount` / `revoked`, we lost.
+ * - If foreign `storage` events arrived during the watcher window:
+ *   - Strictly stale pre-baseline non-destructive events (already folded into our baseline read:
+ *     `!removed && !corrupted && record !== null && !record.revoked && revSeq <= baselineRevSeq &&
+ *     usedCount <= baselineUsedCount`) are ignored so delayed IPC cannot drop final-use plaintext
+ *     or double-burn counters.
+ *   - ANY remaining non-stale foreign event — including an identical-`revSeq` collision regardless
+ *     of lexical `leaseTabId` order — fails closed (`won: false`), guaranteeing at most 1 winner
+ *     even when a lexically larger tab stalls past the settle window.
  */
 export function evaluateCasVerification(input: CasVerificationInput): CasVerificationOutcome {
   const { written, observed, currentTabId, foreignEvents, maxExtractions, isDeviceBound } = input;
+  const baselineRevSeq = input.baselineRevSeq ?? -1;
+  const baselineUsedCount = input.baselineUsedCount ?? -1;
+
+  let hasNonStaleForeign = false;
+  let hasDestructiveOrExhaustedForeign = false;
+
+  for (const evt of foreignEvents) {
+    if (
+      !evt.removed &&
+      !evt.corrupted &&
+      evt.record !== null &&
+      !evt.record.revoked &&
+      evt.record.usedCount < maxExtractions &&
+      (!isDeviceBound || evt.record.deviceKeyHex !== undefined) &&
+      evt.record.revSeq <= baselineRevSeq &&
+      evt.record.usedCount <= baselineUsedCount
+    ) {
+      continue;
+    }
+    hasNonStaleForeign = true;
+    if (
+      evt.removed ||
+      evt.corrupted ||
+      evt.record === null ||
+      evt.record.revoked ||
+      evt.record.usedCount >= maxExtractions ||
+      (isDeviceBound && evt.record.deviceKeyHex === undefined)
+    ) {
+      hasDestructiveOrExhaustedForeign = true;
+    }
+  }
 
   const canRetry =
+    !hasDestructiveOrExhaustedForeign &&
     observed !== null &&
     !observed.revoked &&
     observed.usedCount < maxExtractions &&
@@ -1316,23 +1352,8 @@ export function evaluateCasVerification(input: CasVerificationInput): CasVerific
     return { won: false, canRetry };
   }
 
-  for (const evt of foreignEvents) {
-    if (evt.removed || evt.corrupted || evt.record === null) {
-      return { won: false, canRetry };
-    }
-    const foreign = evt.record;
-    if (
-      foreign.revSeq !== written.revSeq ||
-      foreign.usedCount !== written.usedCount ||
-      foreign.revoked !== written.revoked ||
-      foreign.leaseTabId.length === 0
-    ) {
-      return { won: false, canRetry };
-    }
-    // Identical revSeq collision: lexically smaller leaseTabId deterministically loses.
-    if (currentTabId <= foreign.leaseTabId) {
-      return { won: false, canRetry };
-    }
+  if (hasNonStaleForeign) {
+    return { won: false, canRetry };
   }
 
   return { won: true, canRetry: false };

@@ -2954,6 +2954,33 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
     }
   }
 
+  function wipeOpenDecryptedForPolicyEvent(title: string, message: string): void {
+    openUnlockSeq++;
+    openPassphraseAbort?.abort();
+    openPassphraseAbort = null;
+    openPassphraseProgress.reset();
+    openUnlocking = false;
+    clearOpenDecryptedState();
+    openResultContainer.appendChild(createNotice("warn", title, message));
+    updateOpenActionState();
+  }
+
+  function checkOpenEnvelopeNotExpired(opened: OpenedEnvelopeType): boolean {
+    const policy = opened.policy;
+    if (
+      policy &&
+      policy.expiresAtMs > 0 &&
+      session.policyManager.isPolicyExpiredNow(policy.expiresAtMs)
+    ) {
+      wipeOpenDecryptedForPolicyEvent(
+        "GhostPay Envelope Expired Locally",
+        "This envelope's authenticated expiration timestamp has now passed. Decrypted GhostPay details and export controls were immediately wiped from memory.",
+      );
+      return false;
+    }
+    return true;
+  }
+
   function renderOpenVerificationAndExport(
     opened: OpenedEnvelopeType,
     inspection: GhostPayInspection,
@@ -3021,6 +3048,7 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
     );
 
     exportBtn.addEventListener("click", () => {
+      if (!checkOpenEnvelopeNotExpired(opened)) return;
       void (async () => {
         const badgeLabel = GHOSTPAY_TRUST_BADGES[inspection.trustStatus].label;
         const confirmed = await showConfirmDialog({
@@ -3040,14 +3068,14 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
           cancelLabel: "Cancel",
           danger: isInvalidSig,
         });
-        if (confirmed && openInspection === inspection) {
-          triggerLocalDownload(
-            inspection.rawCanonicalBytes,
-            exportFilename,
-            "application/json",
-            session,
-          );
-        }
+        if (!confirmed || openInspection !== inspection || openOpenedEnvelope !== opened) return;
+        if (!checkOpenEnvelopeNotExpired(opened)) return;
+        triggerLocalDownload(
+          inspection.rawCanonicalBytes,
+          exportFilename,
+          "application/json",
+          session,
+        );
       })();
     });
 
@@ -3294,6 +3322,7 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
 
   async function handleOpenGhostPayPassphraseUnlock(passphrase: string): Promise<void> {
     if (!openOpenedEnvelope || isOpenBusy()) return;
+    if (!checkOpenEnvelopeNotExpired(openOpenedEnvelope)) return;
     const fileSeq = openFileSeq;
     const unlockSeq = ++openUnlockSeq;
     const gen = clearGeneration;
@@ -3344,7 +3373,7 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
         },
       });
 
-      if (!isCurrentJob()) {
+      if (!isCurrentJob() || openOpenedEnvelope === null) {
         if (res.ok) wipeBytes(res.value.rawCanonicalBytes);
         return;
       }
@@ -3357,6 +3386,11 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
         } else {
           openUnlockErrorBox.appendChild(createErrorNotice(res.error, onHelp));
         }
+        return;
+      }
+
+      if (!checkOpenEnvelopeNotExpired(openOpenedEnvelope)) {
+        wipeBytes(res.value.rawCanonicalBytes);
         return;
       }
 
@@ -3379,6 +3413,7 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
 
   applyPinBtn.addEventListener("click", () => {
     if (!openInspection || !openOpenedEnvelope || isOpenBusy()) return;
+    if (!checkOpenEnvelopeNotExpired(openOpenedEnvelope)) return;
     clearChildren(openUnlockErrorBox);
 
     const pinRaw = openPinnedSignerInput.value.trim();
@@ -3425,6 +3460,19 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
     session.policyManager.subscribe((event) => {
       const opened = openOpenedEnvelope;
       if (!opened || !opened.policy) return;
+
+      if (
+        event.kind === "hwm" &&
+        opened.policy.expiresAtMs > 0 &&
+        session.policyManager.isPolicyExpiredNow(opened.policy.expiresAtMs)
+      ) {
+        wipeOpenDecryptedForPolicyEvent(
+          "GhostPay Envelope Expired Locally",
+          "This envelope's authenticated expiration timestamp has now passed according to the local high-water clock. Decrypted GhostPay details were immediately wiped from memory.",
+        );
+        return;
+      }
+
       const activeId = opened.policy.policyIdHex;
       if (!isNonZeroPolicyIdHex(activeId)) return;
 
@@ -3437,15 +3485,10 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
           event.kind === "corrupted");
 
       if (affectsCleared || affectsActive) {
-        clearOpenDecryptedState();
-        openResultContainer.appendChild(
-          createNotice(
-            "warn",
-            "GhostPay Envelope Revoked or Local Key Deleted",
-            "This envelope's local policy was revoked or its local device key was deleted. Decrypted GhostPay details were immediately wiped from memory.",
-          ),
+        wipeOpenDecryptedForPolicyEvent(
+          "GhostPay Envelope Revoked or Local Key Deleted",
+          "This envelope's local policy was revoked or its local device key was deleted. Decrypted GhostPay details were immediately wiped from memory.",
         );
-        updateOpenActionState();
       }
     }),
   );

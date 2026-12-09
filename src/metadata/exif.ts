@@ -32,7 +32,9 @@ export const MAX_EXIF_WRITE_BYTES = 16_384;
 export const MAX_EXIF_IFDS = 4;
 export const MAX_EXIF_ENTRIES_PER_IFD = 128;
 export const MAX_METADATA_PREVIEW_CHARS = 256;
-export const MAX_EXIF_ASCII_TAG_BYTES = 1_024;
+export const MAX_EXIF_ASCII_TEXT_BYTES = 1_024;
+/** Raw encoded TIFF ASCII tag byte ceiling (1,024 ASCII payload bytes + 1 mandatory NUL terminator). */
+export const MAX_EXIF_ASCII_TAG_BYTES = MAX_EXIF_ASCII_TEXT_BYTES + 1;
 
 export const EXIF_APP1_PREFIX = Object.freeze([0x45, 0x78, 0x69, 0x66, 0x00, 0x00] as const); // "Exif\0\0"
 
@@ -232,7 +234,7 @@ function decodeExifAsciiBytes(slice: Uint8Array): string {
       break;
     }
   }
-  const trimmed = slice.subarray(0, end);
+  const trimmed = slice.subarray(0, Math.min(end, MAX_EXIF_ASCII_TEXT_BYTES));
   const utf8 = decodeUtf8Strict(trimmed);
   if (utf8 !== null) return utf8;
   let latin1 = "";
@@ -858,7 +860,7 @@ function validateExifAsciiString(value: string, label: string): Result<Uint8Arra
       `EXIF ${label} must contain printable ASCII characters only.`,
     );
   }
-  if (value.length + 1 > MAX_EXIF_ASCII_TAG_BYTES) {
+  if (value.length > MAX_EXIF_ASCII_TEXT_BYTES || value.length + 1 > MAX_EXIF_ASCII_TAG_BYTES) {
     return err(
       "RESOURCE_LIMIT",
       "EXIF_FIELD_TOO_LARGE",

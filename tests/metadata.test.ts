@@ -4,8 +4,12 @@ import {
   EXIF_TAG,
   MAX_CUSTOM_FIELD_VALUE_BYTES,
   MAX_CUSTOM_METADATA_FIELDS,
+  MAX_EXIF_ASCII_TAG_BYTES,
+  MAX_EXIF_ASCII_TEXT_BYTES,
   MAX_EXIF_PARSE_BYTES,
   MAX_EXIF_WRITE_BYTES,
+  MAX_PNG_ANCILLARY_EMIT_CHUNKS,
+  MAX_PNG_METADATA_FIELDS,
   MAX_PROFILE_PRESET_PIXELS,
   METADATA_PROFILES,
   METADATA_PROFILES_BY_ID,
@@ -568,6 +572,35 @@ describe("PNG metadata codec (src/metadata/png-meta.ts)", () => {
     expect(field?.value).toContain("exceeds 4096 B");
     expect(field?.rawValue).toBeUndefined();
   });
+
+  it("BT-03: flags provenance, attestation, signature, and watermark PNG text keywords as sensitive", () => {
+    const sensitiveKeywords = [
+      "C2PA",
+      "JUMBF",
+      "SynthID",
+      "Content-Authenticity",
+      "Content_Credential",
+      "Provenance",
+      "Attestation",
+      "Notary",
+      "Signature",
+      "Watermark",
+    ];
+    const chunks = sensitiveKeywords.map((kw) =>
+      chunk("tEXt", Uint8Array.from([...`${kw}\0test-value`.split("").map((c) => c.charCodeAt(0))])),
+    );
+    const png = makePng(4, 4, 8, 2, { before: chunks });
+    const res = extractPngMetadataFields(png);
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+
+    expect(res.value.hasSensitiveFields).toBe(true);
+    for (const kw of sensitiveKeywords) {
+      const f = res.value.fields.find((field) => field.key === `PNG:tEXt:${kw}`);
+      expect(f, `Expected PNG:tEXt:${kw} to be extracted`).toBeDefined();
+      expect(f?.sensitive, `Expected PNG:tEXt:${kw} to be marked sensitive`).toBe(true);
+    }
+  });
 });
 
 describe("Versioned Compatibility Profile Registry v2.0.0 (src/metadata/profiles.ts)", () => {
@@ -1000,5 +1033,413 @@ describe("Metadata Inspector, Scrubber & Anti-Fabrication Guards (src/metadata/i
     if (!parsed.ok) return;
     expect(parsed.value.xResolution).toBeUndefined();
     expect(parsed.value.fields.find((f) => f.key === "EXIF:XResolution")?.value).toBe("72/0");
+  });
+
+  it("RT-04: rejects Latin-1 diacritic/superscript obfuscation, expanded fabrication keywords across PNG/JPEG, and unifies PNG sensitive key detection", () => {
+    // 1. Latin-1 superscripts & diacritics obfuscating forbidden keywords caught by NFKD folding
+    for (const obfuscated of ["c²pa", "c2pà", "signáture", "sériàl", "cài_claim", "EXIF:c²pa"]) {
+      expect(isForbiddenFabricationKey(obfuscated)).toBe(true);
+      const res = validateCustomMetadataEntry({ key: obfuscated, value: "spoof" });
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.error.reason).toBe("FORBIDDEN_FABRICATION_FIELD");
+      }
+    }
+
+    // 2. Non-forbidden Latin-1 (>= 0x80) custom keywords rejected by strict 7-bit printable ASCII rule
+    for (const nonAsciiKey of ["Café", "Nöte", "tést²", "Résumé"]) {
+      const res = validateCustomMetadataEntry({ key: nonAsciiKey, value: "hello" });
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.error.reason).toBe("INVALID_METADATA_KEY");
+      }
+    }
+
+    // 3. Expanded substring & /^cai/i prefix denylist enforced across BOTH PNG and JPEG
+    const expandedForbidden = [
+      "SerialNo",
+      "DeviceOwner",
+      "LocationName",
+      "GeoTagInfo",
+      "DeviceIMEI",
+      "CaptureUUID",
+      "CaptureGUID",
+      "CAI_Claim",
+      "EXIF:CAI_Claim",
+      "ContentAuthenticity",
+      "SynthID",
+      "DigitalWatermark",
+      "NotaryStamp",
+      "IFD1Offset",
+      "Raw Profile Type exif",
+      "DateTimeOriginal",
+      "DateTimeDigitized",
+      "Author",
+      "Artist",
+      "Copyright",
+    ];
+    for (const key of expandedForbidden) {
+      expect(isForbiddenFabricationKey(key)).toBe(true);
+      for (const targetFormat of ["png", "jpeg"] as const) {
+        const plan = planMetadataExport([], {
+          mode: "profile-and-user",
+          profileId: "custom",
+          targetFormat,
+          outputWidth: 64,
+          outputHeight: 64,
+          userFields: [{ key, value: "spoofed" }],
+        });
+        expect(plan.ok, `expected ${key} on ${targetFormat} to be rejected`).toBe(false);
+        if (!plan.ok) {
+          expect(plan.error.reason).toBe("FORBIDDEN_FABRICATION_FIELD");
+        }
+      }
+    }
+
+    // 4. Legitimate user keys MUST still pass validation
+    for (const validKey of [
+      "Description",
+      "Comment",
+      "Software",
+      "Title",
+      "parameters",
+      "prompt",
+      "workflow",
+      "Make",
+      "Model",
+    ]) {
+      expect(isForbiddenFabricationKey(validKey)).toBe(false);
+      const res = validateCustomMetadataEntry({ key: validKey, value: "valid value" });
+      expect(res.ok, `expected ${validKey} to pass`).toBe(true);
+    }
+
+    // 5. Unified SENSITIVE_TEXT_KEY_RE in png-meta.ts flags all sensitive PNG tEXt keywords
+    const enc = new TextEncoder();
+    const sensitivePngKeywords = [
+      "Artist",
+      "Creator",
+      "Author",
+      "Copyright",
+      "Latitude",
+      "Longitude",
+      "Altitude",
+      "Coordinates",
+      "DeviceIMEI",
+      "CaptureUUID",
+      "RecordGUID",
+      "ImageUniqueID",
+      "DocumentID",
+      "InstanceID",
+      "DeviceID",
+      "MakerNote",
+      "DateTimeOriginal",
+      "DateTimeDigitized",
+      "SerialNo",
+      "DeviceOwner",
+      "GPSInfo",
+      "LocationName",
+      "GeoTag",
+    ];
+    const pngChunks = sensitivePngKeywords.map((k) => chunk("tEXt", enc.encode(`${k}\0secret`)));
+    const png = makePng(4, 4, 8, 2, { before: pngChunks });
+    const extracted = extractPngMetadataFields(png);
+    expect(extracted.ok).toBe(true);
+    if (!extracted.ok) return;
+    expect(extracted.value.hasSensitiveFields).toBe(true);
+    for (const k of sensitivePngKeywords) {
+      const f = extracted.value.fields.find((item) => item.key === `PNG:tEXt:${k}`);
+      expect(f, `missing extracted field for ${k}`).toBeDefined();
+      expect(f?.sensitive, `expected PNG:tEXt:${k} to be sensitive`).toBe(true);
+    }
+  });
+
+  it("RT-07 + BUG-01: normalizes CRLF in preserved PNG text and cleanly drops control/oversized/excess-chunk PNG text without aborting export", () => {
+    const enc = new TextEncoder();
+
+    // 1. Real PNG containing Windows CRLF (\r\n) and lone CR (\r) in tEXt:parameters and tEXt:Description
+    const crlfPng = makePng(8, 8, 8, 2, {
+      before: [
+        chunk("tEXt", enc.encode("parameters\0prompt line 1\r\nNegative prompt: blur\rSteps: 20")),
+        chunk("tEXt", enc.encode("Description\0Windows\r\nNote")),
+      ],
+    });
+    const crlfExtracted = extractPngMetadataFields(crlfPng);
+    expect(crlfExtracted.ok).toBe(true);
+    if (!crlfExtracted.ok) return;
+
+    for (const mode of ["preserve-safe", "preserve-genuine-raw"] as const) {
+      const plan = planMetadataExport(crlfExtracted.value.fields, {
+        mode,
+        targetFormat: "png",
+        outputWidth: 8,
+        outputHeight: 8,
+      });
+      expect(plan.ok).toBe(true);
+      if (!plan.ok) return;
+      const chunks = plan.value.pngAncillaryChunks ?? [];
+      expect(chunks.map((c) => c.type)).toEqual(["tEXt", "tEXt"]);
+      const repacked = makePng(
+        8,
+        8,
+        8,
+        2,
+        {
+          before: chunks.map((c) => {
+            const s = serializePngChunk(c);
+            if (!s.ok) throw new Error("serialize failed");
+            return s.value;
+          }),
+        },
+      );
+      const reparsed = extractPngMetadataFields(repacked);
+      expect(reparsed.ok).toBe(true);
+      if (!reparsed.ok) return;
+      const paramField = reparsed.value.fields.find((f) => f.key === "PNG:tEXt:parameters");
+      expect(paramField?.rawValue).toBe("prompt line 1\nNegative prompt: blur\nSteps: 20");
+    }
+
+    // 2. Forbidden C0/C1/BiDi controls and 5,000-byte UTF-8 iTXt (length < 4096 chars, bytes > 4096) cleanly dropped to status "removed"
+    const hostileFields: readonly MetadataField[] = [
+      {
+        key: "PNG:tEXt:Software",
+        category: "software",
+        sensitive: false,
+        value: "GoodApp",
+        rawValue: "GoodApp\r\n1.0",
+        container: "png-text",
+      },
+      {
+        key: "PNG:tEXt:Comment",
+        category: "descriptive",
+        sensitive: false,
+        value: "Bell and C1",
+        rawValue: "bad\u0007control\u0085bidi\u202Etext",
+        container: "png-text",
+      },
+      {
+        key: "PNG:iTXt:Description",
+        category: "descriptive",
+        sensitive: false,
+        value: "Japanese multi-byte",
+        // 1,700 x 3 UTF-8 bytes = 5,100 bytes (> 4,096 B), while JS string length is 1,700 (<= 4,096)!
+        rawValue: "日".repeat(1_700),
+        container: "png-itxt",
+      },
+    ];
+    for (const mode of ["preserve-safe", "preserve-genuine-raw"] as const) {
+      const plan = planMetadataExport(hostileFields, {
+        mode,
+        targetFormat: "png",
+        outputWidth: 32,
+        outputHeight: 32,
+      });
+      expect(plan.ok).toBe(true);
+      if (!plan.ok) return;
+      const diffByKey = new Map(plan.value.diff.map((d) => [d.key, d]));
+      expect(diffByKey.get("PNG:tEXt:Software")?.status).toBe("preserved");
+      expect(diffByKey.get("PNG:tEXt:Comment")?.status).toBe("removed");
+      expect(diffByKey.get("PNG:iTXt:Description")?.status).toBe("removed");
+      expect(plan.value.pngAncillaryChunks?.length).toBe(1);
+    }
+
+    // 3. 35-chunk PNG (plus sRGB/gAMA/pHYs/eXIf) enforces <= 32 total ancillary chunk cap without aborting
+    const manyChunks: Uint8Array[] = [
+      chunk("sRGB", [0]),
+      chunk("gAMA", be32(SRGB_GAMMA_INT)),
+      chunk("pHYs", [...be32(dpiToPixelsPerMeter(300)), ...be32(dpiToPixelsPerMeter(300)), 1]),
+    ];
+    for (let i = 0; i < 35; i++) {
+      manyChunks.push(chunk("tEXt", enc.encode(`Note${i}\0value-${i}`)));
+    }
+    const thirtyFivePng = makePng(8, 8, 8, 2, { before: manyChunks });
+    const ext35 = extractPngMetadataFields(thirtyFivePng);
+    expect(ext35.ok).toBe(true);
+    if (!ext35.ok) return;
+
+    const safePlan35 = planMetadataExport(ext35.value.fields, {
+      mode: "preserve-safe",
+      targetFormat: "png",
+      outputWidth: 8,
+      outputHeight: 8,
+    });
+    expect(safePlan35.ok).toBe(true);
+    if (!safePlan35.ok) return;
+    expect((safePlan35.value.pngAncillaryChunks ?? []).length).toBeLessThanOrEqual(
+      MAX_PNG_ANCILLARY_EMIT_CHUNKS,
+    );
+
+    const rawPlan35 = planMetadataExport(
+      [
+        ...ext35.value.fields,
+        { key: "EXIF:Make", category: "camera", sensitive: false, value: "Canon", rawValue: "Canon", container: "exif" },
+      ],
+      {
+        mode: "preserve-genuine-raw",
+        targetFormat: "png",
+        outputWidth: 8,
+        outputHeight: 8,
+      },
+    );
+    expect(rawPlan35.ok).toBe(true);
+    if (!rawPlan35.ok) return;
+    // 4 non-text chunks (sRGB, gAMA, pHYs, eXIf) + 28 text chunks = 32 max!
+    expect(rawPlan35.value.pngAncillaryChunks?.length).toBe(MAX_PNG_ANCILLARY_EMIT_CHUNKS);
+    const removedNotes = rawPlan35.value.diff.filter(
+      (d) => d.key.startsWith("PNG:tEXt:Note") && d.status === "removed",
+    );
+    const preservedNotes = rawPlan35.value.diff.filter(
+      (d) => d.key.startsWith("PNG:tEXt:Note") && d.status === "preserved",
+    );
+    expect(preservedNotes.length).toBe(28);
+    expect(removedNotes.length).toBe(7);
+    expect(
+      rawPlan35.value.outputFields.filter((f) => f.key.startsWith("PNG:tEXt:Note")).length,
+    ).toBe(28);
+  });
+
+  it("BUG-03: round-trips exact 1,024-byte ASCII EXIF values cleanly across validator, planner, buildExifTiff, and parseExifTiff", () => {
+    expect(MAX_EXIF_ASCII_TEXT_BYTES).toBe(1_024);
+    expect(MAX_EXIF_ASCII_TAG_BYTES).toBe(1_025);
+
+    const exact1024 = "A".repeat(1_024);
+    const over1025 = "A".repeat(1_025);
+
+    expect(validateCustomMetadataEntry({ key: "ImageDescription", value: exact1024 }).ok).toBe(true);
+    expect(validateCustomMetadataEntry({ key: "ImageDescription", value: over1025 }).ok).toBe(false);
+
+    const built1024 = buildExifTiff(
+      { imageDescription: exact1024 },
+      { outputWidth: 64, outputHeight: 64 },
+    );
+    expect(built1024.ok).toBe(true);
+    if (!built1024.ok) return;
+
+    const parsed1024 = parseExifTiff(built1024.value);
+    expect(parsed1024.ok).toBe(true);
+    if (!parsed1024.ok) return;
+    const descField = parsed1024.value.fields.find((f) => f.key === "EXIF:ImageDescription");
+    expect(descField?.rawValue).toBe(exact1024);
+    expect(descField?.rawValue?.length).toBe(1_024);
+
+    // End-to-end through planMetadataExport for JPEG profile-and-user
+    const plan = planMetadataExport([], {
+      mode: "profile-and-user",
+      profileId: "custom",
+      targetFormat: "jpeg",
+      outputWidth: 64,
+      outputHeight: 64,
+      userFields: [{ key: "ImageDescription", value: exact1024 }],
+    });
+    expect(plan.ok).toBe(true);
+    if (!plan.ok) return;
+    expect(plan.value.exifApp1Bytes).toBeDefined();
+    const reparsedPlan = parseExifTiff(plan.value.exifApp1Bytes!);
+    expect(reparsedPlan.ok).toBe(true);
+    if (reparsedPlan.ok) {
+      expect(reparsedPlan.value.fields.find((f) => f.key === "EXIF:ImageDescription")?.rawValue).toBe(exact1024);
+    }
+
+    // 1,025-byte payload is rejected by buildExifTiff
+    const built1025 = buildExifTiff(
+      { imageDescription: over1025 },
+      { outputWidth: 64, outputHeight: 64 },
+    );
+    expect(built1025.ok).toBe(false);
+    if (!built1025.ok) expect(built1025.error.reason).toBe("EXIF_FIELD_TOO_LARGE");
+
+    // Unterminated raw TIFF > 1024 bytes still caps decoded rawValue to 1,024 chars
+    const unterminated = new Uint8Array(1_030).fill(0x42); // 'B' with no NUL
+    const rawTiff = buildSyntheticTiff({
+      le: true,
+      ifd0: [{ tag: EXIF_TAG.IMAGE_DESCRIPTION, type: 2, count: unterminated.length, externalBytes: unterminated }],
+    });
+    const parsedUnterm = parseExifTiff(rawTiff);
+    expect(parsedUnterm.ok).toBe(true);
+    if (parsedUnterm.ok) {
+      expect(parsedUnterm.value.fields.find((f) => f.key === "EXIF:ImageDescription")?.rawValue?.length).toBe(1_024);
+    }
+  });
+
+  it("BUG-08: emits EXIF:ColorSpace (not PNG:sRGB) in outputFields when preserving Uncalibrated ColorSpace to PNG", () => {
+    const uncalFields: readonly MetadataField[] = [
+      {
+        key: "EXIF:ColorSpace",
+        category: "color",
+        sensitive: false,
+        value: "Uncalibrated",
+        rawValue: "Uncalibrated",
+        container: "exif",
+      },
+    ];
+    const uncalPlan = planMetadataExport(uncalFields, {
+      mode: "preserve-safe",
+      targetFormat: "png",
+      outputWidth: 64,
+      outputHeight: 64,
+    });
+    expect(uncalPlan.ok).toBe(true);
+    if (!uncalPlan.ok) return;
+
+    // Must NOT claim PNG:sRGB in outputFields or emit an sRGB chunk
+    expect(uncalPlan.value.outputFields.some((f) => f.key === "PNG:sRGB")).toBe(false);
+    const outColor = uncalPlan.value.outputFields.find((f) => f.key === "EXIF:ColorSpace");
+    expect(outColor).toBeDefined();
+    expect(outColor?.value).toBe("Uncalibrated");
+    expect(outColor?.container).toBe("exif");
+
+    const emittedTypes = (uncalPlan.value.pngAncillaryChunks ?? []).map((c) => c.type);
+    expect(emittedTypes).not.toContain("sRGB");
+    expect(emittedTypes).toContain("eXIf");
+    const parsedEmitted = parseExifTiff(uncalPlan.value.exifTiffBytes!);
+    expect(parsedEmitted.ok).toBe(true);
+    if (parsedEmitted.ok) {
+      expect(parsedEmitted.value.colorSpace).toBe("Uncalibrated");
+    }
+
+    // Contrast: sRGB source DOES emit PNG:sRGB in outputFields and actual sRGB chunk
+    const srgbPlan = planMetadataExport(
+      [{ key: "EXIF:ColorSpace", category: "color", sensitive: false, value: "sRGB", rawValue: "sRGB", container: "exif" }],
+      { mode: "preserve-safe", targetFormat: "png", outputWidth: 64, outputHeight: 64 },
+    );
+    expect(srgbPlan.ok).toBe(true);
+    if (!srgbPlan.ok) return;
+    expect(srgbPlan.value.outputFields.some((f) => f.key === "PNG:sRGB" && f.container === "png-srgb")).toBe(true);
+    expect((srgbPlan.value.pngAncillaryChunks ?? []).map((c) => c.type)).toContain("sRGB");
+  });
+
+  it("RT-13 (PNG): tracks hasSensitiveFields and truncatedFieldCount accurately past 64 PNG ancillary chunks", () => {
+    const enc = new TextEncoder();
+    const chunks65: Uint8Array[] = [];
+    for (let i = 0; i < MAX_PNG_METADATA_FIELDS; i++) {
+      chunks65.push(chunk("tEXt", enc.encode(`Note${i}\0benign-${i}`)));
+    }
+    // 65th field (past 64-field display limit) is sensitive!
+    chunks65.push(chunk("tEXt", enc.encode("Author\0Hidden Secret Author")));
+    chunks65.push(chunk("tEXt", enc.encode("GPSLocation\x0037.7749,-122.4194")));
+
+    const png = makePng(4, 4, 8, 2, { before: chunks65 });
+    const res = extractPngMetadataFields(png);
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+
+    expect(res.value.truncatedFieldCount).toBe(2);
+    expect(res.value.hasSensitiveFields).toBe(true);
+    const truncSummary = res.value.fields.find((f) => f.key === "PNG:TruncatedMetadata");
+    expect(truncSummary).toBeDefined();
+    expect(truncSummary?.sensitive).toBe(true);
+    expect(truncSummary?.value).toContain("2 additional");
+    expect(truncSummary?.value).toContain("sensitive");
+
+    // 66 strictly benign chunks: truncatedFieldCount === 2, hasSensitiveFields === false
+    const benignChunks66 = Array.from({ length: MAX_PNG_METADATA_FIELDS + 2 }, (_, i) =>
+      chunk("tEXt", enc.encode(`Note${i}\0ok-${i}`)),
+    );
+    const benignPng = makePng(4, 4, 8, 2, { before: benignChunks66 });
+    const benignRes = extractPngMetadataFields(benignPng);
+    expect(benignRes.ok).toBe(true);
+    if (!benignRes.ok) return;
+    expect(benignRes.value.truncatedFieldCount).toBe(2);
+    expect(benignRes.value.hasSensitiveFields).toBe(false);
+    expect(benignRes.value.fields.find((f) => f.key === "PNG:TruncatedMetadata")?.sensitive).toBe(false);
   });
 });

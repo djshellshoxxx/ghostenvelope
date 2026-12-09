@@ -914,7 +914,7 @@ describe("GhostEnvelope GENV v2 Ephemeral Deniable Envelopes", () => {
               message: "Device key deleted.",
             };
           }
-          return { ok: true, deviceKey: k };
+          return { ok: true, deviceKey: new Uint8Array(k) };
         },
         claimPolicy: (policy) => {
           claimCalls++;
@@ -1136,7 +1136,7 @@ describe("GhostEnvelope GENV v2 Ephemeral Deniable Envelopes", () => {
         undefined,
         {
           policyHooks: {
-            resolveDeviceKey: () => ({ ok: true, deviceKey: reg.deviceKey }),
+            resolveDeviceKey: () => ({ ok: true, deviceKey: new Uint8Array(reg.deviceKey) }),
             claimPolicy: () => ({
               ok: false,
               code: "ENVELOPE_EXPIRED",
@@ -1159,7 +1159,7 @@ describe("GhostEnvelope GENV v2 Ephemeral Deniable Envelopes", () => {
         undefined,
         {
           policyHooks: {
-            resolveDeviceKey: () => ({ ok: true, deviceKey: reg.deviceKey }),
+            resolveDeviceKey: () => ({ ok: true, deviceKey: new Uint8Array(reg.deviceKey) }),
             claimPolicy: () => {
               throw new Error("QuotaExceededError");
             },
@@ -1168,6 +1168,80 @@ describe("GhostEnvelope GENV v2 Ephemeral Deniable Envelopes", () => {
       );
       expect(threwClaim.ok).toBe(false);
       if (!threwClaim.ok) expect(threwClaim.error.code).toBe("STORAGE_UNAVAILABLE");
+    });
+
+    it("RT-10: openDeniableEnvelope wipes returned lookup.deviceKey bytes in finally on success, keyCommit failure, and malformed key", async () => {
+      const kp = generateKeyPair();
+      const sealed = await sealDeniableEnvelope({
+        primary: {
+          kind: "note",
+          payload: enc.encode("RT-10 device key zeroization payload"),
+          filename: "rt10.txt",
+          mimeType: "text/plain",
+          x25519PublicKeys: [kp.publicKey],
+          policy: { isDeviceBound: true },
+        },
+      });
+      expect(sealed.ok).toBe(true);
+      if (!sealed.ok) return;
+      const reg = sealed.value.deviceKeyRegistrations[0]!;
+      expect(reg.deviceKey.some((b) => b !== 0)).toBe(true);
+
+      // 1. Happy path: returned lookup.deviceKey MUST be wiped to all zeros in finally!
+      const goodDwkCopy = new Uint8Array(reg.deviceKey);
+      const okRes = await openEnvelope(
+        sealed.value.bytes,
+        { type: "x25519", privateKey: kp.privateKey },
+        undefined,
+        {
+          policyHooks: {
+            resolveDeviceKey: () => ({ ok: true, deviceKey: goodDwkCopy }),
+          },
+        },
+      );
+      expect(okRes.ok).toBe(true);
+      if (okRes.ok) {
+        expect(dec.decode(okRes.value.payload)).toBe("RT-10 device key zeroization payload");
+      }
+      expect(goodDwkCopy.every((b) => b === 0)).toBe(true);
+
+      // 2. keyCommit failure with wrong 32-byte DWK -> returned lookup.deviceKey MUST be wiped in finally!
+      const wrongDwkCopy = new Uint8Array(reg.deviceKey);
+      wrongDwkCopy[0] = wrongDwkCopy[0]! ^ 0xff;
+      const badCommitRes = await openEnvelope(
+        sealed.value.bytes,
+        { type: "x25519", privateKey: kp.privateKey },
+        undefined,
+        {
+          policyHooks: {
+            resolveDeviceKey: () => ({ ok: true, deviceKey: wrongDwkCopy }),
+          },
+        },
+      );
+      expect(badCommitRes.ok).toBe(false);
+      if (!badCommitRes.ok) {
+        expect(badCommitRes.error.code).toBe("AUTHENTICATION_FAILED");
+      }
+      expect(wrongDwkCopy.every((b) => b === 0)).toBe(true);
+
+      // 3. Malformed-length DWK -> fails closed POLICY_RECORD_CORRUPTED & STILL wiped in finally!
+      const malformedDwk = new Uint8Array(16).fill(0x5c);
+      const malformedRes = await openEnvelope(
+        sealed.value.bytes,
+        { type: "x25519", privateKey: kp.privateKey },
+        undefined,
+        {
+          policyHooks: {
+            resolveDeviceKey: () => ({ ok: true, deviceKey: malformedDwk }),
+          },
+        },
+      );
+      expect(malformedRes.ok).toBe(false);
+      if (!malformedRes.ok) {
+        expect(malformedRes.error.code).toBe("STORAGE_UNAVAILABLE");
+        expect(malformedRes.error.reason).toBe("POLICY_RECORD_CORRUPTED");
+      }
+      expect(malformedDwk.every((b) => b === 0)).toBe(true);
     });
   });
 

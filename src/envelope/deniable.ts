@@ -1569,8 +1569,16 @@ export async function sealDeniableEnvelope(
  *   matches, or if `> 1` HPKE slot yields distinct slot secrets.
  * - Mandatory CMT-4 `keyCommit[c]` verification for BOTH portable and device-bound slots.
  * - Invokes `hooks.claimPolicy(policy)` (or local wall-clock check) BEFORE returning
- *   plaintext; wipes decrypted buffers in `finally` on any error.
+ *   plaintext; wipes decrypted buffers and any resolved local DWK in `finally` on any error
+ *   or completion.
  * - NEVER exposes `compartmentIndex` or `"decoy"`/`"real"` labels on `OpenedEnvelope`.
+ *
+ * Note for direct library callers: when invoked directly without
+ * `policyHooks.claimPolicy`, `openDeniableEnvelope` remains strictly storage-free —
+ * it enforces wall-clock `expiresAtMs`, but does NOT persist or decrement local
+ * `maxExtractions` counters (or consult local revocation tombstones). Callers that
+ * enforce local extraction limits MUST supply `policyHooks` from
+ * `LocalPolicyManager.createEnvelopePolicyHooks()`.
  */
 export async function openDeniableEnvelope(
   bytes: Uint8Array,
@@ -1608,6 +1616,7 @@ export async function openDeniableEnvelope(
   const hooks = policyHooks ?? options?.policyHooks;
 
   let matchedSecret48: Uint8Array | undefined;
+  let resolvedDeviceKey: Uint8Array | undefined;
   let fk: Uint8Array | undefined;
   let payloadKey: Uint8Array | undefined;
   let noncePrefix: Uint8Array | undefined;
@@ -1775,6 +1784,9 @@ export async function openDeniableEnvelope(
       if (!lookup.ok) {
         return err(lookup.code, lookup.reason, lookup.message);
       }
+      if (isUint8Array(lookup.deviceKey) && !isSharedBuffer(lookup.deviceKey)) {
+        resolvedDeviceKey = lookup.deviceKey;
+      }
       if (
         !isUint8Array(lookup.deviceKey) ||
         isSharedBuffer(lookup.deviceKey) ||
@@ -1921,7 +1933,15 @@ export async function openDeniableEnvelope(
     releasePlaintext = true;
     return ok(opened);
   } finally {
-    wipeBytes(passwordUtf8, matchedSecret48, fk, payloadKey, noncePrefix, decryptedStream);
+    wipeBytes(
+      passwordUtf8,
+      matchedSecret48,
+      resolvedDeviceKey,
+      fk,
+      payloadKey,
+      noncePrefix,
+      decryptedStream,
+    );
     if (!releasePlaintext) {
       wipeBytes(ownedPayload);
       if (ownedArchiveEntries !== undefined) {

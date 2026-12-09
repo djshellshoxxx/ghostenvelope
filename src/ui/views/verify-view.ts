@@ -257,6 +257,7 @@ export function renderVerifyView(session: AppSession): HTMLElement {
   let parsedKeyPair: KeyPair | null = null;
   let parsedPublicKey: ParsedPublicKey | null = null;
   let verifyMethod: VerifyMethod = "password";
+  let verifyConfirmOpen = false;
 
   const wipeLoadedBuffers = (): void => {
     if (envelopeBytes) {
@@ -575,6 +576,11 @@ export function renderVerifyView(session: AppSession): HTMLElement {
       { class: "small muted" },
       "Verify key commitment and every AEAD chunk through isFinal = 1 inside the Web Worker. Plaintext is immediately wiped in memory and NEVER displayed or written to disk.",
     ),
+    createNotice(
+      "warn",
+      "GENV v2 Verification Counts Toward Local Extraction Limits",
+      "Full authenticated verification decrypts and verifies the envelope locally before immediately wiping plaintext. For GENV v2 envelopes with extraction limits, verification counts as a local extraction and will consume a single-use envelope (and permanently delete a 1-use local Device Wrapping Key) without showing plaintext.",
+    ),
     verifyCarrierKeyedSection,
     el("div", { class: "row" }, verifyPwRadioLabel, verifyKeyRadioLabel),
     verifyPwPanel,
@@ -797,7 +803,25 @@ export function renderVerifyView(session: AppSession): HTMLElement {
   const renderManagedPolicies = (): void => {
     clearChildren(policyListWrap);
     const policies: readonly ManagedPolicySummary[] = session.policyManager.listManagedPolicies();
-    wipeAllPoliciesBtn.disabled = policies.length === 0;
+    const health = session.policyManager.inspectStorageHealth();
+    wipeAllPoliciesBtn.disabled = policies.length === 0 && health.totalPrefixedKeys === 0;
+
+    if (health.corruptedRecordCount > 0 || health.corruptedHwm) {
+      const issues: string[] = [];
+      if (health.corruptedRecordCount > 0) {
+        issues.push(`${health.corruptedRecordCount} corrupted policy record(s)`);
+      }
+      if (health.corruptedHwm) {
+        issues.push("a corrupted high-water clock record");
+      }
+      policyListWrap.appendChild(
+        createNotice(
+          "error",
+          "Corrupted Local Policy Storage Detected — Recovery Action Required",
+          `Detected ${issues.join(" and ")} in this browser profile (${health.totalPrefixedKeys} total prefixed key(s)). Affected envelopes fail closed until corrupted state is cleared. Click "Wipe All Local Policy & Keys" below to recover (warning: wiping permanently removes any retained local device keys).`,
+        ),
+      );
+    }
 
     if (policies.length === 0) {
       policyListWrap.appendChild(
@@ -810,9 +834,9 @@ export function renderVerifyView(session: AppSession): HTMLElement {
       return;
     }
 
-    const nowMs = Date.now();
     for (const item of policies) {
-      const isExpired = item.expiresAtMs > 0 && nowMs >= item.expiresAtMs;
+      const isExpired =
+        item.expiresAtMs > 0 && session.policyManager.isPolicyExpiredNow(item.expiresAtMs);
       const isExhausted = item.maxCount > 0 && item.usedCount >= item.maxCount;
 
       const stateBadge = item.revoked
@@ -1718,9 +1742,31 @@ export function renderVerifyView(session: AppSession): HTMLElement {
     syncVerifyMethodAvailability();
   };
 
+  const confirmV2Verification = (): Promise<boolean> =>
+    showConfirmDialog({
+      title: "Confirm GENV v2 Authenticated Verification",
+      message:
+        "Full authenticated verification of a GENV v2 envelope counts toward local extraction limits and will consume a single-use envelope without showing plaintext.",
+      details: [
+        "Authenticated verification decrypts the envelope locally before immediately wiping plaintext, so it counts as 1 local extraction.",
+        "If this envelope is single-use (or on its final allowed extraction), verifying it here will exhaust the limit and permanently delete a 1-use local Device Wrapping Key.",
+        "Plaintext is NEVER displayed or exported by this tool. Use the Open view instead if you need to read or save the decrypted content.",
+      ],
+      confirmLabel: "Verify Anyway (Counts as Extraction)",
+      cancelLabel: "Cancel",
+      danger: true,
+    });
+
   // Authenticated Integrity Verification (No Export) handler
   runVerifyBtn.addEventListener("click", () => {
-    if (loadedKind === "none" || verifyProgress.isRunning() || inspectProgress.isRunning()) return;
+    if (
+      loadedKind === "none" ||
+      verifyConfirmOpen ||
+      verifyProgress.isRunning() ||
+      inspectProgress.isRunning()
+    ) {
+      return;
+    }
     clearChildren(verifyResultArea);
 
     const needsKeyedExtract =
@@ -1768,16 +1814,38 @@ export function renderVerifyView(session: AppSession): HTMLElement {
     const seq = ++jobSeq;
     const currentCarrier = carrierBytes;
     const currentEnv = envelopeBytes;
+    const isKnownV2 =
+      !needsKeyedExtract &&
+      (envelopeInspection?.version === 2 ||
+        (currentEnv !== null && currentEnv.byteLength >= 5 && currentEnv[4] === 2));
+
     runVerifyBtn.disabled = true;
-    const signal = verifyProgress.start(
-      needsKeyedExtract
-        ? "Extracting keyed carrier in worker..."
-        : "Verifying cryptographic authenticity in worker...",
-    );
 
     void (async () => {
       let tempExtractedBytes: Uint8Array | null = null;
       try {
+        if (isKnownV2) {
+          verifyConfirmOpen = true;
+          let confirmed = false;
+          try {
+            confirmed = await confirmV2Verification();
+          } finally {
+            verifyConfirmOpen = false;
+          }
+          if (!confirmed || seq !== jobSeq) {
+            if (seq === jobSeq) {
+              runVerifyBtn.disabled = false;
+            }
+            return;
+          }
+        }
+
+        let signal = verifyProgress.start(
+          needsKeyedExtract
+            ? "Extracting keyed carrier in worker..."
+            : "Verifying cryptographic authenticity in worker...",
+        );
+
         let targetEnv: Uint8Array | null = currentEnv;
         let usedPlacement: Pick<CarrierExtractResult, "format" | "bitsPerUnit" | "placementMode"> | null =
           extractedMeta;
@@ -1820,6 +1888,24 @@ export function renderVerifyView(session: AppSession): HTMLElement {
             bitsPerUnit: extRes.value.bitsPerUnit,
             placementMode: extRes.value.placementMode,
           };
+
+          if (tempExtractedBytes.byteLength >= 5 && tempExtractedBytes[4] === 2) {
+            verifyProgress.finish();
+            verifyConfirmOpen = true;
+            let confirmed = false;
+            try {
+              confirmed = await confirmV2Verification();
+            } finally {
+              verifyConfirmOpen = false;
+            }
+            if (!confirmed || seq !== jobSeq) {
+              if (seq === jobSeq) {
+                runVerifyBtn.disabled = false;
+              }
+              return;
+            }
+            signal = verifyProgress.start("Authenticating key commitment and all chunks...");
+          }
         }
 
         if (!targetEnv) {
@@ -1963,6 +2049,7 @@ export function renderVerifyView(session: AppSession): HTMLElement {
   session.trackViewUnsubscribe(
     session.onClear(() => {
       jobSeq++;
+      verifyConfirmOpen = false;
       inspectProgress.reset();
       verifyProgress.reset();
 

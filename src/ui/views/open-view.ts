@@ -239,6 +239,7 @@ export function renderOpenView(session: AppSession, options: OpenViewOptions = {
   let currentOpened: OpenedEnvelope | null = null;
   let currentGhostPayRaw: Uint8Array | null = null;
   let unlockMethod: UnlockMethod = "password";
+  let handlingOwnPolicyAction = false;
 
   const abortBackgroundJobs = (): void => {
     if (activeBackgroundAbort) {
@@ -826,7 +827,7 @@ export function renderOpenView(session: AppSession, options: OpenViewOptions = {
 
   const checkNotExpiredBeforeDownload = (opened: OpenedEnvelope): boolean => {
     const policy = opened.policy;
-    if (policy && policy.expiresAtMs > 0 && Date.now() >= policy.expiresAtMs) {
+    if (policy && policy.expiresAtMs > 0 && session.policyManager.isPolicyExpiredNow(policy.expiresAtMs)) {
       wipeUnlockedOutputForPolicyNotice(
         "Envelope Expired Locally",
         "This envelope's authenticated expiration timestamp has now passed. Decrypted plaintext and export controls were immediately wiped from memory.",
@@ -1024,7 +1025,13 @@ export function renderOpenView(session: AppSession, options: OpenViewOptions = {
         }).then((confirmed) => {
           if (!confirmed || expectedSeq !== jobSeq || currentOpened !== opened) return;
           clearChildren(policyActionFeedback);
-          const res = session.policyManager.revokePolicy(policy.policyIdHex);
+          let res: ReturnType<typeof session.policyManager.revokePolicy>;
+          handlingOwnPolicyAction = true;
+          try {
+            res = session.policyManager.revokePolicy(policy.policyIdHex);
+          } finally {
+            handlingOwnPolicyAction = false;
+          }
           if (!res.ok) {
             policyActionFeedback.appendChild(createErrorNotice(res.error, onHelp));
             return;
@@ -1067,7 +1074,13 @@ export function renderOpenView(session: AppSession, options: OpenViewOptions = {
           }).then((confirmed) => {
             if (!confirmed || expectedSeq !== jobSeq || currentOpened !== opened) return;
             clearChildren(policyActionFeedback);
-            const res = session.policyManager.deleteDeviceKey(policy.policyIdHex);
+            let res: ReturnType<typeof session.policyManager.deleteDeviceKey>;
+            handlingOwnPolicyAction = true;
+            try {
+              res = session.policyManager.deleteDeviceKey(policy.policyIdHex);
+            } finally {
+              handlingOwnPolicyAction = false;
+            }
             if (!res.ok) {
               policyActionFeedback.appendChild(createErrorNotice(res.error, onHelp));
               return;
@@ -2312,8 +2325,22 @@ export function renderOpenView(session: AppSession, options: OpenViewOptions = {
   // =========================================================================
   session.trackViewUnsubscribe(
     session.policyManager.subscribe((event) => {
+      if (handlingOwnPolicyAction) return;
       const opened = currentOpened;
       if (!opened || !opened.policy) return;
+
+      if (
+        event.kind === "hwm" &&
+        opened.policy.expiresAtMs > 0 &&
+        session.policyManager.isPolicyExpiredNow(opened.policy.expiresAtMs)
+      ) {
+        wipeUnlockedOutputForPolicyNotice(
+          "Envelope Expired Locally",
+          "This envelope's authenticated expiration timestamp has now passed according to the local high-water clock. Decrypted plaintext and export controls were immediately wiped from memory.",
+        );
+        return;
+      }
+
       const activePolicyId = opened.policy.policyIdHex;
       if (!isNonZeroPolicyIdHex(activePolicyId)) return;
 
@@ -2341,6 +2368,7 @@ export function renderOpenView(session: AppSession, options: OpenViewOptions = {
   session.trackViewUnsubscribe(
     session.onClear(() => {
       jobSeq++;
+      handlingOwnPolicyAction = false;
       abortBackgroundJobs();
       importProgress.reset();
       decryptProgress.reset();

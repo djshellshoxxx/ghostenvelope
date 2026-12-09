@@ -45,7 +45,14 @@ export class AppSession {
           wipeBytes(buf);
         }
       };
-      window.addEventListener("pagehide", wipeVolatile);
+      window.addEventListener("pagehide", () => {
+        this.clearSession();
+      });
+      window.addEventListener("pageshow", (ev) => {
+        if (ev.persisted) {
+          this.clearSession();
+        }
+      });
       window.addEventListener("beforeunload", wipeVolatile);
     }
   }

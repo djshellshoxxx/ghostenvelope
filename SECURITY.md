@@ -45,6 +45,9 @@
    ```
 4. Open `http://127.0.0.1:8080/` (full app) or `http://127.0.0.1:8080/extract.html` (standalone extractor).
 
+> [!TIP]
+> **Self-Hosted & I2P Reverse-Proxy Framing Headers:** Because static `<meta http-equiv="Content-Security-Policy">` cannot enforce `frame-ancestors` per W3C CSP3 (and GitHub Pages does not allow custom HTTP response headers), GhostEnvelope enforces a fail-closed JavaScript top-frame clickjacking guard on both `index.html` and `extract.html`. Operators self-hosting GhostEnvelope (including behind an I2P eepsite reverse proxy) should additionally configure HTTP response headers `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY`.
+
 ---
 
 ## Reporting a Vulnerability

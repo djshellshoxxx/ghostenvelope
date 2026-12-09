@@ -752,6 +752,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
 
   // --- Mutable view-scoped state (ephemeral, zero persistence) ---
   let clearGeneration = 0;
+  let createJobSeq = 0;
   let payloadReadGen = 0;
   let decoyReadGen = 0;
   let carrierGen = 0;
@@ -772,11 +773,12 @@ export function renderCreateView(session: AppSession): HTMLElement {
   let archiveFiles: LoadedFile[] = [];
   let noteText = "";
 
-  // Deniable Decoy state (GENV v2)
+  // Deniable Decoy & V2 Bucket state (GENV v2)
   let decoyEnabled = false;
   let decoyPayloadMode: DecoyPayloadMode = "note";
   let decoyNoteText = "";
   let decoyFile: LoadedFile | null = null;
+  let minSlotCapacityBytes: number | undefined = undefined;
 
   // Multi-carrier & image customization state
   let carrierBytes: Uint8Array | null = null;
@@ -1093,6 +1095,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
       const maxUnpadded = Math.max(
         payloadEst.unpaddedInnerBytes,
         decoyEnabled ? decoyEst.unpaddedInnerBytes : 0,
+        minSlotCapacityBytes ?? 0,
       );
       const slotCapacityBytes = computeV2BucketSize(maxUnpadded);
       const hpkeSlots =
@@ -2415,6 +2418,35 @@ export function renderCreateView(session: AppSession): HTMLElement {
     decoyPolicyDetails,
   );
 
+  const minBucketSelect = el(
+    "select",
+    { id: "create-min-bucket", class: "select" },
+    el("option", { value: "0", selected: true }, "Auto"),
+    el("option", { value: "4096" }, "4 KiB (4096)"),
+    el("option", { value: "16384" }, "16 KiB (16384)"),
+    el("option", { value: "65536" }, "64 KiB (65536)"),
+    el("option", { value: "262144" }, "256 KiB (262144)"),
+    el("option", { value: "1048576" }, "1 MiB (1048576)"),
+  );
+
+  const minBucketFieldWrap = el(
+    "div",
+    { class: "field" },
+    el("label", { for: "create-min-bucket" }, "Minimum Compartment Bucket Size"),
+    minBucketSelect,
+    el(
+      "div",
+      { class: "small muted" },
+      "Optional floor applied to both compartments in single-message (World 0) and decoy (World 1) GENV v2 envelopes so wire bucket sizes match.",
+    ),
+  );
+
+  const deniabilityWarningsWrap = el("div", {
+    class: "stack",
+    role: "status",
+    "aria-live": "polite",
+  });
+
   const decoySection = el(
     "div",
     { class: "card stack" },
@@ -2425,6 +2457,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
       createBadge("info", "2-Compartment Fixed Size"),
     ),
     decoyHonestNotice,
+    minBucketFieldWrap,
     el(
       "label",
       { class: "checkbox-row", for: "create-decoy-enabled" },
@@ -2432,6 +2465,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
       "Include an independent decoy message or file with a separate password",
     ),
     decoyBodyWrap,
+    deniabilityWarningsWrap,
   );
 
   // --- GENV v2 Offline Expiration & Key-Binding Controls ---
@@ -3353,6 +3387,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
     clearChildren(payloadFeedbackWrap);
     clearChildren(pwValidationWrap);
     clearChildren(decoyValidationWrap);
+    clearChildren(deniabilityWarningsWrap);
     clearChildren(decoyDeviceBoundCaveatWrap);
     clearChildren(transformStatusWrap);
 
@@ -3547,6 +3582,28 @@ export function renderCreateView(session: AppSession): HTMLElement {
         const decoyPolicyRes = decoyPolicyControl.buildConfig();
         if (!decoyPolicyRes.ok) {
           blockers.push(`Decoy policy: ${decoyPolicyRes.error.message}`);
+        }
+
+        const primaryBucket = computeV2BucketSize(payloadEst.unpaddedInnerBytes);
+        const decoyBucket = computeV2BucketSize(decoyEst.unpaddedInnerBytes);
+        if (primaryBucket > decoyBucket) {
+          deniabilityWarningsWrap.appendChild(
+            createNotice(
+              "warn",
+              "Compartment Bucket Size Discrepancy Warning",
+              `Your primary payload requires a ${formatBytes(primaryBucket)} bucket, while the decoy payload only requires ${formatBytes(decoyBucket)}. Revealing a much smaller decoy inside a ${formatBytes(primaryBucket)} compartment bucket can expose a hidden compartment. Provide a larger decoy payload or consistently select a matching Minimum Compartment Bucket Size (${formatBytes(primaryBucket)}) on single-message envelopes too.`,
+            ),
+          );
+        }
+
+        if (protectionMode !== "password") {
+          deniabilityWarningsWrap.appendChild(
+            createNotice(
+              "warn",
+              "Deniability Distinguishing Warning (Cleartext HPKE Slot Count)",
+              "Primary recipient X25519 keys emit cleartext hpkeSlotsPerCompartment > 0 in the outer header, whereas this decoy compartment is password-only. An observer can distinguish a primary-HPKE + password-only decoy from a World 0 password-only envelope. Use Password protection for both compartments if you need World 0 vs World 1 indistinguishability.",
+            ),
+          );
         }
 
         if (primaryPolicyControl.isDeviceBoundSelected() || decoyPolicyControl.isDeviceBoundSelected()) {
@@ -4411,6 +4468,14 @@ export function renderCreateView(session: AppSession): HTMLElement {
     syncAll();
   });
 
+  minBucketSelect.addEventListener("change", () => {
+    const parsed = Number(minBucketSelect.value);
+    minSlotCapacityBytes = Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+    clearChildren(actionErrorWrap);
+    clearVerifiedOutput();
+    syncValidationState();
+  });
+
   for (const radio of [radioDecoyNote, radioDecoyFile]) {
     radio.addEventListener("change", () => {
       if (!radio.checked) return;
@@ -4932,6 +4997,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
         req: {
           primary: primaryComp,
           ...(decoyComp !== undefined ? { decoy: decoyComp } : {}),
+          ...(minSlotCapacityBytes !== undefined ? { minSlotCapacityBytes } : {}),
           aead: aeadSuite,
           kdfPreset: activePreset,
           nowMs,
@@ -4946,14 +5012,13 @@ export function renderCreateView(session: AppSession): HTMLElement {
     sealed: SealedDeniableEnvelope,
   ): Result<RegisteredPolicySummary | null> => {
     const registeredIds: string[] = [];
-    const registeredDeviceIds: string[] = [];
     let persistentDeviceKeys = 0;
     let sessionOnlyKeys = 0;
     let portableLedgers = 0;
 
     const rollback = (): void => {
-      for (const id of registeredDeviceIds) {
-        session.policyManager.deleteDeviceKey(id);
+      for (const id of registeredIds) {
+        session.policyManager.removeUnpublishedPolicy(id);
       }
     };
 
@@ -4973,7 +5038,6 @@ export function renderCreateView(session: AppSession): HTMLElement {
           return res;
         }
         registeredIds.push(reg.policyIdHex);
-        registeredDeviceIds.push(reg.policyIdHex);
         if (reg.expireOnSessionEnd) sessionOnlyKeys++;
         else persistentDeviceKeys++;
       }
@@ -5350,6 +5414,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
   // =========================================================================
   const handleCreateEnvelope = async (): Promise<void> => {
     if (progress.isRunning() || backupBusy) return;
+    const myJobSeq = ++createJobSeq;
     clearChildren(actionErrorWrap);
     clearVerifiedOutput();
 
@@ -5435,6 +5500,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
     const myDecoyGen = decoyReadGen;
     const myCarrierGen = carrierGen;
     const isStale = (): boolean =>
+      myJobSeq !== createJobSeq ||
       myClearGen !== clearGeneration ||
       myPayloadGen !== payloadReadGen ||
       (targetDecoyIncluded && myDecoyGen !== decoyReadGen) ||
@@ -5463,6 +5529,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
         const sealRes = await workerClient.sealDeniable(v2Req, {
           signal,
           onProgress: (pct, stage) => {
+            if (myJobSeq !== createJobSeq) return;
             if (targetOutputMode === "png") {
               progress.update(Math.round(pct * 0.55), friendlySealStage(stage, "Step 1/2 — "));
             } else {
@@ -5500,6 +5567,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
         const sealRes = await workerClient.sealEnvelope(v1Req, {
           signal,
           onProgress: (pct, stage) => {
+            if (myJobSeq !== createJobSeq) return;
             if (targetOutputMode === "png") {
               progress.update(Math.round(pct * 0.55), friendlySealStage(stage, "Step 1/2 — "));
             } else {
@@ -5535,13 +5603,17 @@ export function renderCreateView(session: AppSession): HTMLElement {
         if (sealedBytes) wipeBytes(sealedBytes);
         sealedBytes = undefined;
         wipePendingDeviceKeys();
-        progress.finish();
+        if (myJobSeq === createJobSeq) {
+          progress.finish();
+        }
         return;
       }
 
       // Step 2a: Standard .genv mode -> verify outer framing in worker, then commit opt-in local policies
       if (targetOutputMode === "genv") {
-        progress.update(95, "Verifying sealed envelope structure locally...");
+        if (myJobSeq === createJobSeq) {
+          progress.update(95, "Verifying sealed envelope structure locally...");
+        }
         const inspectRes = await workerClient.inspectEnvelope(sealedBytes, { signal });
 
         if (isStale()) {
@@ -5601,7 +5673,9 @@ export function renderCreateView(session: AppSession): HTMLElement {
         wipeBytes(sealedBytes);
         sealedBytes = undefined;
         wipePendingDeviceKeys();
-        progress.finish();
+        if (myJobSeq === createJobSeq) {
+          progress.finish();
+        }
         actionErrorWrap.appendChild(
           createNotice("error", "Carrier Missing", "Carrier image is no longer loaded."),
         );
@@ -5609,11 +5683,14 @@ export function renderCreateView(session: AppSession): HTMLElement {
       }
 
       const sourceCarrierFormat = carrierInspection.format;
-      progress.update(58, `Step 2/2 — Embedding encrypted envelope into ${targetCarrierFormat.toUpperCase()} carrier...`);
+      if (myJobSeq === createJobSeq) {
+        progress.update(58, `Step 2/2 — Embedding encrypted envelope into ${targetCarrierFormat.toUpperCase()} carrier...`);
+      }
 
       const embedRes = await workerClient.embedCarrier(carrierBytes, sealedBytes, carrierExportOpts, {
         signal,
         onProgress: (pct, stage) => {
+          if (myJobSeq !== createJobSeq) return;
           progress.update(55 + Math.round(pct * 0.45), friendlyCarrierStage(stage, targetCarrierFormat));
         },
       });
@@ -5688,8 +5765,10 @@ export function renderCreateView(session: AppSession): HTMLElement {
       for (const buf of ownedNoteBuffers) {
         wipeBytes(buf);
       }
-      progress.finish();
-      syncValidationState();
+      if (myJobSeq === createJobSeq) {
+        progress.finish();
+        syncValidationState();
+      }
     }
   };
 
@@ -5710,6 +5789,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
   session.trackViewUnsubscribe(
     session.onClear(() => {
       clearGeneration++;
+      createJobSeq++;
       progress.reset();
       backupProgress.reset();
       backupBusy = false;
@@ -5735,6 +5815,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
       decoyEnabled = false;
       decoyPayloadMode = "note";
       decoyNoteText = "";
+      minSlotCapacityBytes = undefined;
 
       carrierOutputFormat = "png";
       selectedProfileId = "";
@@ -5766,6 +5847,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
       radioProtRecipients.checked = false;
       radioProtCombined.checked = false;
       decoyEnabledCheckbox.checked = false;
+      minBucketSelect.value = "0";
       radioDecoyNote.checked = true;
       radioDecoyFile.checked = false;
 
@@ -5840,6 +5922,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
       clearChildren(actionErrorWrap);
       clearChildren(payloadEventNoticeWrap);
       clearChildren(payloadFeedbackWrap);
+      clearChildren(deniabilityWarningsWrap);
       renderUserMetadataList();
       renderGenuineRawSensitiveToggles();
       renderRecipientList();

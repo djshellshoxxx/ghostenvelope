@@ -63,7 +63,10 @@ const AI_WORKFLOW_KEYS = new Set<string>([
 const SOFTWARE_KEYS = new Set<string>(["software", "source", "creation software", "generator"]);
 
 const SENSITIVE_TEXT_KEY_RE =
-  /^(?:author|copyright|creation\s*time|xml:com\.adobe\.xmp|raw\s+profile\s+type\s+(?:exif|iptc|xmp|app1|icc))|(?:xmp|iptc|gps|serial|owner|location|c2pa|jumbf|geolocation)/i;
+  /^(?:creation\s*time|xml:com\.adobe\.xmp|raw\s+profile\s+type(?:\s+(?:exif|iptc|xmp|app1|icc))?)|(?:artist|creator|author|copyright|latitude|longitude|altitude|coordinates|imei|uuid|guid|unique[\s_-]*id|document[\s_-]*id|instance[\s_-]*id|device[\s_-]*id|maker[\s_-]*note|date[\s_-]*time[\s_-]*original|date[\s_-]*time[\s_-]*digitized|serial|owner|gps|location|geotag|geolocation|xmp|iptc|c2pa|jumbf|synthid|content[\s_-]*authenticity|content[\s_-]*credential|provenance|attestation|notary|signature|watermark)/i;
+
+const LOCATION_TEXT_KEY_RE =
+  /(?:gps|location|geolocation|geotag|latitude|longitude|altitude|coordinates)/i;
 
 const FORBIDDEN_UTF8_TEXT_CONTROL_RE =
   /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u;
@@ -84,6 +87,7 @@ export interface ExtractedPngMetadata {
   readonly exif?: ParsedExif;
   readonly hasCompressedText: boolean;
   readonly hasSensitiveFields: boolean;
+  readonly truncatedFieldCount: number;
   readonly fields: readonly MetadataField[];
 }
 
@@ -193,7 +197,11 @@ export function isValidPngLatin1Text(text: string): boolean {
   return true;
 }
 
-function isValidPngUtf8Text(text: string): boolean {
+/**
+ * Validate whether text is safe UTF-8 for uncompressed PNG iTXt/tEXt emission
+ * (no lone surrogates, no forbidden C0/C1 control or BiDi override characters; TAB and LF allowed).
+ */
+export function isValidPngUtf8Text(text: string): boolean {
   if (typeof text !== "string" || hasLoneSurrogate(text)) return false;
   if (FORBIDDEN_UTF8_TEXT_CONTROL_RE.test(text)) return false;
   return true;
@@ -204,9 +212,13 @@ function classifyPngTextKey(keyword: string): {
   readonly sensitive: boolean;
 } {
   const lower = keyword.trim().toLowerCase();
-  if (SENSITIVE_TEXT_KEY_RE.test(lower)) {
+  const folded = lower.normalize("NFKD").replace(/[\u0300-\u036f]/g, "");
+  if (SENSITIVE_TEXT_KEY_RE.test(lower) || SENSITIVE_TEXT_KEY_RE.test(folded)) {
     return {
-      category: lower.includes("gps") || lower.includes("location") ? "location-sensitive" : "identifier-sensitive",
+      category:
+        LOCATION_TEXT_KEY_RE.test(lower) || LOCATION_TEXT_KEY_RE.test(folded)
+          ? "location-sensitive"
+          : "identifier-sensitive",
       sensitive: true,
     };
   }
@@ -259,9 +271,20 @@ export function extractPngMetadataFields(pngBytes: Uint8Array): Result<Extracted
   let exif: ParsedExif | undefined;
 
   const fields: MetadataField[] = [];
+  let truncatedFieldCount = 0;
+  let sawSensitiveField = false;
+  let sawTruncatedSensitiveField = false;
   const pushField = (field: MetadataField): void => {
+    if (field.sensitive) {
+      sawSensitiveField = true;
+    }
     if (fields.length < MAX_PNG_METADATA_FIELDS) {
       fields.push(field);
+    } else {
+      truncatedFieldCount++;
+      if (field.sensitive) {
+        sawTruncatedSensitiveField = true;
+      }
     }
   };
 
@@ -389,6 +412,9 @@ export function extractPngMetadataFields(pngBytes: Uint8Array): Result<Extracted
         const parsed = parseExifTiff(bytes.subarray(dataStart, dataEnd));
         if (!parsed.ok) return parsed;
         exif = parsed.value;
+        if (parsed.value.hasSensitiveFields) {
+          sawSensitiveField = true;
+        }
         for (const f of parsed.value.fields) {
           pushField(f);
         }
@@ -554,10 +580,22 @@ export function extractPngMetadataFields(pngBytes: Uint8Array): Result<Extracted
     return err("MALFORMED_CARRIER", "MISSING_IEND", "PNG file is missing required IHDR or IEND chunk.");
   }
 
+  if (truncatedFieldCount > 0) {
+    fields.push({
+      key: "PNG:TruncatedMetadata",
+      category: sawTruncatedSensitiveField ? "identifier-sensitive" : "descriptive",
+      sensitive: sawTruncatedSensitiveField,
+      value: sanitizeMetadataPreview(
+        `${truncatedFieldCount} additional metadata field(s) omitted from display (limit ${MAX_PNG_METADATA_FIELDS})${sawTruncatedSensitiveField ? "; sensitive fields detected" : ""}`,
+      ),
+      container: "png-ancillary",
+    });
+  }
+
   const hasSensitiveFields =
     hasCompressedText ||
     (exif?.hasSensitiveFields ?? false) ||
-    fields.some((field) => field.sensitive);
+    sawSensitiveField;
 
   return ok({
     chunkCount,
@@ -567,6 +605,7 @@ export function extractPngMetadataFields(pngBytes: Uint8Array): Result<Extracted
     exif,
     hasCompressedText,
     hasSensitiveFields,
+    truncatedFieldCount,
     fields,
   });
 }
