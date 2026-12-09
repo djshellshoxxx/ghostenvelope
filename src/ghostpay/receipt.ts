@@ -97,17 +97,16 @@ export function validateSignedReceipt(raw: unknown): Result<SignedReceipt> {
   if (!isPlainObject(raw)) {
     return err("GHOSTPAY_VALIDATION_FAILED", "INVALID_RECEIPT", "GhostPay receipt must be a JSON object.");
   }
+  const version = raw["version"];
+  if (version !== 1) {
+    return err("UNSUPPORTED_VERSION", "UNSUPPORTED_RECEIPT_VERSION", "GhostPay SignedReceipt version must be 1.");
+  }
   if (!hasExactReceiptKeys(raw)) {
     return err(
       "GHOSTPAY_VALIDATION_FAILED",
       "INVALID_RECEIPT_KEYS",
       "GhostPay SignedReceipt must contain exactly the 10 canonical v1 fields.",
     );
-  }
-
-  const version = raw["version"];
-  if (version !== 1) {
-    return err("UNSUPPORTED_VERSION", "UNSUPPORTED_RECEIPT_VERSION", "GhostPay SignedReceipt version must be 1.");
   }
 
   const invDigest = raw["invoiceDigest"];

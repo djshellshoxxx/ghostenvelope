@@ -214,6 +214,7 @@ export async function sealEnvelope(
         }
         const verified = unpackArchive(req.payload, perKindLimit);
         if (!verified.ok) return verified;
+        for (const entry of verified.value) wipeBytes(entry.bytes);
         payloadBytes = req.payload;
       } else {
         return err(
@@ -256,21 +257,24 @@ export async function sealEnvelope(
     const unpaddedTotal = innerHeaderLen + payloadBytes.byteLength;
     const paddingLength = padded ? computePaddingLength(unpaddedTotal) : 0;
 
-    const innerHeaderRes =
-      paddingLength === 0
-        ? probeHeaderRes
-        : encodeInnerHeader({
-            kind: req.kind,
-            filename,
-            mimeType,
-            payloadLength: payloadBytes.byteLength,
-            paddingLength,
-          });
-    if (!innerHeaderRes.ok) {
-      if (ownsPayloadBuffer) wipeBytes(payloadBytes);
-      return innerHeaderRes;
+    let innerHeader: Uint8Array;
+    if (paddingLength === 0) {
+      innerHeader = probeHeaderRes.value;
+    } else {
+      wipeBytes(probeHeaderRes.value);
+      const innerHeaderRes = encodeInnerHeader({
+        kind: req.kind,
+        filename,
+        mimeType,
+        payloadLength: payloadBytes.byteLength,
+        paddingLength,
+      });
+      if (!innerHeaderRes.ok) {
+        if (ownsPayloadBuffer) wipeBytes(payloadBytes);
+        return innerHeaderRes;
+      }
+      innerHeader = innerHeaderRes.value;
     }
-    const innerHeader = innerHeaderRes.value;
     const totalInnerBytes = unpaddedTotal + paddingLength;
     const chunkCount = Math.ceil(totalInnerBytes / chunkSizeBytes);
 

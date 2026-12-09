@@ -481,6 +481,9 @@ export function decodePngToRgba8(
     const dataEnd = dataStart + clen;
 
     if (type === "PLTE") {
+      if (trnsSeen) {
+        return err("MALFORMED_CARRIER", "CHUNK_ORDER", "tRNS chunk must appear after PLTE", pos);
+      }
       plteSeen = true;
       plteData = bytes.subarray(dataStart, dataEnd);
     } else if (type === "IDAT") {

@@ -6,12 +6,12 @@
 
 const FORBIDDEN_FILENAME_RE = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060\u2066-\u2069\ufeff\u{e0000}-\u{e007f}]/u;
 const FORBIDDEN_FILENAME_GLOBAL_RE = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060\u2066-\u2069\ufeff\u{e0000}-\u{e007f}]/gu;
-const WINDOWS_RESERVED_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
+const WINDOWS_RESERVED_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\s*(?:\..*)?)?$/i;
 const PRINTABLE_ASCII_RE = /^[\x20-\x7e]*$/;
 const MIME_SAFE_RE = /^[a-z0-9][a-z0-9!#$&^_.+-]{0,62}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,62}$/i;
 
 const utf8Encoder = new TextEncoder();
-const fatalUtf8Decoder = new TextDecoder("utf-8", { fatal: true });
+const fatalUtf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 export function hasLoneSurrogate(s: string): boolean {
   for (let i = 0; i < s.length; i++) {
@@ -25,6 +25,47 @@ export function hasLoneSurrogate(s: string): boolean {
     }
   }
   return false;
+}
+
+function stripLoneSurrogates(s: string): string {
+  let out = "";
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff) {
+      const next = s.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += s[i]! + s[i + 1]!;
+        i++;
+      }
+    } else if (c < 0xdc00 || c > 0xdfff) {
+      out += s[i]!;
+    }
+  }
+  return out;
+}
+
+function isDotOrWhitespace(ch: string): boolean {
+  return ch === "." || /\s/.test(ch);
+}
+
+function trimDotsAndSpaces(s: string): string {
+  let start = 0;
+  let end = s.length;
+  while (start < end && isDotOrWhitespace(s[start]!)) start++;
+  while (end > start && isDotOrWhitespace(s[end - 1]!)) end--;
+  return s.slice(start, end);
+}
+
+function truncateUtf8Bytes(s: string, maxBytes: number): string {
+  let out = "";
+  let bytes = 0;
+  for (const cp of s) {
+    const cpLen = utf8Encoder.encode(cp).byteLength;
+    if (bytes + cpLen > maxBytes) break;
+    out += cp;
+    bytes += cpLen;
+  }
+  return out;
 }
 
 export function decodeUtf8Strict(bytes: Uint8Array): string | null {
@@ -62,30 +103,18 @@ export function isValidEnvelopeFilename(name: string, allowEmpty = false): boole
  */
 export function sanitizeFilename(raw: string | undefined | null, fallback = "decrypted-file.bin"): string {
   if (typeof raw !== "string" || raw.length === 0) return fallback;
-  // Extract last path segment across POSIX and Windows separators.
   const segments = raw.split(/[\\/]/);
   let base = segments[segments.length - 1] ?? "";
-  // Strip lone surrogates, control/BiDi chars, and filesystem-hostile chars.
-  base = base
-    .replace(/[\uD800-\uDFFF]/g, "")
-    .replace(FORBIDDEN_FILENAME_GLOBAL_RE, "")
-    .replace(/[<>:"|?*]/g, "_")
-    .replace(/^[\s.]+|[\s.]+$/g, "");
-
+  // Strip forbidden Unicode ranges first (preserving valid non-BMP chars), then lone surrogates.
+  base = stripLoneSurrogates(base.replace(FORBIDDEN_FILENAME_GLOBAL_RE, "")).replace(/[<>:"|?*]/g, "_");
+  base = trimDotsAndSpaces(base);
   if (base.length === 0 || base === "." || base === "..") return fallback;
-  if (WINDOWS_RESERVED_RE.test(base)) {
-    base = `_${base}`;
+
+  let out = trimDotsAndSpaces(truncateUtf8Bytes(base, 200));
+  if (out.length === 0 || out === "." || out === "..") return fallback;
+  if (WINDOWS_RESERVED_RE.test(out)) {
+    out = `_${truncateUtf8Bytes(out, 199)}`;
   }
-  // Truncate cleanly by code points to <= 200 UTF-8 bytes.
-  let out = "";
-  let bytes = 0;
-  for (const cp of base) {
-    const cpLen = utf8Encoder.encode(cp).byteLength;
-    if (bytes + cpLen > 200) break;
-    out += cp;
-    bytes += cpLen;
-  }
-  out = out.replace(/^[\s.]+|[\s.]+$/g, "");
   return out.length > 0 && out !== "." && out !== ".." ? out : fallback;
 }
 

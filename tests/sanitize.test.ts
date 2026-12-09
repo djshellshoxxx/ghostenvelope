@@ -101,4 +101,26 @@ describe("filename & MIME hygiene", () => {
     expect(formatBytes(1536)).toBe("1.5 KiB");
     expect(formatHexPreview(Uint8Array.from([0x47, 0x45, 0x4e, 0x56]))).toContain("47 45 4e 56");
   });
+
+  it("audit regressions (M-1, M-2, L-4): preserves UTF-8 BOM for rejection, blocks post-truncation Windows reserved & ReDoS, preserves valid non-BMP", () => {
+    // M-1: ignoreBOM: true preserves U+FEFF so filename & MIME validators catch it
+    const bomBytes = Uint8Array.from([0xef, 0xbb, 0xbf, 0x74, 0x65, 0x78, 0x74, 0x2f, 0x70, 0x6c, 0x61, 0x69, 0x6e]);
+    const decoded = decodeUtf8Strict(bomBytes);
+    expect(decoded).not.toBeNull();
+    expect(decoded!.charCodeAt(0)).toBe(0xfeff);
+    expect(isValidEnvelopeFilename(decoded!, true)).toBe(false);
+    expect(isValidMimeAscii(decoded!)).toBe(false);
+
+    // M-2: post-truncation Windows reserved device bypass & space-before-dot
+    expect(sanitizeFilename("con" + " ".repeat(200) + "a")).toBe("_con");
+    expect(sanitizeFilename("con .txt")).toBe("_con .txt");
+    const t0 = performance.now();
+    const fast = sanitizeFilename("a" + " ".repeat(50_000) + "b");
+    expect(performance.now() - t0).toBeLessThan(100);
+    expect(fast.length).toBeGreaterThan(0);
+
+    // L-4: valid non-BMP emoji preserved while lone surrogates and Unicode tags stripped
+    expect(sanitizeFilename("report-🔐.pdf")).toBe("report-🔐.pdf");
+    expect(sanitizeFilename("bad-\ud800-name.txt")).toBe("bad--name.txt");
+  });
 });

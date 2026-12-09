@@ -19,6 +19,7 @@ import {
   isUint8Array,
   isSharedBuffer,
   encodeUtf8Strict,
+  wipeBytes,
 } from "../shared/index.js";
 
 /** Compute SHA-256 digest of a byte buffer (32 bytes). */
@@ -174,6 +175,7 @@ export function validatePasswordBytes(
     return err("INVALID_KEY", "PASSWORD_EMPTY", "Password must not be empty.");
   }
   if (utf8.byteLength > ARGON2_BOUNDS.MAX_PASSWORD_UTF8_BYTES) {
+    wipeBytes(utf8);
     return err(
       "INVALID_KEY",
       "PASSWORD_TOO_LONG",
@@ -183,6 +185,7 @@ export function validatePasswordBytes(
   if (options?.enforceCreateMinimum) {
     const codePointCount = Array.from(password).length;
     if (codePointCount < ARGON2_BOUNDS.MIN_CREATE_PASSWORD_CODE_POINTS) {
+      wipeBytes(utf8);
       return err(
         "INVALID_KEY",
         "PASSWORD_TOO_SHORT",

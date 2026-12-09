@@ -39,6 +39,7 @@ import {
   encodeUtf8Strict,
   isValidEnvelopeFilename,
   isValidMimeAscii,
+  wipeBytes,
 } from "../shared/index.js";
 import {
   aeadNonceLength,
@@ -777,15 +778,6 @@ export function parseInnerStream(
     );
   }
 
-  const perKindLimit = Math.min(maxPayloadBytes, PER_KIND_MAX_PAYLOAD_BYTES[kind]);
-  if (payloadLengthBig > BigInt(perKindLimit)) {
-    return err(
-      "RESOURCE_LIMIT",
-      "PAYLOAD_KIND_LIMIT_EXCEEDED",
-      "Decrypted payload exceeds the per-kind protocol size ceiling.",
-    );
-  }
-
   const remainingBig = BigInt(end - pos);
   if (payloadLengthBig + BigInt(paddingLength) !== remainingBig) {
     return err(
@@ -795,18 +787,31 @@ export function parseInnerStream(
     );
   }
 
+  const perKindLimit = Math.min(maxPayloadBytes, PER_KIND_MAX_PAYLOAD_BYTES[kind]);
+  if (payloadLengthBig > BigInt(perKindLimit)) {
+    return err(
+      "RESOURCE_LIMIT",
+      "PAYLOAD_KIND_LIMIT_EXCEEDED",
+      "Decrypted payload exceeds the per-kind protocol size ceiling.",
+    );
+  }
+
   const payloadLength = Number(payloadLengthBig);
   const payload = decryptedStream.slice(pos, pos + payloadLength);
 
   if (kind === "note") {
     if (decodeUtf8Strict(payload) === null) {
+      wipeBytes(payload);
       return err("MALFORMED_PAYLOAD", "INVALID_NOTE_UTF8", "Decrypted note payload is not valid UTF-8.");
     }
   }
 
   if (kind === "archive") {
     const unpacked = unpackArchive(payload, perKindLimit);
-    if (!unpacked.ok) return unpacked;
+    if (!unpacked.ok) {
+      wipeBytes(payload);
+      return unpacked;
+    }
     return ok({
       kind,
       payload,

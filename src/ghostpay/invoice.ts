@@ -1311,9 +1311,18 @@ export async function inspectGhostPayPaymentRequest(
     if (typeof opts.passphrase !== "string" || hasLoneSurrogate(opts.passphrase)) {
       return err("GHOSTPAY_VALIDATION_FAILED", "INVALID_PASSPHRASE", "Invalid GhostPay passphrase string.");
     }
+    if (opts.passphrase.length === 0 || opts.passphrase.length > 1024) {
+      return err(
+        opts.passphrase.length === 0 ? "GHOSTPAY_VALIDATION_FAILED" : "RESOURCE_LIMIT",
+        opts.passphrase.length === 0 ? "INVALID_PASSPHRASE" : "PASSPHRASE_TOO_LONG",
+        opts.passphrase.length === 0
+          ? "GhostPay passphrase must not be empty."
+          : "GhostPay passphrase exceeds maximum allowed length.",
+      );
+    }
 
     const pwBytes = utf8Encoder.encode(opts.passphrase.normalize("NFKC"));
-    if (pwBytes.byteLength > 1024) {
+    if (pwBytes.byteLength === 0 || pwBytes.byteLength > 1024) {
       wipeBytes(pwBytes);
       return err("RESOURCE_LIMIT", "PASSPHRASE_TOO_LONG", "GhostPay passphrase exceeds maximum allowed length.");
     }
@@ -1326,6 +1335,7 @@ export async function inspectGhostPayPaymentRequest(
         r: header.r,
         p: header.p,
         dkLen: 32,
+        maxmem: 134_234_112,
         ...(opts.onProgress ? { onProgress: opts.onProgress } : {}),
       });
       const signerBytes = hexToBytes(header.signer);
@@ -1337,16 +1347,71 @@ export async function inspectGhostPayPaymentRequest(
         header.p,
         header.saltBytes,
       );
-      try {
-        ptBytes = gcm(derivedKey, header.nonceBytes, aad).decrypt(header.ciphertextBytes);
-      } catch {
+      const subtle = globalThis.crypto?.subtle;
+      let usedWebCrypto = false;
+      if (subtle && typeof subtle.importKey === "function" && typeof subtle.decrypt === "function") {
+        let cryptoKey: CryptoKey | null = null;
+        try {
+          cryptoKey = await subtle.importKey(
+            "raw",
+            new Uint8Array(derivedKey.buffer as ArrayBuffer, derivedKey.byteOffset, derivedKey.byteLength),
+            { name: "AES-GCM" },
+            false,
+            ["decrypt"],
+          );
+        } catch {
+          cryptoKey = null;
+        }
+        if (cryptoKey !== null) {
+          usedWebCrypto = true;
+          try {
+            const plainBuf = await subtle.decrypt(
+              {
+                name: "AES-GCM",
+                iv: new Uint8Array(
+                  header.nonceBytes.buffer as ArrayBuffer,
+                  header.nonceBytes.byteOffset,
+                  header.nonceBytes.byteLength,
+                ),
+                additionalData: new Uint8Array(aad.buffer as ArrayBuffer, aad.byteOffset, aad.byteLength),
+                tagLength: 128,
+              },
+              cryptoKey,
+              new Uint8Array(
+                header.ciphertextBytes.buffer as ArrayBuffer,
+                header.ciphertextBytes.byteOffset,
+                header.ciphertextBytes.byteLength,
+              ),
+            );
+            ptBytes = new Uint8Array(plainBuf);
+          } catch {
+            return err(
+              "AUTHENTICATION_FAILED",
+              "GHOSTPAY_PASSPHRASE_FAILED",
+              "GhostPay passphrase decryption failed: wrong passphrase or tampered data.",
+            );
+          }
+        }
+      }
+      if (!usedWebCrypto) {
+        try {
+          ptBytes = gcm(derivedKey, header.nonceBytes, aad).decrypt(header.ciphertextBytes);
+        } catch {
+          return err(
+            "AUTHENTICATION_FAILED",
+            "GHOSTPAY_PASSPHRASE_FAILED",
+            "GhostPay passphrase decryption failed: wrong passphrase or tampered data.",
+          );
+        }
+      }
+
+      if (!ptBytes) {
         return err(
           "AUTHENTICATION_FAILED",
           "GHOSTPAY_PASSPHRASE_FAILED",
           "GhostPay passphrase decryption failed: wrong passphrase or tampered data.",
         );
       }
-
       const parsedInner = parseStrictCanonicalJsonBytes(ptBytes, MAX_GPI_DECODED_BYTES);
       if (!parsedInner.ok) return parsedInner;
       if (!isPlainObject(parsedInner.value) || !hasExactKeys(parsedInner.value, ["inv", "sig"])) {

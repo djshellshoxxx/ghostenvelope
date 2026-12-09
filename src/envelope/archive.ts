@@ -16,6 +16,7 @@ import {
   decodeUtf8Strict,
   isValidEnvelopeFilename,
   isValidMimeAscii,
+  wipeBytes,
 } from "../shared/index.js";
 
 const GEAR_HEADER_BYTES = 7;
@@ -233,70 +234,78 @@ export function unpackArchive(
   const entries: ArchiveFileEntry[] = [];
   const seenNames = new Set<string>();
   let pos = GEAR_HEADER_BYTES;
+  let succeeded = false;
 
-  for (let i = 0; i < fileCount; i++) {
-    if (end - pos < 2) {
-      return err("MALFORMED_PAYLOAD", "TRUNCATED_GEAR_ENTRY", "GEAR archive entry is truncated.", pos);
-    }
-    const nameLen = readU16BE(bytes, pos);
-    pos += 2;
-    if (nameLen < 1 || nameLen > MAX_FILENAME_UTF8_BYTES || end - pos < nameLen) {
-      return err("MALFORMED_PAYLOAD", "INVALID_GEAR_NAME_LENGTH", "GEAR entry filename length is invalid.", pos);
-    }
-    const filename = decodeUtf8Strict(bytes.subarray(pos, pos + nameLen));
-    pos += nameLen;
-    if (filename === null || !isValidEnvelopeFilename(filename, false)) {
-      return err("MALFORMED_PAYLOAD", "INVALID_GEAR_FILENAME", "GEAR entry contains an invalid filename.", pos);
+  try {
+    for (let i = 0; i < fileCount; i++) {
+      if (end - pos < 2) {
+        return err("MALFORMED_PAYLOAD", "TRUNCATED_GEAR_ENTRY", "GEAR archive entry is truncated.", pos);
+      }
+      const nameLen = readU16BE(bytes, pos);
+      pos += 2;
+      if (nameLen < 1 || nameLen > MAX_FILENAME_UTF8_BYTES || end - pos < nameLen) {
+        return err("MALFORMED_PAYLOAD", "INVALID_GEAR_NAME_LENGTH", "GEAR entry filename length is invalid.", pos);
+      }
+      const filename = decodeUtf8Strict(bytes.subarray(pos, pos + nameLen));
+      pos += nameLen;
+      if (filename === null || !isValidEnvelopeFilename(filename, false)) {
+        return err("MALFORMED_PAYLOAD", "INVALID_GEAR_FILENAME", "GEAR entry contains an invalid filename.", pos);
+      }
+
+      const dedupKey = canonicalArchiveNameKey(filename);
+      if (seenNames.has(dedupKey)) {
+        return err(
+          "MALFORMED_PAYLOAD",
+          "DUPLICATE_ARCHIVE_FILENAME",
+          "GEAR archive contains duplicate filenames (case-insensitive NFC collision).",
+          pos,
+        );
+      }
+      seenNames.add(dedupKey);
+
+      if (end - pos < 2) {
+        return err("MALFORMED_PAYLOAD", "TRUNCATED_GEAR_MIME", "GEAR entry MIME header is truncated.", pos);
+      }
+      const mimeLen = readU16BE(bytes, pos);
+      pos += 2;
+      if (mimeLen > MAX_MIME_ASCII_BYTES || end - pos < mimeLen) {
+        return err("MALFORMED_PAYLOAD", "INVALID_GEAR_MIME_LENGTH", "GEAR entry MIME length is invalid.", pos);
+      }
+      const mimeType = decodeUtf8Strict(bytes.subarray(pos, pos + mimeLen));
+      pos += mimeLen;
+      if (mimeType === null || !isValidMimeAscii(mimeType)) {
+        return err("MALFORMED_PAYLOAD", "INVALID_GEAR_MIME", "GEAR entry contains an invalid MIME type.", pos);
+      }
+
+      if (end - pos < 8) {
+        return err("MALFORMED_PAYLOAD", "TRUNCATED_GEAR_DATA_LENGTH", "GEAR entry data length is truncated.", pos);
+      }
+      const dataLenBig = readU64BE(bytes, pos);
+      pos += 8;
+      if (dataLenBig > BigInt(end - pos)) {
+        return err("MALFORMED_PAYLOAD", "TRUNCATED_GEAR_DATA", "GEAR entry data exceeds archive bounds.", pos);
+      }
+      const dataLen = Number(dataLenBig);
+      const dataCopy = bytes.slice(pos, pos + dataLen);
+      pos += dataLen;
+
+      entries.push({ filename, mimeType, bytes: dataCopy });
     }
 
-    const dedupKey = canonicalArchiveNameKey(filename);
-    if (seenNames.has(dedupKey)) {
+    if (pos !== end) {
       return err(
         "MALFORMED_PAYLOAD",
-        "DUPLICATE_ARCHIVE_FILENAME",
-        "GEAR archive contains duplicate filenames (case-insensitive NFC collision).",
+        "GEAR_TRAILING_BYTES",
+        "GEAR archive contains unexpected trailing bytes.",
         pos,
       );
     }
-    seenNames.add(dedupKey);
 
-    if (end - pos < 2) {
-      return err("MALFORMED_PAYLOAD", "TRUNCATED_GEAR_MIME", "GEAR entry MIME header is truncated.", pos);
+    succeeded = true;
+    return ok(entries);
+  } finally {
+    if (!succeeded) {
+      for (const entry of entries) wipeBytes(entry.bytes);
     }
-    const mimeLen = readU16BE(bytes, pos);
-    pos += 2;
-    if (mimeLen > MAX_MIME_ASCII_BYTES || end - pos < mimeLen) {
-      return err("MALFORMED_PAYLOAD", "INVALID_GEAR_MIME_LENGTH", "GEAR entry MIME length is invalid.", pos);
-    }
-    const mimeType = decodeUtf8Strict(bytes.subarray(pos, pos + mimeLen));
-    pos += mimeLen;
-    if (mimeType === null || !isValidMimeAscii(mimeType)) {
-      return err("MALFORMED_PAYLOAD", "INVALID_GEAR_MIME", "GEAR entry contains an invalid MIME type.", pos);
-    }
-
-    if (end - pos < 8) {
-      return err("MALFORMED_PAYLOAD", "TRUNCATED_GEAR_DATA_LENGTH", "GEAR entry data length is truncated.", pos);
-    }
-    const dataLenBig = readU64BE(bytes, pos);
-    pos += 8;
-    if (dataLenBig > BigInt(end - pos)) {
-      return err("MALFORMED_PAYLOAD", "TRUNCATED_GEAR_DATA", "GEAR entry data exceeds archive bounds.", pos);
-    }
-    const dataLen = Number(dataLenBig);
-    const dataCopy = bytes.slice(pos, pos + dataLen);
-    pos += dataLen;
-
-    entries.push({ filename, mimeType, bytes: dataCopy });
   }
-
-  if (pos !== end) {
-    return err(
-      "MALFORMED_PAYLOAD",
-      "GEAR_TRAILING_BYTES",
-      "GEAR archive contains unexpected trailing bytes.",
-      pos,
-    );
-  }
-
-  return ok(entries);
 }

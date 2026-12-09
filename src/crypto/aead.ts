@@ -18,6 +18,7 @@ import {
   err,
   authFailed,
   isUint8Array,
+  isSharedBuffer,
 } from "../shared/index.js";
 
 const KEY_BYTES = 32;
@@ -26,17 +27,16 @@ const IETF_NONCE_BYTES = 12;
 const CHACHA20_BLOCK_BYTES = 64;
 const MAX_U32_PLUS_ONE = 0x1_0000_0000;
 
+function isOwnBytes(value: unknown): value is Uint8Array {
+  return isUint8Array(value) && !isSharedBuffer(value);
+}
+
 /**
- * Narrow a Uint8Array to an ArrayBuffer-backed Uint8Array view suitable for
- * Web Crypto SubtleCrypto without copying when already backed by ArrayBuffer.
+ * Zero-copy ArrayBuffer-backed view for Web Crypto SubtleCrypto.
+ * Safe because callers reject SharedArrayBuffer via `isOwnBytes` first.
  */
 function toArrayBufferView(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
-  if (bytes.buffer instanceof ArrayBuffer) {
-    return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  }
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  return copy;
+  return new Uint8Array(bytes.buffer as ArrayBuffer, bytes.byteOffset, bytes.byteLength);
 }
 
 /** Return the required nonce length in bytes for a GhostEnvelope AEAD suite. */
@@ -51,14 +51,14 @@ export function xchachaEncrypt(
   plaintext: Uint8Array,
   aad?: Uint8Array,
 ): Result<Uint8Array> {
-  if (!isUint8Array(key) || key.length !== KEY_BYTES) {
-    return err("INVALID_KEY", "INVALID_AEAD_KEY_LENGTH", "XChaCha20-Poly1305 key must be 32 bytes.");
+  if (!isOwnBytes(key) || key.length !== KEY_BYTES) {
+    return err("INVALID_KEY", "INVALID_AEAD_KEY_LENGTH", "XChaCha20-Poly1305 key must be 32 non-shared bytes.");
   }
-  if (!isUint8Array(nonce) || nonce.length !== XCHACHA_NONCE_BYTES) {
-    return err("MALFORMED_ENVELOPE", "INVALID_AEAD_NONCE_LENGTH", "XChaCha20-Poly1305 nonce must be 24 bytes.");
+  if (!isOwnBytes(nonce) || nonce.length !== XCHACHA_NONCE_BYTES) {
+    return err("MALFORMED_ENVELOPE", "INVALID_AEAD_NONCE_LENGTH", "XChaCha20-Poly1305 nonce must be 24 non-shared bytes.");
   }
-  if (!isUint8Array(plaintext) || (aad !== undefined && !isUint8Array(aad))) {
-    return err("MALFORMED_ENVELOPE", "INVALID_AEAD_INPUT", "AEAD plaintext and AAD must be Uint8Array.");
+  if (!isOwnBytes(plaintext) || (aad !== undefined && !isOwnBytes(aad))) {
+    return err("MALFORMED_ENVELOPE", "INVALID_AEAD_INPUT", "AEAD plaintext and AAD must be non-shared Uint8Array.");
   }
   return ok(xchacha20poly1305(key, nonce, aad).encrypt(plaintext));
 }
@@ -70,14 +70,14 @@ export function xchachaDecrypt(
   ciphertext: Uint8Array,
   aad?: Uint8Array,
 ): Result<Uint8Array> {
-  if (!isUint8Array(key) || key.length !== KEY_BYTES) {
-    return err("INVALID_KEY", "INVALID_AEAD_KEY_LENGTH", "XChaCha20-Poly1305 key must be 32 bytes.");
+  if (!isOwnBytes(key) || key.length !== KEY_BYTES) {
+    return err("INVALID_KEY", "INVALID_AEAD_KEY_LENGTH", "XChaCha20-Poly1305 key must be 32 non-shared bytes.");
   }
-  if (!isUint8Array(nonce) || nonce.length !== XCHACHA_NONCE_BYTES) {
-    return err("MALFORMED_ENVELOPE", "INVALID_AEAD_NONCE_LENGTH", "XChaCha20-Poly1305 nonce must be 24 bytes.");
+  if (!isOwnBytes(nonce) || nonce.length !== XCHACHA_NONCE_BYTES) {
+    return err("MALFORMED_ENVELOPE", "INVALID_AEAD_NONCE_LENGTH", "XChaCha20-Poly1305 nonce must be 24 non-shared bytes.");
   }
-  if (!isUint8Array(ciphertext) || (aad !== undefined && !isUint8Array(aad))) {
-    return err("MALFORMED_ENVELOPE", "INVALID_AEAD_INPUT", "AEAD ciphertext and AAD must be Uint8Array.");
+  if (!isOwnBytes(ciphertext) || (aad !== undefined && !isOwnBytes(aad))) {
+    return err("MALFORMED_ENVELOPE", "INVALID_AEAD_INPUT", "AEAD ciphertext and AAD must be non-shared Uint8Array.");
   }
   if (ciphertext.length < AEAD_TAG_BYTES) {
     return authFailed();
@@ -96,14 +96,14 @@ export function chacha20Poly1305Encrypt(
   plaintext: Uint8Array,
   aad?: Uint8Array,
 ): Result<Uint8Array> {
-  if (!isUint8Array(key) || key.length !== KEY_BYTES) {
-    return err("INVALID_KEY", "INVALID_AEAD_KEY_LENGTH", "ChaCha20-Poly1305 key must be 32 bytes.");
+  if (!isOwnBytes(key) || key.length !== KEY_BYTES) {
+    return err("INVALID_KEY", "INVALID_AEAD_KEY_LENGTH", "ChaCha20-Poly1305 key must be 32 non-shared bytes.");
   }
-  if (!isUint8Array(nonce) || nonce.length !== IETF_NONCE_BYTES) {
-    return err("MALFORMED_ENVELOPE", "INVALID_AEAD_NONCE_LENGTH", "ChaCha20-Poly1305 nonce must be 12 bytes.");
+  if (!isOwnBytes(nonce) || nonce.length !== IETF_NONCE_BYTES) {
+    return err("MALFORMED_ENVELOPE", "INVALID_AEAD_NONCE_LENGTH", "ChaCha20-Poly1305 nonce must be 12 non-shared bytes.");
   }
-  if (!isUint8Array(plaintext) || (aad !== undefined && !isUint8Array(aad))) {
-    return err("MALFORMED_ENVELOPE", "INVALID_AEAD_INPUT", "AEAD plaintext and AAD must be Uint8Array.");
+  if (!isOwnBytes(plaintext) || (aad !== undefined && !isOwnBytes(aad))) {
+    return err("MALFORMED_ENVELOPE", "INVALID_AEAD_INPUT", "AEAD plaintext and AAD must be non-shared Uint8Array.");
   }
   return ok(chacha20poly1305(key, nonce, aad).encrypt(plaintext));
 }
@@ -115,14 +115,14 @@ export function chacha20Poly1305Decrypt(
   ciphertext: Uint8Array,
   aad?: Uint8Array,
 ): Result<Uint8Array> {
-  if (!isUint8Array(key) || key.length !== KEY_BYTES) {
-    return err("INVALID_KEY", "INVALID_AEAD_KEY_LENGTH", "ChaCha20-Poly1305 key must be 32 bytes.");
+  if (!isOwnBytes(key) || key.length !== KEY_BYTES) {
+    return err("INVALID_KEY", "INVALID_AEAD_KEY_LENGTH", "ChaCha20-Poly1305 key must be 32 non-shared bytes.");
   }
-  if (!isUint8Array(nonce) || nonce.length !== IETF_NONCE_BYTES) {
-    return err("MALFORMED_ENVELOPE", "INVALID_AEAD_NONCE_LENGTH", "ChaCha20-Poly1305 nonce must be 12 bytes.");
+  if (!isOwnBytes(nonce) || nonce.length !== IETF_NONCE_BYTES) {
+    return err("MALFORMED_ENVELOPE", "INVALID_AEAD_NONCE_LENGTH", "ChaCha20-Poly1305 nonce must be 12 non-shared bytes.");
   }
-  if (!isUint8Array(ciphertext) || (aad !== undefined && !isUint8Array(aad))) {
-    return err("MALFORMED_ENVELOPE", "INVALID_AEAD_INPUT", "AEAD ciphertext and AAD must be Uint8Array.");
+  if (!isOwnBytes(ciphertext) || (aad !== undefined && !isOwnBytes(aad))) {
+    return err("MALFORMED_ENVELOPE", "INVALID_AEAD_INPUT", "AEAD ciphertext and AAD must be non-shared Uint8Array.");
   }
   if (ciphertext.length < AEAD_TAG_BYTES) {
     return authFailed();
@@ -144,11 +144,11 @@ export function chacha20Keystream(
   byteLength: number,
   counter = 0,
 ): Uint8Array {
-  if (!isUint8Array(key) || key.length !== KEY_BYTES) {
-    throw new RangeError("ChaCha20 key must be 32 bytes.");
+  if (!isOwnBytes(key) || key.length !== KEY_BYTES) {
+    throw new RangeError("ChaCha20 key must be 32 non-shared bytes.");
   }
-  if (!isUint8Array(nonce) || nonce.length !== IETF_NONCE_BYTES) {
-    throw new RangeError("ChaCha20 nonce must be 12 bytes.");
+  if (!isOwnBytes(nonce) || nonce.length !== IETF_NONCE_BYTES) {
+    throw new RangeError("ChaCha20 nonce must be 12 non-shared bytes.");
   }
   if (!Number.isInteger(byteLength) || byteLength < 0) {
     throw new RangeError("ChaCha20 byteLength must be a non-negative integer.");
@@ -174,14 +174,14 @@ export function aes256GcmEncryptNoble(
   plaintext: Uint8Array,
   aad?: Uint8Array,
 ): Result<Uint8Array> {
-  if (!isUint8Array(key) || key.length !== KEY_BYTES) {
-    return err("INVALID_KEY", "INVALID_AEAD_KEY_LENGTH", "AES-256-GCM key must be 32 bytes.");
+  if (!isOwnBytes(key) || key.length !== KEY_BYTES) {
+    return err("INVALID_KEY", "INVALID_AEAD_KEY_LENGTH", "AES-256-GCM key must be 32 non-shared bytes.");
   }
-  if (!isUint8Array(nonce) || nonce.length !== IETF_NONCE_BYTES) {
-    return err("MALFORMED_ENVELOPE", "INVALID_AEAD_NONCE_LENGTH", "AES-256-GCM nonce must be 12 bytes.");
+  if (!isOwnBytes(nonce) || nonce.length !== IETF_NONCE_BYTES) {
+    return err("MALFORMED_ENVELOPE", "INVALID_AEAD_NONCE_LENGTH", "AES-256-GCM nonce must be 12 non-shared bytes.");
   }
-  if (!isUint8Array(plaintext) || (aad !== undefined && !isUint8Array(aad))) {
-    return err("MALFORMED_ENVELOPE", "INVALID_AEAD_INPUT", "AEAD plaintext and AAD must be Uint8Array.");
+  if (!isOwnBytes(plaintext) || (aad !== undefined && !isOwnBytes(aad))) {
+    return err("MALFORMED_ENVELOPE", "INVALID_AEAD_INPUT", "AEAD plaintext and AAD must be non-shared Uint8Array.");
   }
   return ok(nobleAesGcm(key, nonce, aad).encrypt(plaintext));
 }
@@ -193,14 +193,14 @@ export function aes256GcmDecryptNoble(
   ciphertext: Uint8Array,
   aad?: Uint8Array,
 ): Result<Uint8Array> {
-  if (!isUint8Array(key) || key.length !== KEY_BYTES) {
-    return err("INVALID_KEY", "INVALID_AEAD_KEY_LENGTH", "AES-256-GCM key must be 32 bytes.");
+  if (!isOwnBytes(key) || key.length !== KEY_BYTES) {
+    return err("INVALID_KEY", "INVALID_AEAD_KEY_LENGTH", "AES-256-GCM key must be 32 non-shared bytes.");
   }
-  if (!isUint8Array(nonce) || nonce.length !== IETF_NONCE_BYTES) {
-    return err("MALFORMED_ENVELOPE", "INVALID_AEAD_NONCE_LENGTH", "AES-256-GCM nonce must be 12 bytes.");
+  if (!isOwnBytes(nonce) || nonce.length !== IETF_NONCE_BYTES) {
+    return err("MALFORMED_ENVELOPE", "INVALID_AEAD_NONCE_LENGTH", "AES-256-GCM nonce must be 12 non-shared bytes.");
   }
-  if (!isUint8Array(ciphertext) || (aad !== undefined && !isUint8Array(aad))) {
-    return err("MALFORMED_ENVELOPE", "INVALID_AEAD_INPUT", "AEAD ciphertext and AAD must be Uint8Array.");
+  if (!isOwnBytes(ciphertext) || (aad !== undefined && !isOwnBytes(aad))) {
+    return err("MALFORMED_ENVELOPE", "INVALID_AEAD_INPUT", "AEAD ciphertext and AAD must be non-shared Uint8Array.");
   }
   if (ciphertext.length < AEAD_TAG_BYTES) {
     return authFailed();
@@ -223,14 +223,14 @@ export async function aes256GcmEncrypt(
   plaintext: Uint8Array,
   aad?: Uint8Array,
 ): Promise<Result<Uint8Array>> {
-  if (!isUint8Array(key) || key.length !== KEY_BYTES) {
-    return err("INVALID_KEY", "INVALID_AEAD_KEY_LENGTH", "AES-256-GCM key must be 32 bytes.");
+  if (!isOwnBytes(key) || key.length !== KEY_BYTES) {
+    return err("INVALID_KEY", "INVALID_AEAD_KEY_LENGTH", "AES-256-GCM key must be 32 non-shared bytes.");
   }
-  if (!isUint8Array(nonce) || nonce.length !== IETF_NONCE_BYTES) {
-    return err("MALFORMED_ENVELOPE", "INVALID_AEAD_NONCE_LENGTH", "AES-256-GCM nonce must be 12 bytes.");
+  if (!isOwnBytes(nonce) || nonce.length !== IETF_NONCE_BYTES) {
+    return err("MALFORMED_ENVELOPE", "INVALID_AEAD_NONCE_LENGTH", "AES-256-GCM nonce must be 12 non-shared bytes.");
   }
-  if (!isUint8Array(plaintext) || (aad !== undefined && !isUint8Array(aad))) {
-    return err("MALFORMED_ENVELOPE", "INVALID_AEAD_INPUT", "AEAD plaintext and AAD must be Uint8Array.");
+  if (!isOwnBytes(plaintext) || (aad !== undefined && !isOwnBytes(aad))) {
+    return err("MALFORMED_ENVELOPE", "INVALID_AEAD_INPUT", "AEAD plaintext and AAD must be non-shared Uint8Array.");
   }
 
   const subtle = globalThis.crypto?.subtle;
@@ -265,8 +265,12 @@ export async function aes256GcmEncrypt(
               iv: toArrayBufferView(nonce),
               tagLength: 128,
             };
-      const ctBuffer = await subtle.encrypt(algorithm, cryptoKey, toArrayBufferView(plaintext));
-      return ok(new Uint8Array(ctBuffer));
+      try {
+        const ctBuffer = await subtle.encrypt(algorithm, cryptoKey, toArrayBufferView(plaintext));
+        return ok(new Uint8Array(ctBuffer));
+      } catch {
+        return err("MALFORMED_ENVELOPE", "AEAD_ENCRYPT_FAILED", "AES-256-GCM encryption failed.");
+      }
     }
   }
 
@@ -283,14 +287,14 @@ export async function aes256GcmDecrypt(
   ciphertext: Uint8Array,
   aad?: Uint8Array,
 ): Promise<Result<Uint8Array>> {
-  if (!isUint8Array(key) || key.length !== KEY_BYTES) {
-    return err("INVALID_KEY", "INVALID_AEAD_KEY_LENGTH", "AES-256-GCM key must be 32 bytes.");
+  if (!isOwnBytes(key) || key.length !== KEY_BYTES) {
+    return err("INVALID_KEY", "INVALID_AEAD_KEY_LENGTH", "AES-256-GCM key must be 32 non-shared bytes.");
   }
-  if (!isUint8Array(nonce) || nonce.length !== IETF_NONCE_BYTES) {
-    return err("MALFORMED_ENVELOPE", "INVALID_AEAD_NONCE_LENGTH", "AES-256-GCM nonce must be 12 bytes.");
+  if (!isOwnBytes(nonce) || nonce.length !== IETF_NONCE_BYTES) {
+    return err("MALFORMED_ENVELOPE", "INVALID_AEAD_NONCE_LENGTH", "AES-256-GCM nonce must be 12 non-shared bytes.");
   }
-  if (!isUint8Array(ciphertext) || (aad !== undefined && !isUint8Array(aad))) {
-    return err("MALFORMED_ENVELOPE", "INVALID_AEAD_INPUT", "AEAD ciphertext and AAD must be Uint8Array.");
+  if (!isOwnBytes(ciphertext) || (aad !== undefined && !isOwnBytes(aad))) {
+    return err("MALFORMED_ENVELOPE", "INVALID_AEAD_INPUT", "AEAD ciphertext and AAD must be non-shared Uint8Array.");
   }
   if (ciphertext.length < AEAD_TAG_BYTES) {
     return authFailed();
