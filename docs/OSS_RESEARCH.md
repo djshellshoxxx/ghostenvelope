@@ -57,3 +57,19 @@ Production runtime dependencies (`dependencies` in `package.json`) are strictly 
 | `@noble/curves` | `2.5.0` | `MIT` | X25519 (RFC 9180 HPKE), secp256k1 (GhostPay ECDSA verify) | Retain MIT license notice. |
 
 Zero UI frameworks, zero telemetry SDKs, zero icon/font CDNs, and zero GPL dependencies are included in the production bundle.
+
+---
+
+## 5. Phase 0 (v2) BMP, JPEG, EXIF & Steganography Library Evaluation
+
+To support BMP and JPEG carriers, pure-TS image resizing/cropping, and EXIF/PNG metadata compatibility profiles without introducing CVEs, Canvas `getImageData` (Tor breakage), or WebAssembly (Tor Safer breakage), candidate npm libraries were evaluated:
+
+| Package | License | Maintenance / Security Risk | Tor / Bounds Assessment | Decision |
+| --- | --- | --- | --- | --- |
+| `jpeg-js` | BSD-3-Clause | Unmaintained (>12 months stale); historical DoS vulnerabilities (`CVE-2020-8175` infinite loop, `CVE-2022-25851` unbounded allocation) | Decodes directly to RGBA pixels (loses quantized DCT coefficients needed for lossless `GEJ1` embedding); insufficient anti-DoS segment/Kraft bounds | **REJECT.** |
+| `piexifjs` | MIT | Unmaintained (last publish ~2019); binary string manipulation (`atob`/`btoa`) | No cyclic-IFD guard, no bounded tag ceiling, brittle string byte handling | **REJECT.** |
+| `exif-js` / `exif-parser` | MIT | Archived / inactive (>5 years stale) | Read-only, unmaintained, no fuzz-hardened cyclic-IFD guards | **REJECT.** |
+| `exifr` | MIT | Active read-only parser | Read-only (no EXIF writer); adds unnecessary footprint for the small canonical IFD0/ExifIFD subset GhostEnvelope needs | **Not adopted.** |
+| `f5stegojs` / `stegcloak` | MIT / Unmaintained | Inactive experimental repos; lack strict ITU-T T.81 marker/Kraft bounds and `AbortSignal` cancellation | Unaudited parser attack surface | **REJECT.** |
+| **Clean-room bounded pure-TS modules (`src/bmp/`, `src/jpeg/`, `src/metadata/`, `src/carriers/image-ops.ts`)** | Repo native | Zero transitive dependencies; explicit `APP_BMP_LIMITS`/`APP_JPEG_LIMITS`, Kraft-inequality checks, cyclic-IFD guards, `INT32_MIN` guards, cooperative `AbortSignal`, seeded fuzzing | 100% pure JS (zero WASM, zero Canvas `getImageData`), works in Tor Safer & I2P HTTP | **ADOPT.** Preserves exact 4 audited runtime deps (`0` npm audit vulns). |
+

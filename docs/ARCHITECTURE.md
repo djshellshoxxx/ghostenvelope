@@ -1,17 +1,23 @@
-# GhostEnvelope System Architecture & Module Contracts
+# GhostEnvelope System Architecture & Module Contracts (v2 — Ephemeral Deniable Envelopes)
 
-**Status:** Frozen v1 Architecture Specification — Reconciled After Independent Design Review (Phase 1 Design Gate)  
-**Companion Documents:** [`PRODUCT_SPEC.md`](PRODUCT_SPEC.md), [`PROTOCOL.md`](PROTOCOL.md), [`STEGANOGRAPHY.md`](STEGANOGRAPHY.md), [`GHOSTPAY_INTEROP.md`](GHOSTPAY_INTEROP.md), [`THREAT_MODEL.md`](THREAT_MODEL.md)
+**Status:** Phase 0 Developer-Ready Architecture Specification (v2 / GE-EDE) — Backwards-Compatible with Frozen v1 (`GENV` v1, `GE05-A/B/C`, `GES1`, `GhostPay@79389d42`)  
+**Companion Specifications:** [`CRYPTOGRAPHIC_SPEC.md`](CRYPTOGRAPHIC_SPEC.md), [`ENVELOPE_FORMAT.md`](ENVELOPE_FORMAT.md), [`EXPIRATION_POLICY.md`](EXPIRATION_POLICY.md), [`CARRIER_FORMATS.md`](CARRIER_FORMATS.md), [`METADATA_PROFILES.md`](METADATA_PROFILES.md), [`THREAT_MODEL.md`](THREAT_MODEL.md), [`TEST_PLAN.md`](TEST_PLAN.md), [`COMPATIBILITY_MATRIX.md`](COMPATIBILITY_MATRIX.md), [`../SECURITY.md`](../SECURITY.md)
 
 ---
 
-## 1. Architectural Principles
+## 1. Non-Negotiable Architectural Principles
 
-1. **Zero Backend:** Compiles to static HTML, CSS, and ES module JS served via GitHub Pages (`/ghostenvelope/`) or a verified local offline archive. No backend API, relay, database, telemetry, or remote runtime asset exists.
-2. **Inward-Directed Module DAG:** Core modules (`src/shared/`, `src/crypto/`, `src/envelope/`, `src/png/` core, `src/stego/`, `src/ghostpay/`, `src/help/`) are DOM-free, network-free, storage-free TypeScript libraries testable under Node.js and Web Workers. All browser DOM/File/Blob I/O stays exclusively in `src/ui/` and `src/main.ts`.
-3. **Hostile-Input Worker Isolation:** All heavy or untrusted binary operations (PNG single-pass decode/encode, `GES1` stego embed/extract/round-trip, `Argon2id` + `GENV` seal/open/verify, `.gekey` backup, `GEAR` v1 archive pack/unpack, and GhostPay `A256GCM-PW` `scrypt` inspection) run in dedicated module Web Workers with `AbortSignal` cancellation, KDF-scaled timeouts, and termination on every exit path.
-4. **Tor Browser Compatibility:** Zero WebAssembly, zero Canvas `getImageData`, zero WebSockets, zero remote assets, zero fingerprinting APIs. Static HTML in `index.html` provides an accessible `<noscript>` notice (Tor Safest) and an initial `file://` local-server instruction banner that is hidden once the ES module boots over HTTP(S).
-5. **Clickjacking & Cloud-Exfiltration Defense-in-Depth:** `src/main.ts` refuses to mount the interactive app if `window.top !== window.self` (frame-busting guard for GitHub Pages where HTTP `frame-ancestors` cannot be set), and all secret inputs/textareas enforce `autocomplete="off" spellcheck="false" autocorrect="off" autocapitalize="off"`.
+1. **100% Client-Side Static Application:** Compiles to static HTML, CSS, and ES module JavaScript served via GitHub Pages (`/ghostenvelope/`), any static HTTP/HTTPS/I2P server, or a deterministic downloadable offline archive (`ghostenvelope-offline.{tar.gz,zip}` + `SHA256SUMS.txt`). Zero backend, zero database, zero relayer, zero remote KMS, zero telemetry, zero analytics, zero remote fonts, zero third-party runtime CDNs.
+2. **Offline & Restrictive-Network Operation:** Once static assets load, all encryption, decryption, carrier decoding/resizing/embedding/extraction, metadata inspection/emission, and GhostPay inspection run offline with `connect-src 'none'`. All asset paths are strictly relative (`base: "./"`), with zero `upgrade-insecure-requests` so both `https://` clearnet, `http://127.0.0.1`, Tor Browser, and `http://*.i2p/` static hosts work without modification.
+3. **Pure-TS Codecs & Cryptography (Zero WASM, Zero Canvas `getImageData`):** Production runtime dependencies stay strictly pinned to the **4 audited permissive packages** (`@noble/hashes@2.5.0`, `@noble/ciphers@2.5.0`, `@noble/curves@2.5.0`, `pako@3.0.3` — MIT/Zlib only, `0` known vulnerabilities). All PNG, BMP, JPEG, EXIF/metadata, RGBA8 resize/crop, and QR codecs are bounded pure-TypeScript implementations — guaranteeing Tor Browser Standard & Safer compatibility (where WASM is disabled and Canvas `getImageData()` is poisoned).
+4. **Zero-Storage Default & Strictly Isolated Opt-In Policy Store:**
+   - Default portable envelopes (`expiration = "never"` or wall-clock `timestamp` only) perform **zero** browser storage writes (and only fail-open read-only revocation checks if `localStorage` already contains opt-in policy tombstones; zero writes occur when no opt-in policy is active).
+   - Browser storage (`localStorage` ONLY) and cross-tab `window.addEventListener("storage", ...)` listeners are confined exclusively to a dedicated top-level module [`src/policy-store/`](../src/policy-store/) emitted into a dedicated Rollup chunk (`assets/policy-store-[hash].js`), activated **only** when the user explicitly selects local extraction-count limits, manual local revocation, or persistent device-bound key retention. Pure policy validation and evaluation logic lives separately in DOM-free, storage-free `src/policy/` so Web Workers (`crypto-worker.ts`) NEVER import `localStorage`.
+   - Because Web Workers have no `localStorage` and `session-only` keys live in main-thread `AppSession` RAM, `openEnvelope` uses async injectable callbacks (`resolveDeviceKey`, `claimPolicy`) bridged over two-phase `crypto-worker.ts` ↔ `client.ts` RPC messages (`lookupDeviceKey`/`deviceKeyReply`, `claimPolicy`/`claimPolicyReply`). Decrypted plaintext remains strictly inside `crypto-worker.ts` and is wiped in `finally` if `claimPolicy` fails, never transferring unapproved plaintext to the UI.
+   - `sessionStorage`, `indexedDB`, `serviceWorker`, `BroadcastChannel`, `SharedWorker`, and `document.cookie` remain **100% globally forbidden** across the entire codebase and built `dist-web/` bundle.
+   - Plaintext passwords, plaintext messages/files, filenames, MIME types, carrier images, and GhostPay secrets are **never** written to persistent storage.
+5. **Hostile-Input Worker Isolation & Cancellation:** Every heavy or untrusted binary operation (envelope seal/open/verify, Argon2id, PNG/BMP/JPEG decode/resize/crop/embed/extract, EXIF/metadata parsing, GhostPay `A256GCM-PW`) runs in dedicated ES module Web Workers (`crypto-worker.ts`, `stego-worker.ts`) with single-active-job domain slots, cooperative `AbortSignal` cancellation, KDF-scaled timeouts (accounting for 2× Argon2id cost when sealing dual-password `GENV` v2 envelopes on Tor Safer), cross-realm `SharedArrayBuffer` rejection, stale-generation UI guards, and best-effort `.fill(0)` buffer wiping.
+6. **Fail-Closed Framing & Clickjacking Defense:** Both `index.html` (`src/main.ts`) and standalone `extract.html` (`src/extract-main.ts`) inject strict `<meta http-equiv="Content-Security-Policy">` at build time, provide accessible `<noscript>` Tor Safest guidance and `file://` loopback guidance, enforce a fail-closed top-frame guard (`window.top !== window.self`), disable browser spellcheck/autofill on secret fields, and forbid untrusted `innerHTML` / active-content previews.
 
 ---
 
@@ -19,140 +25,212 @@
 
 ```mermaid
 flowchart TD
-  subgraph Entry["Application Entry & UI (src/main.ts, src/ui/ - Zero Untrusted innerHTML)"]
-    Main["src/main.ts (Frame Guard + Boot)"]
-    Nav["Views: Create | Open | Verify | GhostPay | Help | About"]
-    Session["Ephemeral In-Memory Session Store (Clear Session)"]
+  subgraph Entries["Multi-Page Static Entrypoints (Zero Untrusted innerHTML)"]
+    Main["index.html -> src/main.ts\n(Full App: Create | Open | Verify | GhostPay | Help | About)"]
+    Extract["extract.html -> src/extract-main.ts\n(Standalone Extractor: Drop/Pick/Paste -> PNG/JPEG/BMP/GENV)"]
+  end
+
+  subgraph UI["UI & Session Layer (src/ui/)"]
+    Views["Views + Metadata Inspector + Export Profiles + Policy Manager"]
+    Session["Ephemeral In-Memory Session Store (Clear Session != Persistent Policy Wipe)"]
     DL["Explicit Download Confirmation (Sanitized Basename)"]
   end
 
-  subgraph Workers["Worker Isolation Layer (src/workers/ - Transfer, Abort, Timeout, Terminate)"]
-    CryptoW["crypto-worker.ts (GENV, GEAR, GEKB, GhostPay PW)"]
-    StegoW["stego-worker.ts (PNG Single-Pass Codec, Metadata, GES1)"]
+  subgraph OptInStore["Isolated Opt-In Storage Boundary (Top-Level Module)"]
+    PolicyStore["src/policy-store/ -> assets/policy-store-[hash].js\n(Sole localStorage + storage-event adapter; zero plaintext)"]
   end
 
-  subgraph Core["Pure Domain Modules (Zero DOM, Zero Network, Zero Storage)"]
-    Shared["src/shared/ (Errors, Constants, Sanitizer, CRC-32, Zeroize)"]
-    Crypto["src/crypto/ (@noble/*: Argon2id, AEAD, HPKE, ChaCha20, Keys, Passphrase Gen)"]
-    Env["src/envelope/ (GENV v1, keyCommit, Chunks, Padding, GEAR v1)"]
-    Png["src/png/ (GE05-A Preflight, GE05-B IDAT, GE05-C RGBA8 Codec, Metadata)"]
-    Stego["src/stego/ (GES1 LSB, Upward Sparse ChaCha20 Perm, Capacity, Round-Trip)"]
-    GP["src/ghostpay/ (gpr.json, #gpi=v1., Invoice v1/v2, SignedReceipt v1, secp256k1)"]
-    Help["src/help/ (26 Offline Topics, Inline Safe SVGs, Interactive Demos)"]
+  subgraph Workers["Worker Isolation Layer (src/workers/)"]
+    Client["client.ts (Main-Thread Bridge: Session RAM + PolicyStore RPC)"]
+    CryptoW["crypto-worker.ts\n(GENV v1 & v2 Deniable, GEAR v1, GEKB v1, GhostPay PW)"]
+    StegoW["stego-worker.ts\n(Unified CarrierAdapter: PNG/BMP/JPEG, ImageOps, Metadata)"]
   end
 
-  Main --> Nav
-  Nav --> Session
-  Nav --> CryptoW
-  Nav --> StegoW
-  Nav --> GP
-  Nav --> Help
-  Nav --> DL
+  subgraph PureCore["Pure Domain Modules (Zero DOM, Zero Network, Zero Storage)"]
+    Shared["src/shared/ (Constants, Errors, Sanitizer, CRC-32, Wipe)"]
+    Crypto["src/crypto/ (@noble/*: AES-256-GCM + fallback, XChaCha20, Argon2id, HPKE)"]
+    Env["src/envelope/ (GENV v1 frozen + GENV v2 Deniable Dual-Compartment + GEAR)"]
+    PolicyCore["src/policy/ (Pure Policy Types, Validation & CAS Transitions)"]
+    Meta["src/metadata/ (EXIF TIFF + PNG Text/eXIf Codec + Profile Registry + Inspector)"]
+    Png["src/png/ (Preserved GE05-A/B + GE05-C RGBA8 Codec & Metadata)"]
+    Bmp["src/bmp/ (Bounded 1/4/8/16/24/32-bit Pure-TS BMP Codec)"]
+    Jpeg["src/jpeg/ (Bounded Baseline/Extended/Progressive JPEG & DCT Codec)"]
+    Stego["src/stego/ (GES1 Pixel LSB + GEJ1 JPEG DCT AC 2<=|c|<=1023 LSB + Sparse Perm)"]
+    Carriers["src/carriers/ (Unified CarrierAdapter + Pure-TS ImageOps + Future Interfaces)"]
+    GP["src/ghostpay/ (Strict Data-Only GhostPay@79389d42 Interop)"]
+    Help["src/help/ (26+ Offline Topics, Diagrams, Demos)"]
+  end
+
+  Main --> Views
+  Main --> PolicyStore
+  Extract --> Views
+  Extract --> PolicyStore
+  Views --> Session
+  Views --> PolicyStore
+  Views --> PolicyCore
+  Views --> Client
+  Views --> Carriers
+  Views --> Meta
+  Views --> Crypto
+  Views --> GP
+  Views --> Help
+  Views --> DL
+  Client --> PolicyStore
+  Client --> CryptoW
+  Client --> StegoW
+  PolicyStore --> PolicyCore
+  PolicyStore --> Shared
   CryptoW --> Env
   CryptoW --> Crypto
+  CryptoW --> PolicyCore
   CryptoW --> GP
+  StegoW --> Carriers
   StegoW --> Stego
-  StegoW --> Png
-  Env --> Crypto
-  Env --> Shared
+  StegoW --> Meta
+  Carriers --> Png
+  Carriers --> Bmp
+  Carriers --> Jpeg
+  Carriers --> Stego
+  Carriers --> Meta
   Stego --> Png
+  Stego --> Bmp
+  Stego --> Jpeg
+  Stego --> Meta
   Stego --> Crypto
-  Stego --> Shared
+  Stego --> Env
+  Env --> Crypto
+  Env --> PolicyCore
+  Env --> Shared
   Png --> Shared
+  Bmp --> Shared
+  Jpeg --> Meta
+  Jpeg --> Shared
+  Meta --> Shared
   Crypto --> Shared
   GP --> Shared
+  Help --> Crypto
+  Help --> Stego
+  Help --> Meta
   Help --> Shared
 ```
 
 ---
 
-## 3. Exact Directory Layout & Enforced Boundary Matrix
+## 3. Exact Directory Layout & Automated Boundary Matrix
 
 ```text
+index.html                         # Main application HTML entrypoint (PRODUCTION_CSP_SLOT)
+extract.html                       # Standalone extractor HTML entrypoint (PRODUCTION_CSP_SLOT)
 src/
-├── main.ts                        # Bootstraps app, hides static file:// banner, enforces top-frame guard
-├── shared/                        # Zero-dep constants, typed errors, filename sanitizer, CRC-32, zeroize
-│   ├── constants.ts
-│   ├── errors.ts
-│   ├── crc32.ts
-│   ├── sanitize.ts
+├── main.ts                        # Full app bootstrap, top-frame guard, navigation shell
+├── extract-main.ts                # Standalone extractor bootstrap (minimal extraction-only shell)
+├── shared/                        # Zero-dep constants, typed errors, sanitizer, CRC-32, wipeBytes
+├── crypto/                        # Audited pure-JS crypto (@noble/hashes, ciphers, curves)
+├── policy/                        # 100% pure, DOM-free, storage-free policy types & CAS evaluator
+│   ├── types.ts                   # ExpirationPolicy, PolicyRecord, PolicyEvaluation types
+│   ├── evaluate.ts                # Policy validation, clock-skew checks, CAS transition logic
 │   └── index.ts
-├── crypto/                        # Audited pure-JS crypto (@noble/hashes, @noble/ciphers, @noble/curves)
-│   ├── random.ts                  # CSPRNG + diceware/random passphrase generator
-│   ├── aead.ts                    # XChaCha20-Poly1305, AES-256-GCM (async WebCrypto + @noble fallback), raw ChaCha20 keystream
-│   ├── kdf.ts                     # Argon2id (strict bounds + onProgress), HKDF-SHA256, SHA-256, constantTimeEqual
-│   ├── hpke.ts                    # RFC 9180 HPKE Base (0x0020/0x0001/0x0003) + DeriveKeyPair for KATs
-│   ├── keys.ts                    # X25519 keygen/validation, strict BIP-350 Bech32m (gepub1/gesec1), fingerprints, GEKB .gekey
+├── policy-store/                  # SOLE browser localStorage & window "storage" adapter
+│   ├── store.ts                   # Injectable StorageLike + async lease-settle CAS + cross-tab sync
 │   └── index.ts
-├── envelope/                      # GENV v1 binary format, keyCommit, chunked stream, padding, GEAR v1
-│   ├── format.ts
-│   ├── archive.ts
-│   ├── padding.ts
-│   ├── seal.ts
-│   ├── open.ts
+├── envelope/
+│   ├── format.ts                  # GENV v1 framing + v1/v2 version dispatcher
+│   ├── deniable.ts                # GENV v2 fixed dual-compartment deniable format, seal, open
+│   ├── archive.ts                 # GEAR v1 multi-file archive
+│   ├── padding.ts                 # Size-bucket & fixed-compartment padding
+│   ├── seal.ts                    # GENV v1 & unified seal facade
+│   ├── open.ts                    # GENV v1 & unified open/inspect facade
 │   └── index.ts
-├── png/                           # Preserved GE05-A/B + new GE05-C single-pass RGBA8 codec & metadata inspector
-│   ├── preflight.ts               # (PRESERVED GE05-A)
-│   ├── decode.ts                  # (PRESERVED GE05-B)
-│   ├── decode-worker.ts           # (PRESERVED GE05-B worker carve-out)
-│   ├── decode-client.ts           # (PRESERVED GE05-B worker client carve-out)
-│   ├── codec.ts                   # (NEW GE05-C) Single-pass bounded RGBA8 decoder + stripped RGB8/RGBA8 PNG encoder
-│   ├── metadata.ts                # (NEW GE05-C) Non-inflating ancillary chunk inspector
+├── metadata/
+│   ├── types.ts                   # MetadataField, MetadataDiffEntry, ProfileId, WorkflowCategory
+│   ├── exif.ts                    # Bounded pure-TS TIFF/EXIF parser & writer (APP1 / PNG eXIf)
+│   ├── png-meta.ts                # PNG tEXt / uncompressed iTXt / pHYs / sRGB / gAMA / eXIf codec
+│   ├── profiles.ts                # Versioned compatibility profile registry (Camera/Editor/AI/Generic)
+│   ├── inspector.ts               # Safe-default scrubber, format validator, MetadataDiff inspector
 │   └── index.ts
-├── stego/                         # GES1 PNG LSB steganography engine
-│   ├── capacity.ts
-│   ├── permutation.ts             # Upward partial sparse Fisher-Yates (ChaCha20 counter=0, u32 BE, top6Hash)
-│   ├── png-stego.ts               # Embed, extract, in-place PSNR, mandatory local round-trip verify
+├── png/                           # Preserved GE05-A/B + GE05-C single-pass RGBA8 codec + metadata
+├── bmp/                           # Bounded pure-TS BMP decoder (1..32-bit) & 24/32-bit encoder
+├── jpeg/                          # Bounded pure-TS Baseline/Extended/Progressive JPEG & DCT codec
+├── stego/
+│   ├── capacity.ts                # PNG, BMP, JPEG capacity helpers
+│   ├── permutation.ts             # Upward partial sparse ChaCha20 Fisher-Yates permutation
+│   ├── pixel-ges1.ts              # Shared GES1 pixel-domain LSB engine (reused by PNG & BMP)
+│   ├── png-stego.ts               # PNG GES1 embed/extract/round-trip (preserves v1 public API)
+│   ├── bmp-stego.ts               # BMP GES1 embed/extract/round-trip
+│   ├── jpeg-stego.ts              # JPEG GEJ1 quantized luminance AC DCT 2<=|c|<=1023 magnitude-LSB
 │   └── index.ts
-├── ghostpay/                      # Clean-room data-only GhostPay adapter (mirrors GhostPay@79389d42)
-│   ├── json.ts
-│   ├── base64url.ts
-│   ├── registry.ts
-│   ├── invoice.ts
-│   ├── receipt.ts
+├── carriers/
+│   ├── types.ts                   # Unified CarrierAdapter interface + FutureCarrierSpec interfaces
+│   ├── image-ops.ts               # Pure-TS RGBA8 resize (bilinear/area), crop, EXIF orientation
+│   ├── adapters.ts                # Concrete PNG, BMP, JPEG CarrierAdapter registry & magic detector
+│   ├── future-interfaces.ts       # Typed interfaces for WAV, FLAC, WebP, TIFF, AVIF, GIF, MP4, WebM, PDF
 │   └── index.ts
-├── workers/                       # Browser Web Worker orchestration (single active job per domain)
-│   ├── protocol.ts
-│   ├── crypto-worker.ts
-│   ├── stego-worker.ts
-│   ├── client.ts
-│   └── index.ts
-├── help/                          # 26 offline Help topics, inline SVG builders, local interactive demos
-│   ├── topics.ts
-│   ├── diagrams.ts
-│   ├── demos.ts
-│   └── index.ts
-└── ui/                            # Zero-framework accessible DOM application
-    ├── dom.ts                     # Safe DOM factory (textContent only; zero untrusted innerHTML)
-    ├── state.ts                   # Ephemeral in-memory session state + Clear Session
-    ├── qr.ts                      # Pure-TS local SVG QR generator (uppercase Bech32m Alphanumeric & byte <= 213 B)
-    ├── styles/
-    │   └── app.css                # Circuit Drift Labs dark-mode + light/system/forced-colors CSS
-    ├── components/                # dropzone.ts, progress.ts, modal.ts, notices.ts, password-field.ts
-    └── views/                     # create-view.ts, open-view.ts, verify-view.ts, ghostpay-view.ts, help-view.ts, about-view.ts
+├── ghostpay/                      # Preserved strict data-only GhostPay@79389d42 adapter
+├── workers/                       # protocol.ts, crypto-worker.ts, stego-worker.ts, client.ts
+├── help/                          # 26+ offline Help topics, diagrams, interactive local demos
+└── ui/                            # Zero-framework WCAG 2.2 AA DOM app + standalone extractor view
 ```
 
-### 3.1 Automated Import-Boundary Enforcement (`scripts/check-boundaries.mjs`)
+### 3.1 Automated Import & Runtime Boundary Rules (`scripts/check-boundaries.mjs` & `scripts/check-dist.mjs`)
 
-| Module | Allowed Internal Imports | Allowed External Deps | Explicitly Forbidden |
+| Module | Allowed Internal Imports | Allowed External Deps | Forbidden APIs / Invariants |
 | --- | --- | --- | --- |
-| `src/shared/` | None | None | DOM, Node builtins, external pkgs |
-| `src/crypto/` | `src/shared/` | `@noble/hashes`, `@noble/ciphers`, `@noble/curves` | DOM, `fetch`, storage, `pako`, `png`, `ui` |
-| `src/envelope/` | `src/shared/`, `src/crypto/` | None | DOM, `fetch`, storage, `png`, `stego`, `ui` |
-| `src/png/` (core) | `src/shared/` | `pako` | DOM, canvas, `fetch`, storage, `crypto`, `ui` *(carve-out: preserved `decode-client.ts` & `decode-worker.ts` retain their GE05-B Worker APIs)* |
-| `src/stego/` | `src/shared/`, `src/png/`, `src/crypto/`, `src/envelope/` | None | DOM, canvas, `fetch`, storage, `ghostpay`, `ui` |
-| `src/ghostpay/` | `src/shared/` | `@noble/curves`, `@noble/hashes`, `@noble/ciphers` | DOM, `fetch`, wallet, RPC, storage, `png`, `ui` |
-| `src/workers/` | `src/shared/`, `src/crypto/`, `src/envelope/`, `src/png/`, `src/stego/`, `src/ghostpay/` | None | DOM `document`, `fetch`, storage |
-| `src/help/` | `src/shared/`, `src/crypto/` (fingerprint/key demo helpers), `src/stego/capacity` | None | `fetch`, storage, external URLs |
-| `src/ui/` | `src/shared/`, `src/workers/`, `src/ghostpay/`, `src/help/`, `src/crypto/` (keygen/fingerprint/passphrase only) | None | `fetch`, `XMLHttpRequest`, `WebSocket`, `localStorage`, `sessionStorage`, `indexedDB`, `serviceWorker`, `innerHTML` |
-| `src/main.ts` | `src/ui/` | None | `fetch`, storage, `innerHTML` |
+| `src/shared/` | `shared` | None | DOM, storage, network, external packages |
+| `src/crypto/` | `crypto`, `shared` | `@noble/hashes`, `@noble/ciphers`, `@noble/curves` | DOM, storage, network, `pako`, `getImageData` |
+| `src/policy/` | `policy`, `shared` | None | **ZERO DOM, ZERO storage, ZERO network** (safe for workers & Node) |
+| `src/policy-store/` | `policy-store`, `policy`, `shared` | None | Network, `indexedDB`, `sessionStorage`, `BroadcastChannel`, `SharedWorker`, `serviceWorker`, cookies, `innerHTML`. **Sole module** permitted to use `localStorage` and `window.addEventListener("storage", ...)`. |
+| `src/envelope/` | `envelope`, `crypto`, `policy`, `shared` | None | DOM, storage, `policy-store`, network, carriers |
+| `src/metadata/` | `metadata`, `shared` | None | DOM, storage, network, `pako` |
+| `src/png/` | `png`, `shared` | `pako` | DOM/Canvas/storage/network (preserved GE05-B carve-out for `decode-client.ts`/`decode-worker.ts`); ancillary chunks passed in as raw `{ type, data }[]` from `carriers`/`metadata` |
+| `src/bmp/` | `bmp`, `shared` | None | DOM, Canvas, storage, network |
+| `src/jpeg/` | `jpeg`, `metadata`, `shared` | None | DOM, Canvas, storage, network |
+| `src/stego/` | `stego`, `png`, `bmp`, `jpeg`, `metadata`, `crypto`, `envelope`, `shared` | None | DOM, Canvas, storage, network |
+| `src/carriers/` | `carriers`, `png`, `bmp`, `jpeg`, `stego`, `metadata`, `shared` | None | DOM, Canvas, storage, network |
+| `src/ghostpay/` | `ghostpay`, `shared` | `@noble/curves`, `@noble/hashes`, `@noble/ciphers` | DOM, storage, network, wallet/RPC |
+| `src/workers/` | `workers`, `shared`, `crypto`, `policy`, `envelope`, `metadata`, `png`, `bmp`, `jpeg`, `stego`, `carriers`, `ghostpay` *(+ `policy-store` ONLY in `src/workers/client.ts`!)* | None | `document`, network; `crypto-worker.ts` & `stego-worker.ts` strictly forbid `policy-store`, `localStorage`, and DOM |
+| `src/help/` | `help`, `shared`, `crypto`, `stego`, `metadata` | None | Network, storage, external URLs |
+| `src/ui/` | `ui`, `shared`, `policy`, `policy-store`, `metadata`, `carriers`, `workers`, `ghostpay`, `help`, `crypto` | None | Network, `innerHTML`, `getImageData`, direct `localStorage` |
+| `src/main.ts` | `ui`, `shared`, `policy`, `policy-store` | None | Network, `innerHTML`, direct `localStorage` |
+| `src/extract-main.ts` | `ui`, `shared`, `policy`, `policy-store` | None | Network, `innerHTML`, direct `localStorage`, create-only views (`create-view.ts`, `help-view.ts`, `about-view.ts`) |
+
+**Built Artifact Verification (`scripts/check-dist.mjs`):**
+- Explicitly asserts that **BOTH `dist-web/index.html` AND `dist-web/extract.html` exist**, and validates strict CSP, zero inline `<script>`/`<style>`/`style=`, and zero remote asset URLs on **every** `*.html` file in `dist-web/`.
+- `vite.config.ts` isolates `src/policy-store/**` via Rollup `manualChunks` into `assets/policy-store-[hash].js`.
+- `scripts/check-dist.mjs` explicitly asserts that **`assets/policy-store-*.js` exists** (preventing silent chunk-name drift), forbids `localStorage` and `StorageEvent`/`addEventListener("storage"` in **every** JS/MJS artifact in `dist-web/` **except** `assets/policy-store-*.js`, and globally forbids `fetch(`, `XMLHttpRequest`, `WebSocket`, `EventSource`, `sendBeacon`, `BroadcastChannel`, `SharedWorker`, `sessionStorage`, `indexedDB`, `serviceWorker`, `document.cookie`, `getImageData`, `eval(`, `new Function`, `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, and `window.ethereum` across **all** artifacts including `policy-store-*.js`.
+- `scripts/build-offline.mjs` explicitly asserts both `dist-web/index.html` and `dist-web/extract.html` exist and documents both URLs in `OFFLINE_README.txt`.
 
 ---
 
-## 4. Frozen TypeScript Contracts
+## 4. Static Deployment, Multi-Page Build & I2P Compatibility
+
+1. **Multi-Page Vite Configuration (`vite.config.ts`):**
+   - `base: "./"`, `modulePreload: false`, `assetsInlineLimit: 0`, `sourcemap: false`, `worker: { format: "es" }`.
+   - `build.rollupOptions.input`: `{ main: resolve(__dirname, "index.html"), extract: resolve(__dirname, "extract.html") }`.
+   - Production CSP injected into BOTH `index.html` and `extract.html`:
+     ```text
+     default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; worker-src 'self'; connect-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'
+     ```
+   - Deliberately omits `upgrade-insecure-requests` so `http://127.0.0.1` offline loopback and `http://*.i2p/` eepsites load without browser HTTPS upgrades.
+2. **I2P Non-Secure Context Resilience (`http://*.i2p/`):**
+   - On HTTP-only `.i2p` origins, `window.isSecureContext === false`: `crypto.subtle`, `navigator.clipboard`, `navigator.locks`, `caches`, and `crypto.randomUUID` are absent, while `crypto.getRandomValues` and Web Workers remain available.
+   - All cryptography runs with zero hard dependency on `crypto.subtle` (`AES-256-GCM` transparently uses bit-identical `@noble/ciphers/aes.js`; `XChaCha20-Poly1305`, `Argon2id`, `HKDF-SHA256`, `HPKE X25519` are 100% pure JS).
+   - `src/workers/client.ts` increases the online worker boot watchdog from `2.5s` to `10s` to accommodate high-latency multi-hop I2P tunnels while preserving immediate fallback when `navigator.onLine === false` or `worker.onerror` fires.
+   - `src/ui/dom.ts` centralizes clipboard copy fallback (`navigator.clipboard.writeText` -> user-gesture `execCommand("copy")` fallback -> selectable text status notice) and clipboard image import (`paste` event `clipboardData.items` works even on non-secure HTTP, supplemented by `navigator.clipboard.read` when available).
+   - Zero Secure-Context-only APIs (`navigator.locks`, `crypto.randomUUID`, `showSaveFilePicker`, `navigator.storage.persist`) are ever used.
+3. **Deterministic Offline Packaging (`scripts/build-offline.mjs`):**
+   - Packages both `index.html` and `extract.html` plus all `./assets/*`, `OFFLINE_README.txt`, and `THIRD_PARTY_LICENSES.txt` into byte-reproducible `ghostenvelope-offline.tar.gz` and `ghostenvelope-offline.zip` with `SHA256SUMS.txt` mirrored to `dist-web/offline/`.
+4. **Carrier-Neutral Worker Error Messages (`src/workers/protocol.ts`):**
+   - Static error prose in `STATIC_CODE_MESSAGES` / `STATIC_REASON_MESSAGES` uses carrier-neutral terminology (e.g., `"The selected carrier file is invalid or unsupported."`) so PNG, BMP, and JPEG errors remain accurate while keeping every `code` and `reason` identifier 100% backwards-compatible.
+
+---
+
+## 5. Core v2 Error Codes & Unified Interfaces
+
+### 5.1 Extended Error Codes (`src/shared/errors.ts` & `src/workers/protocol.ts`)
+
+Preserves all 11 v1 error codes unchanged and adds 2 explicit v2 policy codes (registered in `VALID_ERROR_CODES`, `STATIC_CODE_MESSAGES`, and `STATIC_REASON_MESSAGES`):
 
 ```ts
-// --- Shared Errors (src/shared/errors.ts) ---
 export type GhostEnvelopeErrorCode =
   | "UNSUPPORTED_FORMAT"
   | "UNSUPPORTED_VERSION"
@@ -164,249 +242,16 @@ export type GhostEnvelopeErrorCode =
   | "RESOURCE_LIMIT"
   | "CANCELLED"
   | "INVALID_KEY"
-  | "GHOSTPAY_VALIDATION_FAILED";
-
-export interface GhostEnvelopeError {
-  readonly code: GhostEnvelopeErrorCode;
-  readonly reason: string;
-  readonly message: string;
-  readonly offset?: number;
-}
-
-export type Result<T> =
-  | { readonly ok: true; readonly value: T }
-  | { readonly ok: false; readonly error: GhostEnvelopeError };
-
-// --- Crypto & Keys (src/crypto/) ---
-export type AeadSuite = "xchacha20-poly1305" | "aes-256-gcm";
-export type Argon2Preset = "mobile-tor" | "standard" | "high";
-
-export interface Argon2Params {
-  readonly memoryKiB: number; // [19456, 131072]
-  readonly iterations: number; // [2, 6]; m * t <= 393216
-  readonly parallelism: 1;
-}
-
-export interface KeyPair {
-  readonly publicKey: Uint8Array;      // 32 bytes
-  readonly privateKey: Uint8Array;     // 32 bytes (caller wipes on session clear)
-  readonly publicKeyEncoded: string;   // gepub1...
-  readonly privateKeyEncoded: string;  // gesec1...
-  readonly fingerprint: string;        // XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX
-}
-
-// --- Envelope & Archive (src/envelope/) ---
-export type PayloadKind =
-  | "file"
-  | "note"
-  | "archive"
-  | "ghostpay-payment-request"
-  | "ghostpay-receipt";
-
-export interface ArchiveFileEntry {
-  readonly filename: string;
-  readonly mimeType: string;
-  readonly bytes: Uint8Array;
-}
-
-export type RecipientSpec =
-  | { readonly type: "password"; readonly password: string; readonly preset?: Argon2Preset; readonly params?: Argon2Params }
-  | { readonly type: "x25519"; readonly publicKey: Uint8Array };
-
-export interface SealRequest {
-  readonly kind: PayloadKind;
-  readonly payload?: Uint8Array;                 // required unless kind === "archive" with archiveEntries
-  readonly archiveEntries?: readonly ArchiveFileEntry[];
-  readonly filename?: string;
-  readonly mimeType?: string;
-  readonly aead?: AeadSuite;                     // default "xchacha20-poly1305"
-  readonly recipients: readonly RecipientSpec[]; // 1..16; max 1 password slot; params overrides preset if both set
-  readonly padding?: boolean;                    // default true for <= 1 MiB in Standard mode
-  readonly chunkSizeExp?: number;                // 14..20, default 16 (64 KiB)
-}
-
-export type UnlockCredential =
-  | { readonly type: "password"; readonly password: string }
-  | { readonly type: "x25519"; readonly privateKey: Uint8Array };
-
-export interface EnvelopeInspection {
-  readonly version: 1;
-  readonly aead: AeadSuite;
-  readonly padded: boolean;
-  readonly chunkSizeBytes: number;
-  readonly chunkCount: number;
-  readonly totalBytes: number;
-  readonly headerBytes: number;
-  readonly hasPasswordSlot: boolean;
-  readonly passwordKdf?: Argon2Params;
-  readonly recipientKeySlotCount: number;
-}
-
-export interface OpenedEnvelope {
-  readonly kind: PayloadKind;
-  readonly payload: Uint8Array;
-  readonly archiveEntries?: readonly ArchiveFileEntry[]; // populated when kind === "archive"
-  readonly filename: string;
-  readonly mimeType: string;
-  readonly aead: AeadSuite;
-  readonly padded: boolean;
-  readonly authenticated: true;
-}
-
-// --- Steganography (src/stego/) ---
-export type PlacementMode = "standard" | "keyed";
-
-export interface StegoEmbedOptions {
-  readonly lsbDepth?: 1 | 2;           // default 1
-  readonly placement?: PlacementMode;  // default "standard"
-  readonly placementKey?: string;      // required iff placement === "keyed"
-}
-
-export interface StegoExtractOptions {
-  readonly placement?: PlacementMode;  // default "standard"
-  readonly placementKey?: string;      // required iff placement === "keyed"
-}
-
-export interface StegoEmbedResult {
-  readonly outputPng: Uint8Array;
-  readonly verifiedRoundTrip: true;
-  readonly width: number;
-  readonly height: number;
-  readonly eligiblePixels: number;
-  readonly totalEligibleChannels: number;
-  readonly modifiedChannels: number;
-  readonly capacityMaxBytes: number;
-  readonly capacityUsedBytes: number;
-  readonly utilizationPercent: number;
-  readonly psnrDb: number;             // Infinity if modifiedChannels === 0
-  readonly strippedChunks: readonly string[];
-}
-
-export interface StegoExtractResult {
-  readonly envelopeBytes: Uint8Array;
-  readonly lsbDepth: 1 | 2;
-  readonly placement: PlacementMode;
-  readonly width: number;
-  readonly height: number;
-}
-
-export interface PngCarrierInspection {
-  readonly width: number;
-  readonly height: number;
-  readonly bitDepth: 1 | 2 | 4 | 8 | 16;
-  readonly colorType: 0 | 2 | 3 | 4 | 6;
-  readonly interlaced: boolean;
-  readonly eligiblePixels: number;
-  readonly capacity1BitBytes: number;
-  readonly capacity2BitBytes: number;
-  readonly hasStandardStegoHeader: boolean;
-  readonly ancillaryChunks: readonly { readonly type: string; readonly byteLength: number; readonly preview?: string }[];
-}
-
-// --- GhostPay Data-Only Adapter (src/ghostpay/) ---
-export type GhostPayTrustStatus =
-  | "invalid-signature"
-  | "valid-signature-unpinned"
-  | "trusted-pinned-signer"
-  | "encrypted-passphrase-locked";
-
-export interface GhostPayLockedInspection {
-  readonly artifactType: "payment-request";
-  readonly trustStatus: "encrypted-passphrase-locked";
-  readonly claimedChainId: number;
-  readonly claimedChainName: string;
-  readonly chainRecognized: boolean;
-  readonly isTestnet: boolean;
-  readonly claimedSignerPublicKey: string;
-  readonly kdf: { readonly N: number; readonly r: number; readonly p: number };
-  readonly rawCanonicalBytes: Uint8Array;
-}
-
-export interface GhostPayUnlockedInspection {
-  readonly artifactType: "payment-request" | "signed-receipt";
-  readonly trustStatus: "invalid-signature" | "valid-signature-unpinned" | "trusted-pinned-signer";
-  readonly chainId: number;
-  readonly chainName: string;
-  readonly chainRecognized: boolean;
-  readonly isTestnet: boolean;
-  readonly assetSymbol: string;
-  readonly assetAddress: string;
-  readonly assetRecognized: boolean;
-  readonly amountMinorUnits?: string;
-  readonly formattedAmount?: string;
-  readonly fiatDisplay?: string;
-  readonly recipientAddress: string;
-  readonly signerPublicKey: string;
-  readonly invoiceDigest?: string;
-  readonly txHash?: string;
-  readonly expiresAt?: number;
-  readonly isExpired?: boolean;
-  readonly memo?: string;
-  readonly lineItemCount?: number;
-  readonly rawCanonicalBytes: Uint8Array;
-}
-
-export type GhostPayInspection = GhostPayLockedInspection | GhostPayUnlockedInspection;
-
-// --- Frozen Worker Client Contract (src/workers/client.ts) ---
-export interface WorkerCallOptions {
-  readonly signal?: AbortSignal;
-  readonly timeoutMs?: number;
-  readonly onProgress?: (percent: number, stage: string) => void;
-}
-
-export interface GhostEnvelopeWorkerClient {
-  sealEnvelope(req: SealRequest, opts?: WorkerCallOptions): Promise<Result<Uint8Array>>;
-  openEnvelope(bytes: Uint8Array, cred: UnlockCredential, opts?: WorkerCallOptions): Promise<Result<OpenedEnvelope>>;
-  inspectEnvelope(bytes: Uint8Array, opts?: WorkerCallOptions): Promise<Result<EnvelopeInspection>>;
-  exportKeyBackup(privateKey: Uint8Array, password: string, preset?: Argon2Preset, opts?: WorkerCallOptions): Promise<Result<Uint8Array>>;
-  importKeyBackup(backupBytes: Uint8Array, password: string, opts?: WorkerCallOptions): Promise<Result<KeyPair>>;
-  inspectGhostPay(bytes: Uint8Array, opts?: { pinnedSigner?: string; passphrase?: string } & WorkerCallOptions): Promise<Result<GhostPayInspection>>;
-  inspectPngCarrier(pngBytes: Uint8Array, opts?: WorkerCallOptions): Promise<Result<PngCarrierInspection>>;
-  embedInPng(pngBytes: Uint8Array, envelopeBytes: Uint8Array, embedOpts?: StegoEmbedOptions, opts?: WorkerCallOptions): Promise<Result<StegoEmbedResult>>;
-  extractFromPng(pngBytes: Uint8Array, extractOpts?: StegoExtractOptions, opts?: WorkerCallOptions): Promise<Result<StegoExtractResult>>;
-}
+  | "GHOSTPAY_VALIDATION_FAILED"
+  | "ENVELOPE_EXPIRED"       // v2: expired by timestamp, extraction limit, local revocation, or deleted device key
+  | "STORAGE_UNAVAILABLE";   // v2: fail-closed when opt-in local policy/device-bound storage is unavailable or corrupted
 ```
 
----
+### 5.2 Key Module Interfaces
 
-## 5. Worker Lifecycle, KDF-Scaled Timeouts, and GE05-A/B Compatibility
-
-- Preserved GE05-A/B functions (`validatePngPreflight`, `validatePngDecode`, `validatePngDecodeInWorker`) keep their existing return types (`{ ok: true; info }`), `DEFAULT_PNG_LIMITS.maxFileBytes = 16 MiB`, `5_000 ms` default timeout, and `DECODE_BUSY` reason so all 190 existing tests remain 100% green without breakage.
-- New `src/workers/client.ts` enforces one active job per domain slot (`crypto` slot and `stego` slot; concurrent call returns `RESOURCE_LIMIT` / `JOB_BUSY` without copying), rejects cross-realm `SharedArrayBuffer`, transfers bounded buffer snapshots, wires `@noble/hashes` `argon2idAsync` `onProgress` to UI progress bars, and terminates workers on every exit (success, abort, timeout, error).
-- **KDF-Scaled Timeouts (Tor Browser Safer Support):**
-  - PNG inspect / extract: `15,000 ms` default (`45,000 ms` max).
-  - PNG embed + round-trip verify: `45,000 ms` default (`90,000 ms` max).
-  - Crypto / Argon2id / GhostPay `A256GCM-PW`: `60,000 ms` base, scaling up to `180,000 ms` for valid high `m * t` headers so pure-JS no-JIT Tor Browser Safer can always unlock legitimate envelopes while `AbortSignal` allows instant user cancellation.
-
----
-
-## 6. Vite 7 Production Build, CSP, QR Code, and Offline Distribution
-
-### 6.1 Required `vite.config.ts` & Build Separation
-
-- **Library build (`tsconfig.build.json` -> `dist/`):** Compiles library modules (`src/png`, `src/crypto`, `src/envelope`, `src/stego`, `src/ghostpay`, `src/shared`) to Node-ESM-loadable `.js` + `.d.ts` (preserving `import('./dist/png/index.js')` CI smoke check).
-- **Web app build (`vite build` -> `dist-web/`):**
-  - `base: "./"` (relative paths work identically at `/ghostenvelope/` on GitHub Pages and local offline servers).
-  - `worker: { format: "es" }` (emits external same-origin ES module worker files compatible with `worker-src 'self'`).
-  - `build: { outDir: "dist-web", modulePreload: false, assetsInlineLimit: 0, target: "es2022" }` — disables Vite's `modulePreload` polyfill (which otherwise injects `fetch()`, violating `connect-src 'none'`) and prevents inlining assets/workers as `data:`/`blob:` URIs.
-  - Styles loaded via `<link rel="stylesheet" href="./src/ui/styles/app.css">` in `index.html` (zero CSS-in-JS imports breaking `tsc`).
-  - **Production CSP Injection:** A tiny Vite build plugin injects the strict `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; worker-src 'self'; connect-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'">` into `dist-web/index.html` (avoiding `vite dev` HMR breakage while guaranteeing strict production CSP). UI uses native `<progress>` and CSS classes — **zero** inline `style="..."` attributes!
-
-### 6.2 `file://` & Tor Safest Static Fallback
-
-- `index.html` includes:
-  1. A `<noscript>` block informing Tor Browser Safest users that local cryptography requires JavaScript and providing safe offline instructions without telling them to weaken global Tor settings blindly.
-  2. A static `#boot-fallback` banner visible before JS executes, explaining that browsers block ES modules over raw `file://` and giving exact local offline commands (`python3 -m http.server 8080 --bind 127.0.0.1`). `src/main.ts` hides `#boot-fallback` immediately on boot over HTTP(S).
-
-### 6.3 Local SVG QR Generator (`src/ui/qr.ts`)
-
-- Zero-dependency pure-TypeScript QR encoder rendering inline DOM `<svg>` (no `data:` URL or canvas needed):
-  - `gepub1...` public keys (uppercase Bech32m, 65 chars) encoded in QR Alphanumeric mode (ECC-M, Version 4).
-  - Small payloads / compact `.genv` base64url exports (`<= 213` raw bytes -> Version 10 ECC-M Byte mode).
-  - Private keys (`gesec1...`) are **NEVER** auto-rendered as QR codes; hidden behind explicit warning toggle if ever inspected.
-
-### 6.4 Deterministic Offline Distribution (`scripts/build-offline.mjs`)
-
-- Builds `dist-offline/` containing `ghostenvelope-offline.tar.gz` (using deterministic `--sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner`, `gzip -n`), `ghostenvelope-offline.zip` (fixed DOS timestamp), `SHA256SUMS.txt`, `OFFLINE_README.txt`, and `THIRD_PARTY_LICENSES.txt` (retaining full MIT/Zlib notices for `pako`, `@noble/hashes`, `@noble/ciphers`, `@noble/curves`).
-- `scripts/check-dist.mjs` scans `dist-web/` failing CI on any active external URL, `fetch(`, `XMLHttpRequest`, `WebSocket`, `localStorage`, `sessionStorage`, `indexedDB`, `serviceWorker`, or inline `<script>` / `style=`, while explicitly permitting passive informational `<a href="https://github.com/djshellshoxxx/ghostenvelope" rel="noopener noreferrer">` documentation links in `About / Security`.
+Detailed binary/algorithm contracts live in their dedicated companion specifications:
+- Cryptographic suites, Argon2id bounds, domain separation, and deniable construction: [`CRYPTOGRAPHIC_SPEC.md`](CRYPTOGRAPHIC_SPEC.md)
+- Wire formats (`GENV` v1, `GENV` v2, `GEAR` v1, `GEKB` v1): [`ENVELOPE_FORMAT.md`](ENVELOPE_FORMAT.md)
+- Offline expiration policies, storage schema, and CAS state machine: [`EXPIRATION_POLICY.md`](EXPIRATION_POLICY.md)
+- Unified `CarrierAdapter`, PNG/BMP/JPEG codecs, pure-TS resize/crop, and future carrier interfaces: [`CARRIER_FORMATS.md`](CARRIER_FORMATS.md)
+- Versioned metadata compatibility profiles, EXIF/PNG codecs, and field-level inspector: [`METADATA_PROFILES.md`](METADATA_PROFILES.md)
