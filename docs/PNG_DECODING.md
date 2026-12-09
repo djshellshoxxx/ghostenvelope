@@ -146,9 +146,16 @@ Base: PR #1 merged at `59c0f2605ae2bfe3573f9b4b02bd1e9a9f700e2e`;
 PR #2's existing ESM build/fuzz fix merged while this work was underway.
 This change uses the resulting main `95f6c7c135ed04f994bb3067d75a5f6b97221bc0`.
 
-Local Node 24.22.3: reproducible install, typecheck, all 189 tests, build, built
+Local Node 24.22.3: reproducible install, typecheck, all 189 initial tests, build, built
 ESM export smoke, and npm audit (zero reported vulnerabilities) passed. The
 exact candidate commit and CI evidence are recorded in the PR.
+CI then exposed an existing preflight fuzz-oracle error: truncating a PNG's
+last byte and appending that same byte reconstructs a valid file. The former
+test incorrectly required rejection. Seed `-1885881829`, path `802`, reproduced
+the failure locally. The corrected property separately checks true truncation,
+true trailing data and arbitrary suffix replacements; a deterministic reassembly
+regression preserves that counterexample. No production preflight behavior was
+changed. The final suite contains 190 tests.
 The cross-realm shared-memory regression was first observed failing (accepted
 the shared input) and then passing after replacing the instanceof check.
 An independent agent review also exercised 2,430 format/geometry cases,

@@ -51,11 +51,22 @@ describe("property: never throws, typed result", () => {
       }),
       { numRuns: 4000 },
     ));
-  it("truncation + extension of valid PNG", () =>
+  it("truncation, extension and arbitrary suffix replacement", () =>
     fc.assert(fc.property(fc.nat(base.length), fc.uint8Array({ maxLength: 32 }), (n, tail) => {
-      const r = v(cat(base.slice(0, n), tail));
-      return wellFormed(r) && (n === base.length && tail.length === 0 ? r.ok : !r.ok);
-    }), { numRuns: 2000 }));
+      const truncated = v(base.subarray(0, n));
+      const extended = v(cat(base, tail));
+      const replaced = v(cat(base.subarray(0, n), tail));
+      // A replacement suffix can restore the original (or another valid PNG).
+      // Only genuine truncation and data after the original IEND must fail.
+      return wellFormed(truncated) && wellFormed(extended) && wellFormed(replaced)
+        && truncated.ok === (n === base.length)
+        && extended.ok === (tail.length === 0);
+    }), { numRuns: 2000, seed: -1885881829 }));
+  it("accepts the CI counterexample that restores the original last CRC byte", () => {
+    const restored = cat(base.subarray(0, base.length - 1), base.subarray(base.length - 1));
+    expect(restored).toEqual(base);
+    expect(v(restored).ok).toBe(true);
+  });
   it("result deterministic", () =>
     fc.assert(fc.property(fc.uint8Array({ maxLength: 300 }), (b) => JSON.stringify(v(b)) === JSON.stringify(v(b)))));
 });
