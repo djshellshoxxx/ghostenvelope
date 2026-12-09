@@ -9,3 +9,7 @@ Errors: `code` in UNSUPPORTED_FORMAT | MALFORMED_CARRIER | RESOURCE_LIMIT (per P
 
 Out of scope: decoding, ICC/gAMA policy, ancillary metadata policy, tRNS/ancillary content validation.
 Known limits: preflight pass != safe decode; downstream decoder must still enforce limits. CRC is bytewise (~6 MB/s worst case; 16 MiB cap bounds it).
+
+[GE05-B bounded image-data checks](PNG_DECODING.md) add actual capped IDAT
+inflation, exact scanline/filter checks and a cancellable worker boundary. Their
+success still does not establish normalized pixel or envelope validity.
