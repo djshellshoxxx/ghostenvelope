@@ -1,12 +1,15 @@
 /**
- * Dedicated ES module Web Worker for GhostEnvelope PNG carrier inspection,
- * `GES1` LSB steganographic embedding (+ mandatory round-trip verification),
- * and extraction (docs/ARCHITECTURE.md §3–§5).
+ * Dedicated ES module Web Worker for GhostEnvelope steganographic carriers:
+ * - Preserved v1 PNG operations (`inspectPngCarrier`, `embedInPng`, `extractFromPng`)
+ * - Unified v2 multi-carrier operations (`inspectCarrier`, `embedCarrier`,
+ *   `extractCarrier`) across PNG, BMP, and JPEG via `src/carriers/`
+ * (docs/ARCHITECTURE.md §1 #5, §3–§5).
  *
  * Security invariants:
+ * - ZERO `localStorage`, ZERO DOM, ZERO Canvas, ZERO imports from `src/policy-store/`.
  * - Never throws uncaught errors; always posts a sanitized Result event.
  * - Emits bounded progress stages (`decoding`, `embedding`, `verifying`, `extracting`).
- * - Transfers owned, non-shared output PNG / envelope ArrayBuffers cleanly.
+ * - Transfers owned, non-shared output carrier / envelope ArrayBuffers cleanly.
  * - Best-effort wipes all transferred input copies in `finally`.
  */
 
@@ -23,6 +26,13 @@ import {
   type StegoEmbedResult,
   type StegoExtractResult,
 } from "../stego/index.js";
+import {
+  embedEnvelopeInCarrier,
+  extractEnvelopeFromCarrier,
+  inspectCarrier,
+  type CarrierEmbedResult,
+  type CarrierExtractResult,
+} from "../carriers/index.js";
 import {
   ALLOWED_PROGRESS_STAGES,
   MAX_PROGRESS_EVENTS_PER_JOB,
@@ -45,7 +55,16 @@ function collectStegoInputBuffers(data: unknown): Uint8Array[] {
   if ("pngBytes" in req && isUint8Array(req.pngBytes)) {
     inputs.push(req.pngBytes);
   }
-  if (req.op === "embedInPng" && isUint8Array(req.envelopeBytes)) {
+  if ("carrierBytes" in req && isUint8Array(req.carrierBytes)) {
+    inputs.push(req.carrierBytes);
+  }
+  if ("sourceBytes" in req && isUint8Array(req.sourceBytes)) {
+    inputs.push(req.sourceBytes);
+  }
+  if (
+    (req.op === "embedInPng" || req.op === "embedCarrier") &&
+    isUint8Array(req.envelopeBytes)
+  ) {
     inputs.push(req.envelopeBytes);
   }
   return inputs;
@@ -112,6 +131,13 @@ function postSafeResult(
       scope.postMessage(event);
     }
   } catch {
+    for (const ab of transfer) {
+      try {
+        if (ab.byteLength > 0) safeWipeBytes(new Uint8Array(ab));
+      } catch {
+        // Already detached or inaccessible.
+      }
+    }
     try {
       scope.postMessage({
         kind: "result",
@@ -139,6 +165,11 @@ export function handleStegoWorkerMessage(
   }
 
   const emitProgress = createBoundedProgressEmitter(scope);
+  const emitCarrierProgress = (fraction: number, stage: string): void => {
+    if (!ALLOWED_PROGRESS_STAGES.has(stage)) return;
+    emitProgress(Math.round(fraction * 100), stage as WorkerProgressStage);
+  };
+
   let op: StegoWorkerOp = "inspectPngCarrier";
   let resultEvent: StegoWorkerResultEvent | undefined;
   let transfers: ArrayBuffer[] = [];
@@ -232,6 +263,89 @@ export function handleStegoWorkerMessage(
           resultEvent = {
             kind: "result",
             op: "extractFromPng",
+            result: sanitizeResultError(res),
+          };
+        }
+        break;
+      }
+
+      case "inspectCarrier": {
+        op = "inspectCarrier";
+        emitProgress(10, "decoding");
+        const res = inspectCarrier(data.carrierBytes);
+        if (res.ok) {
+          emitProgress(100, "decoding");
+          resultEvent = { kind: "result", op: "inspectCarrier", result: res };
+        } else {
+          resultEvent = {
+            kind: "result",
+            op: "inspectCarrier",
+            result: sanitizeResultError(res),
+          };
+        }
+        break;
+      }
+
+      case "embedCarrier": {
+        op = "embedCarrier";
+        const res = embedEnvelopeInCarrier(
+          data.sourceBytes,
+          data.envelopeBytes,
+          data.options,
+          emitCarrierProgress,
+        );
+        if (res.ok) {
+          const outputBytes = detachSafeOutput(res.value.outputBytes, inputBackingSet);
+          const embedResult: CarrierEmbedResult = {
+            format: res.value.format,
+            outputBytes,
+            width: res.value.width,
+            height: res.value.height,
+            maxCapacityBytes: res.value.maxCapacityBytes,
+            embeddedBytes: res.value.embeddedBytes,
+            utilizationPercent: res.value.utilizationPercent,
+            qualityMetric: {
+              kind: res.value.qualityMetric.kind,
+              value: res.value.qualityMetric.value,
+            },
+            metadataDiff: res.value.metadataDiff.map((d) => ({ ...d })),
+            metadataWarnings: [...res.value.metadataWarnings],
+            roundTripVerified: true,
+          };
+          transfers = collectUniqueTransferBuffers([outputBytes]);
+          resultEvent = { kind: "result", op: "embedCarrier", result: ok(embedResult) };
+        } else {
+          resultEvent = {
+            kind: "result",
+            op: "embedCarrier",
+            result: sanitizeResultError(res),
+          };
+        }
+        break;
+      }
+
+      case "extractCarrier": {
+        op = "extractCarrier";
+        const res = extractEnvelopeFromCarrier(
+          data.carrierBytes,
+          data.placementKey !== undefined ? { placementKey: data.placementKey } : undefined,
+          emitCarrierProgress,
+        );
+        if (res.ok) {
+          emitProgress(100, "extracting");
+          const envelopeBytes = detachSafeOutput(res.value.envelopeBytes, inputBackingSet);
+          const extractResult: CarrierExtractResult = {
+            format: res.value.format,
+            envelopeBytes,
+            placementMode: res.value.placementMode,
+            bitsPerUnit: res.value.bitsPerUnit,
+          };
+          transfers = collectUniqueTransferBuffers([envelopeBytes]);
+          resultEvent = { kind: "result", op: "extractCarrier", result: ok(extractResult) };
+        } else {
+          resultEvent = {
+            kind: "result",
+            op: "extractCarrier",
             result: sanitizeResultError(res),
           };
         }

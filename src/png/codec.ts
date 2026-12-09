@@ -748,10 +748,151 @@ function writeChunk(
   return crcOffset + 4;
 }
 
+export type PngCompressionLevel = 0 | 3 | 6 | 9;
+
+export interface PngAncillaryChunk {
+  readonly type: string;
+  readonly data: Uint8Array;
+}
+
+export interface PngEncodeOptions {
+  readonly compressionLevel?: PngCompressionLevel;
+  readonly ancillaryChunks?: readonly PngAncillaryChunk[];
+}
+
+interface ValidatedAncillaryChunk {
+  readonly t0: number;
+  readonly t1: number;
+  readonly t2: number;
+  readonly t3: number;
+  readonly data: Uint8Array;
+}
+
+const FORBIDDEN_ANCILLARY_INJECT_CHUNKS = new Set<string>(["acTL", "fcTL", "fdAT", "tRNS"]);
+
+function isAsciiLetterByte(code: number): boolean {
+  return (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
+}
+
+function validateEncodeOptions(options?: PngEncodeOptions): Result<{
+  readonly compressionLevel: PngCompressionLevel;
+  readonly ancillaryChunks: readonly ValidatedAncillaryChunk[];
+  readonly ancillaryTotalBytes: number;
+}> {
+  if (options === undefined) {
+    return ok({ compressionLevel: 6, ancillaryChunks: [], ancillaryTotalBytes: 0 });
+  }
+  if (options === null || typeof options !== "object") {
+    return err("MALFORMED_CARRIER", "INVALID_ENCODE_OPTIONS", "PNG encode options must be an object");
+  }
+
+  const levelRaw = options.compressionLevel ?? 6;
+  if (levelRaw !== 0 && levelRaw !== 3 && levelRaw !== 6 && levelRaw !== 9) {
+    return err(
+      "MALFORMED_CARRIER",
+      "INVALID_COMPRESSION_LEVEL",
+      "PNG compression level must be 0, 3, 6, or 9",
+    );
+  }
+  const compressionLevel: PngCompressionLevel = levelRaw;
+
+  if (options.ancillaryChunks === undefined) {
+    return ok({ compressionLevel, ancillaryChunks: [], ancillaryTotalBytes: 0 });
+  }
+  if (!Array.isArray(options.ancillaryChunks)) {
+    return err(
+      "MALFORMED_CARRIER",
+      "INVALID_ANCILLARY_CHUNKS",
+      "PNG ancillary chunks must be an array",
+    );
+  }
+  if (options.ancillaryChunks.length > APP_PNG_LIMITS.maxChunks - 3) {
+    return err(
+      "RESOURCE_LIMIT",
+      "TOO_MANY_CHUNKS",
+      "ancillary chunk count exceeds PNG chunk limit",
+    );
+  }
+
+  const validated: ValidatedAncillaryChunk[] = [];
+  let ancillaryTotalBytes = 0;
+
+  for (const chunk of options.ancillaryChunks) {
+    if (chunk === null || typeof chunk !== "object") {
+      return err(
+        "MALFORMED_CARRIER",
+        "INVALID_ANCILLARY_CHUNK",
+        "ancillary chunk entry must be an object",
+      );
+    }
+    if (typeof chunk.type !== "string" || chunk.type.length !== 4) {
+      return err(
+        "MALFORMED_CARRIER",
+        "INVALID_CHUNK_TYPE",
+        "ancillary chunk type must be a 4-character ASCII string",
+      );
+    }
+    const t0 = chunk.type.charCodeAt(0);
+    const t1 = chunk.type.charCodeAt(1);
+    const t2 = chunk.type.charCodeAt(2);
+    const t3 = chunk.type.charCodeAt(3);
+    if (
+      !isAsciiLetterByte(t0) ||
+      !isAsciiLetterByte(t1) ||
+      !isAsciiLetterByte(t2) ||
+      !isAsciiLetterByte(t3) ||
+      (t0 & 0x20) === 0 ||
+      (t2 & 0x20) !== 0 ||
+      CRITICAL_CHUNKS.has(chunk.type) ||
+      FORBIDDEN_ANCILLARY_INJECT_CHUNKS.has(chunk.type)
+    ) {
+      return err(
+        "MALFORMED_CARRIER",
+        "INVALID_CHUNK_TYPE",
+        "chunk type is not a valid injectable PNG ancillary chunk",
+      );
+    }
+    if (!isUint8Array(chunk.data)) {
+      return err(
+        "UNSUPPORTED_FORMAT",
+        "NOT_BYTES",
+        "ancillary chunk data must be a Uint8Array",
+      );
+    }
+    if (isSharedBuffer(chunk.data)) {
+      return err(
+        "UNSUPPORTED_FORMAT",
+        "SHARED_INPUT",
+        "shared input memory is not supported",
+      );
+    }
+    const rawData: ArrayBufferView = chunk.data;
+    const data =
+      rawData instanceof Uint8Array
+        ? rawData
+        : new Uint8Array(rawData.buffer, rawData.byteOffset, rawData.byteLength);
+    if (data.length > 0x7fffffff || ancillaryTotalBytes + 12 + data.length > APP_PNG_LIMITS.maxFileBytes) {
+      return err(
+        "RESOURCE_LIMIT",
+        "FILE_TOO_LARGE",
+        "ancillary chunk bytes exceed PNG file size limit",
+      );
+    }
+    ancillaryTotalBytes += 12 + data.length;
+    validated.push({ t0, t1, t2, t3, data });
+  }
+
+  return ok({ compressionLevel, ancillaryChunks: validated, ancillaryTotalBytes });
+}
+
 /**
- * Encode normalized non-premultiplied RGBA8 pixels into a canonical stripped PNG.
+ * Encode normalized non-premultiplied RGBA8 pixels into a canonical PNG.
  *
- * - Emits ONLY PNG_MAGIC, IHDR, deterministic 65,536-byte IDAT chunks, and IEND.
+ * - Default (no options): emits ONLY PNG_MAGIC, IHDR, deterministic 65,536-byte
+ *   IDAT chunks (deflate level 6), and IEND (100% stripped v1 output).
+ * - Optional `options.compressionLevel` (`0 | 3 | 6 | 9`) configures deflate level.
+ * - Optional `options.ancillaryChunks` injects strictly validated ancillary chunks
+ *   right after IHDR and before IDAT with exact IEEE 802.3 CRC-32.
  * - Uses colorType 2 (RGB8) when every pixel has alpha === 255.
  * - Uses colorType 6 (RGBA8) otherwise, zeroing (R, G, B) on pixels where alpha === 0.
  * - Selects per-row filter deterministically among {0: None, 1: Sub, 2: Up, 4: Paeth}
@@ -761,6 +902,7 @@ export function encodeRgba8ToPng(
   width: number,
   height: number,
   rgba: Uint8Array,
+  options?: PngEncodeOptions,
 ): Result<Uint8Array> {
   if (!isUint8Array(rgba)) {
     return err("UNSUPPORTED_FORMAT", "NOT_BYTES", "RGBA buffer is not a Uint8Array");
@@ -789,6 +931,12 @@ export function encodeRgba8ToPng(
       "RGBA buffer length does not match image dimensions",
     );
   }
+
+  const optRes = validateEncodeOptions(options);
+  if (!optRes.ok) {
+    return optRes;
+  }
+  const { compressionLevel, ancillaryChunks, ancillaryTotalBytes } = optRes.value;
 
   const raw: ArrayBufferView = rgba;
   const pixels =
@@ -926,12 +1074,16 @@ export function encodeRgba8ToPng(
       currRow = swapRow;
     }
 
-    const compressed = deflate(filtered, { level: 6 });
+    const compressed = deflate(filtered, { level: compressionLevel });
     scratch.push(compressed);
 
     const idatChunkCount = Math.max(1, Math.ceil(compressed.length / IDAT_CHUNK_BYTES));
-    // PNG_MAGIC (8) + IHDR (25) + IDATs (idatChunkCount * 12 + compressed.length) + IEND (12)
-    const totalBytes = 8 + 25 + idatChunkCount * 12 + compressed.length + 12;
+    const totalChunkCount = 1 + ancillaryChunks.length + idatChunkCount + 1;
+    if (totalChunkCount > APP_PNG_LIMITS.maxChunks) {
+      return err("RESOURCE_LIMIT", "TOO_MANY_CHUNKS", "encoded PNG exceeds maximum chunk count");
+    }
+    // PNG_MAGIC (8) + IHDR (25) + ancillary + IDATs (idatChunkCount * 12 + compressed.length) + IEND (12)
+    const totalBytes = 8 + 25 + ancillaryTotalBytes + idatChunkCount * 12 + compressed.length + 12;
     if (totalBytes > APP_PNG_LIMITS.maxFileBytes) {
       return err("RESOURCE_LIMIT", "FILE_TOO_LARGE", "encoded PNG exceeds maximum file size limit");
     }
@@ -949,6 +1101,10 @@ export function encodeRgba8ToPng(
     ihdrData[12] = 0; // interlace
 
     let cursor = writeChunk(out, 8, 0x49, 0x48, 0x44, 0x52, ihdrData); // IHDR
+
+    for (const chunk of ancillaryChunks) {
+      cursor = writeChunk(out, cursor, chunk.t0, chunk.t1, chunk.t2, chunk.t3, chunk.data);
+    }
 
     for (let offset = 0; offset < compressed.length; offset += IDAT_CHUNK_BYTES) {
       const slice = compressed.subarray(
