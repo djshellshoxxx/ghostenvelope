@@ -282,8 +282,16 @@ async function runSuiteForBrowser(browserName, browser, serverInfo, fixtureDir, 
   });
   const torPage = await torContext.newPage();
   const torErrors = [];
+  let torOffline = false;
   torPage.on("pageerror", (e) => torErrors.push(`pageerror: ${e.message}`));
-  torPage.on("console", (m) => { if (m.type() === "error") torErrors.push(m.text()); });
+  torPage.on("console", (m) => {
+    if (m.type() !== "error") return;
+    const txt = m.text();
+    // WebKit logs a browser-native resource load error when setOffline(true) refuses a cached
+    // worker script load prior to client.ts's seamless offline fallback; all other errors fail.
+    if (torOffline && /failed to load resource|offline|net::err_internet_disconnected/i.test(txt)) return;
+    torErrors.push(txt);
+  });
   await torPage.goto(serverInfo.baseUrl, { waitUntil: "networkidle" });
   await torPage.waitForSelector("#app:not([hidden])");
 
@@ -325,6 +333,7 @@ async function runSuiteForBrowser(browserName, browser, serverInfo, fixtureDir, 
   await pngDownload.saveAs(stegoPngPath);
 
   // NOW DISABLE NETWORK COMPLETELY (true browser offline mode) on torContext to verify offline PNG extract + HPKE decrypt!
+  torOffline = true;
   await torContext.setOffline(true);
   const hitsBeforeOffline = serverInfo.getHitCount();
 

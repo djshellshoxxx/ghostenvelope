@@ -1426,4 +1426,31 @@ describe("cancellation, timeouts, crashes, malformed replies, and fallback", () 
     // Overdue reply payload buffer must be wiped to all zeroes
     expect(overdueBuf.every((b) => b === 0)).toBe(true);
   });
+
+  it("falls back cleanly when a browser worker fails to load offline before sending any message", async () => {
+    const failedWorkers: ControlledMockWorker[] = [];
+    const client = createWorkerClient({
+      allowOfflineStartupFallback: true,
+      createStegoWorker: () => {
+        const w = new ControlledMockWorker();
+        failedWorkers.push(w);
+        queueMicrotask(() => {
+          w.onerror?.({ preventDefault() {} } as ErrorEvent);
+        });
+        return w;
+      },
+    });
+
+    const stages: string[] = [];
+    const res = await client.inspectPngCarrier(makeCarrierPng(16, 16), {
+      onProgress: (_pct, stage) => stages.push(stage),
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.value.width).toBe(16);
+      expect(res.value.height).toBe(16);
+    }
+    expect(failedWorkers[0]!.terminated).toBe(1);
+    expect(stages).toContain("decoding");
+  });
 });

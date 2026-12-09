@@ -58,7 +58,7 @@ npm run typecheck
 npm run lint
 npm run check:boundaries
 npm run check:licenses
-npm test                  # 386 tests across 20 files (unit, KAT, differential, 14,200+ fuzz runs)
+npm test                  # 387 tests across 20 files (unit, KAT, differential, 14,200+ fuzz runs)
 npm run build             # Library ESM build -> dist/
 npm run build:offline     # Production static web app -> dist-web/ + deterministic offline bundles -> dist-offline/
 npm run check:dist        # Verify strict CSP, zero remote assets, zero forbidden network/storage symbols

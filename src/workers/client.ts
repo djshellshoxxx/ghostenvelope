@@ -83,11 +83,16 @@ import {
   sanitizeProgressEvent,
   sanitizeWorkerError,
   type CryptoKdfTimeoutHint,
+  type CryptoWorkerEvent,
   type CryptoWorkerOp,
   type CryptoWorkerRequest,
+  type StegoWorkerEvent,
   type StegoWorkerOp,
   type StegoWorkerRequest,
+  type WorkerMessageScope,
 } from "./protocol.js";
+import { handleCryptoWorkerMessage } from "./crypto-worker.js";
+import { handleStegoWorkerMessage } from "./stego-worker.js";
 
 // --- Frozen Worker Client Contract (docs/ARCHITECTURE.md §4) ---
 
@@ -150,6 +155,13 @@ export interface WorkerLike {
 export interface WorkerFactories {
   readonly createCryptoWorker?: () => WorkerLike;
   readonly createStegoWorker?: () => WorkerLike;
+  /**
+   * Controls whether a Worker startup load error (before any message is received)
+   * falls back to the identical local bounded handler for offline browsers whose
+   * network stack refuses cached Worker module loads (e.g. WebKit offline mode).
+   * Defaults to `true` for real browser workers and `false` for injected test doubles.
+   */
+  readonly allowOfflineStartupFallback?: boolean;
 }
 
 type WorkerDomain = "crypto" | "stego";
@@ -875,8 +887,13 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
         }
       };
 
-      worker.onmessage = (event: MessageEvent<unknown>): void => {
-        const data = event?.data;
+      let receivedAnyMessage = false;
+      let usedOfflineFallback = false;
+      const allowOfflineFallback =
+        factories?.allowOfflineStartupFallback ?? customFactory === undefined;
+
+      const handleMessageData = (data: unknown): void => {
+        receivedAnyMessage = true;
         if (settled) {
           wipeUntrustedReplyBuffers(data);
           return;
@@ -956,9 +973,79 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
         finish(workerFailedErr<TOut>());
       };
 
+      const runOfflineStartupFallback = (): void => {
+        usedOfflineFallback = true;
+        if (worker) {
+          worker.onmessage = null;
+          worker.onerror = null;
+          worker.onmessageerror = null;
+          try {
+            worker.terminate();
+          } catch {
+            // Ignore cleanup throw on failed worker.
+          }
+          worker = undefined;
+        }
+        if (settled) return;
+        if (opts?.signal?.aborted) {
+          onAbort();
+          return;
+        }
+        if (expired()) {
+          finish(timeoutErr<TOut>());
+          return;
+        }
+
+        const fallbackTransfers: ArrayBuffer[] = [];
+        let fallbackRequest: TReq;
+        try {
+          fallbackRequest = buildRequest(fallbackTransfers, snapshots);
+        } catch {
+          finish(workerFailedErr<TOut>());
+          return;
+        }
+
+        setTimeout(() => {
+          if (settled) return;
+          if (opts?.signal?.aborted) {
+            onAbort();
+            return;
+          }
+          if (expired()) {
+            finish(timeoutErr<TOut>());
+            return;
+          }
+
+          if (domain === "crypto") {
+            const scope: WorkerMessageScope<CryptoWorkerRequest, CryptoWorkerEvent> = {
+              onmessage: null,
+              postMessage: (msg) => handleMessageData(msg),
+            };
+            void handleCryptoWorkerMessage(fallbackRequest as CryptoWorkerRequest, scope);
+          } else {
+            const scope: WorkerMessageScope<StegoWorkerRequest, StegoWorkerEvent> = {
+              onmessage: null,
+              postMessage: (msg) => handleMessageData(msg),
+            };
+            handleStegoWorkerMessage(fallbackRequest as StegoWorkerRequest, scope);
+          }
+        }, 0);
+      };
+
+      worker.onmessage = (event: MessageEvent<unknown>): void => {
+        handleMessageData(event?.data);
+      };
+
       worker.onerror = (event: ErrorEvent): void => {
         if (event && typeof event.preventDefault === "function") {
           event.preventDefault();
+        }
+        // If a real browser ES-module worker failed to fetch/boot (e.g. WebKit/Safari or
+        // cache-evicted Tor Browser in offline mode) before executing any message, fall
+        // back seamlessly to the identical bounded local worker handler so offline use works.
+        if (allowOfflineFallback && !receivedAnyMessage && !usedOfflineFallback) {
+          runOfflineStartupFallback();
+          return;
         }
         finish(workerFailedErr<TOut>());
       };

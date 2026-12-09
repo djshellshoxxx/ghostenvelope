@@ -30,14 +30,14 @@
 ## 2. Automated Unit, KAT, Differential & Seeded Fuzz Test Ledger
 
 **Command:** `npm test` (`vitest run`)  
-**Result:** **20/20 test files passed — 386/386 tests passed** (`0` skipped, `0` failed).
+**Result:** **20/20 test files passed — 387/387 tests passed** (`0` skipped, `0` failed).
 
 | Test Suite | Tests | Scope & Coverage |
 | --- | ---: | --- |
 | `tests/preflight.test.ts` | 74 | Preserved GE05-A bounded PNG preflight parser & hostile chunk bounds |
 | `tests/decode.test.ts` | 66 | Preserved GE05-B bounded IDAT inflate & native zlib differential agreement |
 | `tests/png-codec.test.ts` | 62 | Single-pass bounded RGBA8 decoder across all 15 PNG `(colorType, bitDepth)` × Adam7/non-interlaced, filters `0..4`, strict `tRNS`, metadata inspector, stripped RGB8/RGBA8 encoder |
-| `tests/workers.test.ts` | 25 | All 9 `GhostEnvelopeWorkerClient` ops, single-job domain slots (`JOB_BUSY`), cross-realm `SharedArrayBuffer` rejection, KDF-scaled timeouts, abort/crash/overdue reply wiping |
+| `tests/workers.test.ts` | 26 | All 9 `GhostEnvelopeWorkerClient` ops, single-job domain slots (`JOB_BUSY`), cross-realm `SharedArrayBuffer` rejection, KDF-scaled timeouts, abort/crash/overdue reply wiping, offline worker startup fallback |
 | `tests/decode-worker.test.ts` | 24 | Preserved GE05-B worker lifecycle & cancellation |
 | `tests/stego.test.ts` | 20 | Exact opaque-pixel capacity, 1/2-bit LSB, upward partial sparse ChaCha20 Fisher-Yates, 64 KiB streaming `top6Hash`, `alpha===0` symmetry, incremental progress, encrypt-first gate, mandatory local round-trip verify |
 | `tests/ghostpay.test.ts` | 15 | `GhostPay@79389d42` `Invoice` v1/v2 (`bufferPolicy`), `gpr.json`, `#gpi=v1.` (`none`, `A256GCM`, `A256GCM-PW` locked zero-KDF + NFKC `scryptAsync` unlocked), `SignedReceipt` v1, low-s secp256k1, 4-state trust badges, S3-12 hygiene |
