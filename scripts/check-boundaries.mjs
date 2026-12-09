@@ -131,14 +131,124 @@ const errors = [];
 const files = walkTs(SRC_DIR);
 const importRe = /(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?["']([^"']+)["']|import\(["']([^"']+)["']\)/g;
 
+const REGEX_PREFIX_KEYWORDS = new Set([
+  "return",
+  "case",
+  "throw",
+  "in",
+  "instanceof",
+  "typeof",
+  "void",
+  "delete",
+  "new",
+  "yield",
+  "await",
+  "of",
+  "else",
+  "do",
+]);
+
+function isIdentStart(ch) {
+  const c = ch.charCodeAt(0);
+  return (
+    (c >= 0x41 && c <= 0x5a) ||
+    (c >= 0x61 && c <= 0x7a) ||
+    c === 0x5f ||
+    c === 0x24
+  );
+}
+
+function isIdentPart(ch) {
+  const c = ch.charCodeAt(0);
+  return isIdentStart(ch) || (c >= 0x30 && c <= 0x39);
+}
+
+function tryConsumeRegexLiteral(src, start) {
+  const n = src.length;
+  let i = start + 1;
+  let inCharClass = false;
+  while (i < n) {
+    const c = src[i];
+    if (c === "\n" || c === "\r") return -1;
+    if (c === "\\") {
+      if (i + 1 >= n || src[i + 1] === "\n" || src[i + 1] === "\r") return -1;
+      i += 2;
+      continue;
+    }
+    if (c === "[" && !inCharClass) {
+      inCharClass = true;
+      i++;
+      continue;
+    }
+    if (c === "]" && inCharClass) {
+      inCharClass = false;
+      i++;
+      continue;
+    }
+    if (c === "/" && !inCharClass) {
+      i++;
+      while (i < n && /[a-z]/i.test(src[i])) i++;
+      return i;
+    }
+    i++;
+  }
+  return -1;
+}
+
 function stripComments(src, blankStrings = false) {
   let out = "";
   let i = 0;
   const n = src.length;
+  /** Stack of nested `{` counts inside active `${...}` template literal interpolations. */
+  const templateExprDepths = [];
+  let inTemplate = false;
+  let canStartRegex = true;
+  let prevWasDot = false;
+
   while (i < n) {
+    if (inTemplate) {
+      const c = src[i];
+      if (c === "\\" && i + 1 < n) {
+        if (!blankStrings) out += c + src[i + 1];
+        i += 2;
+        continue;
+      }
+      if (c === "`") {
+        out += "`";
+        i++;
+        inTemplate = false;
+        canStartRegex = false;
+        prevWasDot = false;
+        continue;
+      }
+      if (c === "$" && i + 1 < n && src[i + 1] === "{") {
+        out += "${";
+        i += 2;
+        templateExprDepths.push(0);
+        inTemplate = false;
+        canStartRegex = true;
+        prevWasDot = false;
+        continue;
+      }
+      if (!blankStrings) {
+        out += c;
+      } else if (c === "\n") {
+        out += "\n";
+      }
+      i++;
+      continue;
+    }
+
     const ch = src[i];
     const next = src[i + 1];
-    if (ch === "\"" || ch === "'" || ch === "`") {
+
+    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f" || ch === "\v") {
+      out += ch;
+      i++;
+      continue;
+    }
+
+    if (ch === "\"" || ch === "'") {
       const quote = ch;
       out += ch;
       i++;
@@ -156,21 +266,119 @@ function stripComments(src, blankStrings = false) {
         }
         if (!blankStrings) out += c;
       }
+      canStartRegex = false;
+      prevWasDot = false;
       continue;
     }
+
+    if (ch === "`") {
+      out += "`";
+      i++;
+      inTemplate = true;
+      canStartRegex = false;
+      prevWasDot = false;
+      continue;
+    }
+
     if (ch === "/" && next === "/") {
       i += 2;
       while (i < n && src[i] !== "\n") i++;
       continue;
     }
+
     if (ch === "/" && next === "*") {
       i += 2;
       while (i + 1 < n && !(src[i] === "*" && src[i + 1] === "/")) i++;
       i += 2;
       continue;
     }
+
+    if (ch === "/" && canStartRegex) {
+      const regexEnd = tryConsumeRegexLiteral(src, i);
+      if (regexEnd > 0) {
+        out += blankStrings ? "/(?:)/" : src.slice(i, regexEnd);
+        i = regexEnd;
+        canStartRegex = false;
+        prevWasDot = false;
+        continue;
+      }
+    }
+
+    if (ch === "{" && templateExprDepths.length > 0) {
+      templateExprDepths[templateExprDepths.length - 1]++;
+      out += ch;
+      i++;
+      canStartRegex = true;
+      prevWasDot = false;
+      continue;
+    }
+
+    if (ch === "}" && templateExprDepths.length > 0) {
+      const topIdx = templateExprDepths.length - 1;
+      if (templateExprDepths[topIdx] === 0) {
+        templateExprDepths.pop();
+        out += ch;
+        i++;
+        inTemplate = true;
+        canStartRegex = false;
+        prevWasDot = false;
+        continue;
+      }
+      templateExprDepths[topIdx]--;
+      out += ch;
+      i++;
+      canStartRegex = false;
+      prevWasDot = false;
+      continue;
+    }
+
+    if (isIdentStart(ch)) {
+      const start = i;
+      i++;
+      while (i < n && isIdentPart(src[i])) i++;
+      const word = src.slice(start, i);
+      out += word;
+      canStartRegex = !prevWasDot && REGEX_PREFIX_KEYWORDS.has(word);
+      prevWasDot = false;
+      continue;
+    }
+
+    if (ch >= "0" && ch <= "9") {
+      out += ch;
+      i++;
+      while (i < n && (isIdentPart(src[i]) || src[i] === ".")) {
+        out += src[i];
+        i++;
+      }
+      canStartRegex = false;
+      prevWasDot = false;
+      continue;
+    }
+
+    if ((ch === "+" && next === "+") || (ch === "-" && next === "-")) {
+      out += ch + next;
+      i += 2;
+      canStartRegex = false;
+      prevWasDot = false;
+      continue;
+    }
+
+    if (ch === "!") {
+      // Preserve canStartRegex so prefix `!` stays true while TS postfix non-null `!` stays false.
+      out += ch;
+      i++;
+      prevWasDot = false;
+      continue;
+    }
+
     out += ch;
     i++;
+    prevWasDot = ch === ".";
+    if (ch === ")" || ch === "]" || ch === "}" || ch === ".") {
+      canStartRegex = false;
+    } else if ("([{,;:?=&|^~+-*%<>".includes(ch) || ch === "/") {
+      canStartRegex = true;
+    }
   }
   return out;
 }

@@ -7,3 +7,4 @@ export * from "./dropzone.js";
 export * from "./progress.js";
 export * from "./modal.js";
 export * from "./password-field.js";
+export * from "./metadata-inspector.js";

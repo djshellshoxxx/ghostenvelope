@@ -6,7 +6,7 @@
 <!-- PRODUCTION_CSP_SLOT -->
   <meta name="referrer" content="no-referrer">
   <meta name="color-scheme" content="dark light">
-  <title>GhostEnvelope — Local Encrypted Files &amp; PNG Steganography</title>
+  <title>GhostEnvelope — Ephemeral Deniable Envelopes &amp; PNG/BMP/JPEG Steganography</title>
   <link rel="icon" type="image/svg+xml" href="./favicon.svg">
   <link rel="stylesheet" href="./src/ui/styles/app.css">
 </head>
@@ -16,7 +16,7 @@
   <noscript>
     <div class="static-banner static-banner-warn" role="alert">
       <h2>JavaScript is Disabled (e.g., Tor Browser Safest Mode)</h2>
-      <p>GhostEnvelope executes all encryption, decryption, and PNG processing locally in your browser with zero backend servers. Because no server processes your files, local JavaScript execution is required.</p>
+      <p>GhostEnvelope executes all encryption, Ephemeral Deniable Envelope processing, offline expiration checks, and PNG, BMP, and JPEG steganography locally in your browser with zero backend servers. Because no server processes your files, local JavaScript execution is required for both the full application and the standalone extractor (<code>extract.html</code>).</p>
       <p>In Tor Browser, GhostEnvelope works at <strong>Standard</strong> and <strong>Safer</strong> security levels without WebAssembly and without Canvas pixel readback. Do not lower your global Tor Browser security settings unless you understand the trade-offs; for higher-threat workflows, download and verify the offline release archive and run it locally over <code>127.0.0.1</code>.</p>
     </div>
   </noscript>
@@ -26,7 +26,7 @@
     <p>If this message stays visible, you may have opened <code>index.html</code> directly via <code>file://</code>. Modern browsers block ES modules and Web Workers over <code>file://</code> opaque origins.</p>
     <p>To run the verified offline release locally with zero external network access, start a loopback static server in the extracted directory:</p>
     <pre class="code-block">python3 -m http.server 8080 --bind 127.0.0.1</pre>
-    <p>Then open <code>http://127.0.0.1:8080/</code> in your browser.</p>
+    <p>Then open <code>http://127.0.0.1:8080/</code> (full app) or <code>http://127.0.0.1:8080/extract.html</code> (standalone extractor) in your browser.</p>
   </div>
 
   <div id="app" class="app-shell" hidden></div>

@@ -75,6 +75,10 @@ interface PendingRpcEntry {
 }
 
 const scopePendingRpcs = new WeakMap<object, Map<string, PendingRpcEntry>>();
+const scopeCancelledJobs = new WeakMap<
+  WorkerMessageScope<CryptoWorkerRequest, CryptoWorkerEvent>,
+  Set<string>
+>();
 
 function getScopeRpcMap(
   scope: WorkerMessageScope<CryptoWorkerRequest, CryptoWorkerEvent>,
@@ -85,6 +89,17 @@ function getScopeRpcMap(
     scopePendingRpcs.set(scope, map);
   }
   return map;
+}
+
+function getScopeCancelledJobs(
+  scope: WorkerMessageScope<CryptoWorkerRequest, CryptoWorkerEvent>,
+): Set<string> {
+  let set = scopeCancelledJobs.get(scope);
+  if (!set) {
+    set = new Set<string>();
+    scopeCancelledJobs.set(scope, set);
+  }
+  return set;
 }
 
 function rpcMapKey(
@@ -128,6 +143,7 @@ function handleRpcReplyMessage(
   const jobId = typeof msg.jobId === "string" ? msg.jobId : "";
   if (msg.kind === "cancel") {
     if (jobId.length > 0) {
+      getScopeCancelledJobs(scope).add(jobId);
       clearPendingRpcsForJob(scope, jobId, true);
     }
     return;
@@ -517,12 +533,14 @@ export async function handleCryptoWorkerMessage(
           const jobId = data.jobId;
           activeJobId = jobId;
           const rpcMap = getScopeRpcMap(scope);
+          const cancelledJobs = getScopeCancelledJobs(scope);
 
           const awaitRpc = (
             expectedReplyKind: "lookup-device-key-reply" | "claim-policy-reply",
             postEvent: () => void,
           ): Promise<{ readonly cancelled: boolean; readonly result?: unknown }> => {
-            if (jobCancelled) {
+            if (jobCancelled || cancelledJobs.has(jobId)) {
+              jobCancelled = true;
               return Promise.resolve({ cancelled: true });
             }
             const key = rpcMapKey(jobId, expectedReplyKind);
@@ -597,7 +615,10 @@ export async function handleCryptoWorkerMessage(
           policyHooks,
         );
 
-        if (jobCancelled) {
+        if (
+          jobCancelled ||
+          (activeJobId !== undefined && scopeCancelledJobs.get(scope)?.has(activeJobId) === true)
+        ) {
           if (res.ok) {
             safeWipeBytes(res.value.payload);
             if (res.value.archiveEntries) {
@@ -785,6 +806,7 @@ export async function handleCryptoWorkerMessage(
   } finally {
     if (activeJobId !== undefined) {
       clearPendingRpcsForJob(scope, activeJobId, false);
+      scopeCancelledJobs.get(scope)?.delete(activeJobId);
     }
     safeWipeBytes(...inputBuffers, ...receivedRpcBuffers);
   }

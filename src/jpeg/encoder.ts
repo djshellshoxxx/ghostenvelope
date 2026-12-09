@@ -30,7 +30,7 @@ import {
   ok,
   type Result,
 } from "../shared/index.js";
-import { fdctQuantizeBlockToZigzag, rgba8ToYCbCrPlanes } from "./dct.js";
+import { fdctQuantizeBlockToZigzag } from "./dct.js";
 import {
   DEFAULT_JPEG_QUALITY,
   bitCategory,
@@ -282,8 +282,11 @@ function writeSof0Segment(
   out.writeU16BE(height);
   out.writeU16BE(width);
   out.writeU8(components.length);
-  for (const comp of components) {
-    out.writeU8(comp.id & 0xff);
+  for (let i = 0; i < components.length; i++) {
+    const comp = components[i]!;
+    // Canonical JFIF component IDs ([1] or [1, 2, 3]): output always emits APP0 JFIF without Adobe APP14,
+    // so normalizing IDs prevents Adobe APP14 transform=1 ['R','G','B'] inputs from decoding as RGB.
+    out.writeU8(i + 1);
     out.writeU8(((comp.h & 0x0f) << 4) | (comp.v & 0x0f));
     out.writeU8(comp.quantTableId & 0x03);
   }
@@ -324,9 +327,8 @@ function writeSosSegment(
   out.writeU16BE(segLen);
   out.writeU8(components.length);
   for (let i = 0; i < components.length; i++) {
-    const comp = components[i]!;
     const th = i === 0 ? 0 : 1;
-    out.writeU8(comp.id & 0xff);
+    out.writeU8(i + 1);
     out.writeU8((th << 4) | th);
   }
   out.writeU8(0); // Ss = 0
@@ -736,55 +738,13 @@ export function encodeDctToBaselineJpeg(
   return ok(out.toUint8Array());
 }
 
-function quantizePlaneToBlocks(
-  plane: Float64Array,
-  planeWidth: number,
-  blocksW: number,
-  blocksH: number,
-  quantZigzag: Uint16Array,
-  signal?: AbortSignal,
-): Int16Array | null {
-  const blocks = new Int16Array(blocksW * blocksH * 64);
-  const blockSamples = new Float64Array(64);
-  const dctBuf = new Float64Array(64);
-  const scratchBuf = new Float64Array(64);
-
-  for (let by = 0; by < blocksH; by++) {
-    if ((by & 0x0f) === 0 && signal?.aborted) {
-      return null;
-    }
-    const baseY = by * 8;
-    for (let bx = 0; bx < blocksW; bx++) {
-      const baseX = bx * 8;
-      for (let py = 0; py < 8; py++) {
-        const srcRow = (baseY + py) * planeWidth + baseX;
-        const dstRow = py * 8;
-        blockSamples[dstRow] = plane[srcRow]!;
-        blockSamples[dstRow + 1] = plane[srcRow + 1]!;
-        blockSamples[dstRow + 2] = plane[srcRow + 2]!;
-        blockSamples[dstRow + 3] = plane[srcRow + 3]!;
-        blockSamples[dstRow + 4] = plane[srcRow + 4]!;
-        blockSamples[dstRow + 5] = plane[srcRow + 5]!;
-        blockSamples[dstRow + 6] = plane[srcRow + 6]!;
-        blockSamples[dstRow + 7] = plane[srcRow + 7]!;
-      }
-      fdctQuantizeBlockToZigzag(
-        blockSamples,
-        quantZigzag,
-        blocks,
-        (by * blocksW + bx) * 64,
-        dctBuf,
-        scratchBuf,
-      );
-    }
-  }
-  return blocks;
-}
-
 /**
  * Convert non-premultiplied RGBA8 pixels into a Baseline-valid quantized `JpegDctEncodeInput`
- * using ITU-R BT.601 RGB -> YCbCr (`4:4:4` or `4:2:0`), exact separable 8x8 FDCT, and
- * Annex K quantization tables scaled by `quality` (`50..100`, default `92`).
+ * using streaming MCU-block ITU-R BT.601 RGB -> YCbCr (`4:4:4` or `4:2:0`), exact separable
+ * 8x8 FDCT, and Annex K quantization tables scaled by `quality` (`50..100`, default `92`).
+ *
+ * Uses strictly three reusable 64-element Float64Array scratch buffers (1.5 KiB total)
+ * instead of allocating full-image Float64 YCbCr planes (avoids ~384 MiB RAM spike at 16 Mpx).
  */
 export function encodeRgba8ToDct(
   width: number,
@@ -835,53 +795,154 @@ export function encodeRgba8ToDct(
     );
   }
 
-  const planes = rgba8ToYCbCrPlanes(width, height, rgba, subsampling, options?.signal);
-  if (planes === null) {
-    return err("CANCELLED", "ENCODE_CANCELLED", "JPEG color conversion cancelled.");
+  const yBlocksW = Math.ceil(width / 8);
+  const yBlocksH = Math.ceil(height / 8);
+  const cBlocksW = subsampling === "4:2:0" ? Math.ceil(Math.ceil(width / 2) / 8) : yBlocksW;
+  const cBlocksH = subsampling === "4:2:0" ? Math.ceil(Math.ceil(height / 2) / 8) : yBlocksH;
+
+  const totalBlocks =
+    BigInt(yBlocksW) * BigInt(yBlocksH) + 2n * BigInt(cBlocksW) * BigInt(cBlocksH);
+  if (totalBlocks > BigInt(APP_JPEG_LIMITS.maxTotalDctBlocks)) {
+    return err("RESOURCE_LIMIT", "TOO_MANY_DCT_BLOCKS", "Total DCT blocks exceed safety limit.");
   }
 
   const lumaQt = buildQuantTableZigzag(false, quality);
   const chromaQt = buildQuantTableZigzag(true, quality);
 
-  const yBlocksW = planes.yWidth >>> 3;
-  const yBlocksH = planes.yHeight >>> 3;
-  const cBlocksW = planes.chromaWidth >>> 3;
-  const cBlocksH = planes.chromaHeight >>> 3;
+  const yBlocks = new Int16Array(yBlocksW * yBlocksH * 64);
+  const cbBlocks = new Int16Array(cBlocksW * cBlocksH * 64);
+  const crBlocks = new Int16Array(cBlocksW * cBlocksH * 64);
 
-  const yBlocks = quantizePlaneToBlocks(
-    planes.yPlane,
-    planes.yWidth,
-    yBlocksW,
-    yBlocksH,
-    lumaQt,
-    options?.signal,
-  );
-  if (yBlocks === null) {
-    return err("CANCELLED", "ENCODE_CANCELLED", "JPEG Y-channel FDCT cancelled.");
-  }
+  // Three reusable 64-element Float64 scratch arrays (1,536 bytes < 2 KiB total).
+  // fdctQuantizeBlockToZigzag safely supports in-place spatialSamples === dctBuf aliasing.
+  const bufA = new Float64Array(64);
+  const bufB = new Float64Array(64);
+  const scratchBuf = new Float64Array(64);
+  const maxX = width - 1;
+  const maxY = height - 1;
+  const rowStride = width * 4;
+  const signal = options?.signal;
 
-  const cbBlocks = quantizePlaneToBlocks(
-    planes.cbPlane,
-    planes.chromaWidth,
-    cBlocksW,
-    cBlocksH,
-    chromaQt,
-    options?.signal,
-  );
-  if (cbBlocks === null) {
-    return err("CANCELLED", "ENCODE_CANCELLED", "JPEG Cb-channel FDCT cancelled.");
-  }
+  if (subsampling === "4:4:4") {
+    for (let by = 0; by < yBlocksH; by++) {
+      if ((by & 0x0f) === 0 && signal?.aborted) {
+        return err("CANCELLED", "ENCODE_CANCELLED", "JPEG FDCT encoding cancelled.");
+      }
+      const baseY = by * 8;
+      for (let bx = 0; bx < yBlocksW; bx++) {
+        const baseX = bx * 8;
+        const blockOffset = (by * yBlocksW + bx) * 64;
 
-  const crBlocks = quantizePlaneToBlocks(
-    planes.crPlane,
-    planes.chromaWidth,
-    cBlocksW,
-    cBlocksH,
-    chromaQt,
-    options?.signal,
-  );
-  if (crBlocks === null) {
-    return err("CANCELLED", "ENCODE_CANCELLED", "JPEG Cr-channel FDCT cancelled.");
+        // 1. Edge-replicated BT.601 Y block -> FDCT + quantize directly into yBlocks
+        for (let py = 0; py < 8; py++) {
+          const sy = baseY + py < height ? baseY + py : maxY;
+          const srcRow = sy * rowStride;
+          const dstRow = py * 8;
+          for (let px = 0; px < 8; px++) {
+            const sx = baseX + px < width ? baseX + px : maxX;
+            const p = srcRow + sx * 4;
+            const yy = 0.299 * rgba[p]! + 0.587 * rgba[p + 1]! + 0.114 * rgba[p + 2]!;
+            bufA[dstRow + px] = yy < 0 ? 0 : yy > 255 ? 255 : yy;
+          }
+        }
+        fdctQuantizeBlockToZigzag(bufA, lumaQt, yBlocks, blockOffset, bufA, scratchBuf);
+
+        // 2. Edge-replicated BT.601 Cb & Cr blocks -> FDCT + quantize directly into cbBlocks/crBlocks
+        for (let py = 0; py < 8; py++) {
+          const sy = baseY + py < height ? baseY + py : maxY;
+          const srcRow = sy * rowStride;
+          const dstRow = py * 8;
+          for (let px = 0; px < 8; px++) {
+            const sx = baseX + px < width ? baseX + px : maxX;
+            const p = srcRow + sx * 4;
+            const r = rgba[p]!;
+            const g = rgba[p + 1]!;
+            const b = rgba[p + 2]!;
+            const cb = -0.168736 * r - 0.331264 * g + 0.5 * b + 128;
+            const cr = 0.5 * r - 0.418688 * g - 0.081312 * b + 128;
+            const dst = dstRow + px;
+            bufA[dst] = cb < 0 ? 0 : cb > 255 ? 255 : cb;
+            bufB[dst] = cr < 0 ? 0 : cr > 255 ? 255 : cr;
+          }
+        }
+        fdctQuantizeBlockToZigzag(bufA, chromaQt, cbBlocks, blockOffset, bufA, scratchBuf);
+        fdctQuantizeBlockToZigzag(bufB, chromaQt, crBlocks, blockOffset, bufB, scratchBuf);
+      }
+    }
+  } else {
+    // 4:2:0 streaming 16x16 MCU blocks: up to 4 Y blocks + 1 box-averaged Cb block + 1 Cr block.
+    for (let mcuRow = 0; mcuRow < cBlocksH; mcuRow++) {
+      if ((mcuRow & 0x0f) === 0 && signal?.aborted) {
+        return err("CANCELLED", "ENCODE_CANCELLED", "JPEG FDCT encoding cancelled.");
+      }
+      for (let mcuCol = 0; mcuCol < cBlocksW; mcuCol++) {
+        // 1. Up to four 8x8 Y blocks inside this 16x16 MCU
+        for (let subY = 0; subY < 2; subY++) {
+          const by = mcuRow * 2 + subY;
+          if (by >= yBlocksH) continue;
+          const baseY = by * 8;
+          for (let subX = 0; subX < 2; subX++) {
+            const bx = mcuCol * 2 + subX;
+            if (bx >= yBlocksW) continue;
+            const baseX = bx * 8;
+            for (let py = 0; py < 8; py++) {
+              const sy = baseY + py < height ? baseY + py : maxY;
+              const srcRow = sy * rowStride;
+              const dstRow = py * 8;
+              for (let px = 0; px < 8; px++) {
+                const sx = baseX + px < width ? baseX + px : maxX;
+                const p = srcRow + sx * 4;
+                const yy = 0.299 * rgba[p]! + 0.587 * rgba[p + 1]! + 0.114 * rgba[p + 2]!;
+                bufA[dstRow + px] = yy < 0 ? 0 : yy > 255 ? 255 : yy;
+              }
+            }
+            fdctQuantizeBlockToZigzag(
+              bufA,
+              lumaQt,
+              yBlocks,
+              (by * yBlocksW + bx) * 64,
+              bufA,
+              scratchBuf,
+            );
+          }
+        }
+
+        // 2. 2x2 box-averaged edge-replicated BT.601 Cb & Cr 8x8 blocks
+        const baseCy = mcuRow * 8;
+        const baseCx = mcuCol * 8;
+        for (let py = 0; py < 8; py++) {
+          const cy = baseCy + py;
+          const y0 = cy * 2 < maxY ? cy * 2 : maxY;
+          const y1 = cy * 2 + 1 < maxY ? cy * 2 + 1 : maxY;
+          const row0 = y0 * rowStride;
+          const row1 = y1 * rowStride;
+          const dstRow = py * 8;
+          for (let px = 0; px < 8; px++) {
+            const cx = baseCx + px;
+            const x0 = cx * 2 < maxX ? cx * 2 : maxX;
+            const x1 = cx * 2 + 1 < maxX ? cx * 2 + 1 : maxX;
+
+            const p00 = row0 + x0 * 4;
+            const p01 = row0 + x1 * 4;
+            const p10 = row1 + x0 * 4;
+            const p11 = row1 + x1 * 4;
+
+            const rAvg = (rgba[p00]! + rgba[p01]! + rgba[p10]! + rgba[p11]!) * 0.25;
+            const gAvg = (rgba[p00 + 1]! + rgba[p01 + 1]! + rgba[p10 + 1]! + rgba[p11 + 1]!) * 0.25;
+            const bAvg = (rgba[p00 + 2]! + rgba[p01 + 2]! + rgba[p10 + 2]! + rgba[p11 + 2]!) * 0.25;
+
+            const cb = -0.168736 * rAvg - 0.331264 * gAvg + 0.5 * bAvg + 128;
+            const cr = 0.5 * rAvg - 0.418688 * gAvg - 0.081312 * bAvg + 128;
+            const dst = dstRow + px;
+            bufA[dst] = cb < 0 ? 0 : cb > 255 ? 255 : cb;
+            bufB[dst] = cr < 0 ? 0 : cr > 255 ? 255 : cr;
+          }
+        }
+        const chromaOffset = (mcuRow * cBlocksW + mcuCol) * 64;
+        fdctQuantizeBlockToZigzag(bufA, chromaQt, cbBlocks, chromaOffset, bufA, scratchBuf);
+        fdctQuantizeBlockToZigzag(bufB, chromaQt, crBlocks, chromaOffset, bufB, scratchBuf);
+      }
+    }
   }
 
   const yHv: 1 | 2 = subsampling === "4:2:0" ? 2 : 1;

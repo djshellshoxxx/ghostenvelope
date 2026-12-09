@@ -1,29 +1,68 @@
-# GhostEnvelope
+# GhostEnvelope — Ephemeral Deniable Envelopes (v2)
 
-**Client-side universal file encryption and lossless PNG steganography with strict, data-only GhostPay interoperability.**
+**100% client-side authenticated file encryption (`GENV` v1 & v2), deniable dual-compartment envelopes, offline expiration policies, pure-TypeScript PNG/BMP/JPEG steganography, metadata compatibility profiles, standalone extraction (`extract.html`), and strict data-only GhostPay interoperability.**
 
-**Live Static App (GitHub Pages):** https://djshellshoxxx.github.io/ghostenvelope/  
-**Offline Distribution:** `https://djshellshoxxx.github.io/ghostenvelope/offline/SHA256SUMS.txt` (`ghostenvelope-offline.tar.gz`, `ghostenvelope-offline.zip`)
+- **Live Full App (GitHub Pages):** https://djshellshoxxx.github.io/ghostenvelope/
+- **Live Standalone Extractor:** https://djshellshoxxx.github.io/ghostenvelope/extract.html
+- **Offline Distribution & Checksums:** `https://djshellshoxxx.github.io/ghostenvelope/offline/SHA256SUMS.txt` (`ghostenvelope-offline.tar.gz`, `ghostenvelope-offline.zip`)
+- **Security Policy & Vulnerability Reporting:** [`SECURITY.md`](SECURITY.md)
 
-> **Status: `1.0.0-alpha.1` full v1 implementation complete, fuzzed, internally audited, and multi-browser qualified — NOT yet independently audited by an external professional cryptography firm.** See [`docs/QUALIFICATION_REPORT.md`](docs/QUALIFICATION_REPORT.md) for full verification evidence and remaining external-audit release gates. Steganography is never a guarantee of anonymity or undetectability.
+> [!IMPORTANT]
+> **Independent External Professional Audit Status:**  
+> GhostEnvelope undergoes automated unit tests, known-answer cryptographic vector verification (RFC 9106, RFC 9180, NIST SP 800-38D), differential checks, seeded fuzz campaigns, stress testing, multi-browser qualification, and internal AI-assisted red-team/blue-team security reviews. **GhostEnvelope has NOT yet completed an independent external professional cryptographic audit by a third-party security firm.** Do not rely on it as certified software for life-safety or nation-state-critical secrets until an independent external professional audit is completed and published. Steganography is never a guarantee of anonymity or undetectability.
 
-GhostEnvelope is an independent, open-source Circuit Drift Labs project that operates **100% locally inside the user's browser** with no backend, no database, no accounts, no uploads, no telemetry, no third-party scripts, no remote fonts, and no wallet access. It protects arbitrary binary files, notes, multi-file bundles (`GEAR` v1), and GhostPay payment artifacts either as portable encrypted containers (`.genv`) or concealed inside metadata-stripped lossless PNG images (`GES1`), while functioning offline and under Tor Browser Standard and Safer security levels.
+GhostEnvelope is an independent, open-source Circuit Drift Labs project that executes **100% locally inside the user's browser** with zero backend, zero accounts, zero uploads, zero telemetry, zero remote fonts or CDN scripts, and zero wallet access. It protects arbitrary binary files, notes, multi-file bundles (`GEAR` v1), and GhostPay payment artifacts either as portable encrypted containers (`.genv` v1/v2) or concealed inside PNG, BMP, or JPEG image carriers (`GES1` / `GEJ1`), while operating offline, under Tor Browser Standard/Safer, and on plain-HTTP I2P eepsites (`http://*.i2p/`).
 
-## Core Principles
+---
 
-- **Zero backend, zero network after load.** Static HTML/CSS/ES modules distributed via GitHub Pages (`/ghostenvelope/`) with strict `<meta>` CSP (`default-src 'none'; connect-src 'none'; worker-src 'self'`), same-origin worker preloads, and a byte-reproducible, SHA-256-verified downloadable offline archive.
-- **Encrypt first, always.** Vetted authenticated encryption (`XChaCha20-Poly1305` default or `AES-256-GCM`), CMT-4 key commitment (`keyCommit`), RFC 9106 `Argon2id` password KDF, and RFC 9180 HPKE Base (`DHKEM(X25519, HKDF-SHA256)`) for 1–16 recipients using audited pure-JS `@noble/*@2.5.0` libraries (zero WebAssembly required).
-- **Tor Browser compatible.** Single-pass pure-JS bounded PNG codec (`pako@3.0.3`, zero Canvas `getImageData` readback), zero WebAssembly dependency, zero fingerprinting APIs, zero persistent browser storage (`localStorage`, `sessionStorage`, `IndexedDB`, cookies, Service Workers).
-- **Strict GhostPay separation.** Data-only interoperability for `ghostpay-request.gpr.json` (`#gpi=v1.`, `Invoice` v1/v2) and `SignedReceipt` v1 with local secp256k1 low-s signature verification, out-of-band signer pinning, and bit-exact unmodified export. Zero wallet keys, zero signing, zero RPC calls.
-- **No security theater.** Clearly separates confidentiality (encryption), concealment (detectable by steganalysis; fragile to recompression), and network anonymity (external to a file encoder). Includes an offline 26-topic Help center with 4 local SVG diagrams and interactive local demos.
-- **Fail closed.** Pre-crypto bounded parsers, decompression-bomb protection, uniform authentication errors, sanitized filenames, zero active HTML/SVG previews, explicit download confirmations, and fail-closed top-frame clickjacking protection.
+## Core Capabilities & Honest Security Boundaries
+
+### 1. Authenticated Encryption (`GENV` v1 & `GENV` v2)
+- **Standardized primitives only:** `GENV` v2 uses `AES-256-GCM` (`0x02`) as its primary AEAD suite (Web Crypto with bit-identical pure-JS `@noble/ciphers` fallback) alongside `XChaCha20-Poly1305` (`0x01`, default in v1 and selectable constant-time pure-JS ARX option in v2), explicit 32-byte CMT-4 `keyCommit` tags, bounded RFC 9106 `Argon2id` password KDF (`19 MiB–128 MiB`, `t=2–6`), and RFC 9180 `HPKE Base (DHKEM(X25519, HKDF-SHA256))`.
+- **100% backwards compatibility:** All frozen `GENV` v1 envelopes, `GEKB` v1 encrypted private key backups (`.gekey`), and `GEAR` v1 multi-file archives remain fully supported.
+- **Verify-before-release:** `keyCommit` and every 64 KiB AEAD chunk through `isFinal = 1` + EOF are authenticated inside a dedicated Web Worker before any plaintext byte is released to the UI.
+
+### 2. Deniable Dual-Compartment Envelopes (`GENV` v2)
+- **Uniform two-compartment wire format:** Every `GENV` v2 envelope emits two equal-capacity CSPRNG-padded compartments in 50/50 randomized order, a shared outer Argon2id salt (single KDF call on open), an optional **Minimum Compartment Bucket Size** floor selectable in both single-message (World 0) and decoy (World 1) modes, and uniform `AUTHENTICATION_FAILED` errors on invalid credentials.
+- **Honest deniability caveats:** `GENV` v2 provides single-snapshot computational indistinguishability between 1-message and 2-message envelopes, **NOT VeraCrypt-equivalent plausible deniability** against multiple file snapshots, comparison with an original cover image, or compromised endpoint RAM/storage forensics. Revealing a much smaller decoy inside a larger bucket or mixing primary X25519 recipients (`hpkeSlotsPerCompartment > 0`) with a password-only decoy can distinguish World 1 from a World 0 password-only envelope; the UI warns explicitly when either discrepancy occurs.
+
+### 3. Offline Expiration Policies & Zero-Write Default (`src/policy-store/`)
+- **Zero storage writes by default:** Standard password-portable (`never` and `timestamp-only`) envelopes perform **zero browser storage writes**.
+- **Strictly isolated opt-in policy store:** Opt-in local extraction limits, local revocation tombstones, and persistent Device Wrapping Keys (`DWK`) are confined to a single audited module ([`src/policy-store/`](src/policy-store/index.ts), emitted into dedicated Rollup chunk `assets/policy-store-*.js` and verified by `npm run check:dist`). It stores **only** opaque 128-bit Policy IDs, numeric counters/timestamps, booleans, and random 32-byte wrapping keys — never plaintext payloads, passwords, or filenames.
+- **Honest offline tradeoffs:**
+  - *Password-portable expiration / extraction counts* are **best-effort offline** in the current browser profile; anyone controlling another device, system clock, or browser storage can reopen copies.
+  - *Device-bound mode* retains a local 32-byte DWK in the browser profile; deleting the DWK, exhausting extraction limits, or clearing browser storage destroys local decodability (subject to OS/profile backups), while noting an inherent offline password-verification oracle against `wrappedSlotSecret` ([`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)).
+  - *Session-only mode* retains the 32-byte DWK strictly in volatile single-tab RAM (zero browser storage writes) and wipes it on `Clear Session`, `pagehide`, reload, or tab close.
+
+### 4. Pure-TypeScript Multi-Carrier Steganography (PNG, BMP, JPEG)
+- **Zero Canvas pixel readback:** Bounded pure-TypeScript codecs decode, resize/crop, embed, and round-trip verify **PNG** (`GES1` 1-bit/2-bit opaque RGB LSB, `pako@3.0.3`), **BMP** (`GES1` 1-bit/2-bit RGB LSB; 1/4/8/16/24/32-bit `BI_RGB`/`BI_BITFIELDS` input), and **JPEG** (`GEJ1` 1-bit quantized Y-channel AC DCT coefficients `2 <= |c| <= 1023`; Baseline `SOF0` / Extended `SOF1` / Progressive `SOF2` decode + RGBA8↔DCT transcoding) with optional keyed placement and clipboard image import.
+- **Honest steganography caveats:** Steganography adds casual visual concealment on top of mandatory AEAD encryption — it is **NOT undetectable** against statistical steganalysis and is **fragile to recompression, resizing, screenshots, or chat/social-media image optimization**. Always transmit concealed carriers as unmodified files/documents.
+
+### 5. 35 Metadata Compatibility Profiles & Anti-Fabrication Policy
+- **Safe privacy default (`strip-all`):** Strips GPS coordinates, device serial numbers, MakerNotes, embedded thumbnails, XMP, and IPTC by default.
+- **35 opt-in workflow profiles & live Metadata Inspector:** Supports safe compatibility presets across Camera & Mobile, Image Editors, AI Workflows, and General & Custom workflows with real-time per-field status inspection (`preserved`, `synthetic-preset`, `user-added`, `removed`, `unsupported-by-format`).
+- **Strict anti-fabrication guard:** GhostEnvelope **never fabricates cryptographic provenance** (`C2PA`, Content Credentials, digital signatures) or hardware/camera attestations, rejects spoofed provenance/identity metadata keys, and clearly distinguishes synthetic preset fields from genuine preserved source fields.
+
+### 6. Standalone Extractor (`extract.html`)
+- Ships a dedicated, lightweight standalone extractor ([`extract.html`](extract.html) / [`src/extract-main.ts`](src/extract-main.ts)) with the same strict `<meta>` CSP (`default-src 'none'; connect-src 'none'; worker-src 'self'`), fail-closed top-frame clickjacking guard, full `GENV` v1/v2 & PNG/BMP/JPEG extraction/decryption support, and a compact Local Policy & Key Revocation panel — without bundling Create-workflow UI code. Included in both GitHub Pages and the deterministic offline archive.
+
+### 7. Strict Data-Only GhostPay Interoperability
+- Validates and inspects `ghostpay-request.gpr.json` (`#gpi=v1.`, `Invoice` v1/v2), `A256GCM-PW` passphrase-locked requests, and `SignedReceipt` v1 with local `secp256k1` low-s self-signature verification, optional out-of-band pinned signer comparison, mandatory trust-boundary disclosure, and bit-exact unmodified export. **Zero wallet access, zero transaction signing, and zero RPC calls.**
+
+### 8. Tor Browser (Standard / Safer / Safest) & I2P HTTP-Only Compatibility
+- **Tor Browser Standard & Safer:** Zero WebAssembly, zero Canvas `getImageData()`, zero remote assets, pure-JS `@noble/*` + `pako`, and generous non-JIT worker KDF timeouts.
+- **Tor Browser Safest (JavaScript disabled):** Client-side cryptography cannot execute without JavaScript (zero backend fallback). Both `index.html` and `extract.html` render accessible `<noscript>` guidance explaining how to run the verified offline archive over loopback `127.0.0.1` without lowering global Tor settings.
+- **I2P plain-HTTP static hosting (`http://*.i2p/`):** Relative asset paths (`./`), zero `navigator.locks` or `crypto.randomUUID` dependencies, and transparent pure-JS `@noble/ciphers/aes.js` fallback when `crypto.subtle` is absent on non-secure HTTP origins. *Timing caveat:* pure-JS AES-256-GCM is not hardware constant-time on HTTP-only origins; select `XChaCha20-Poly1305` when constant-time pure-JS AEAD is preferred.
+- **Honest environment coverage:** Automated CI qualifies Linux Playwright Chromium, Firefox, and WebKit plus simulated Tor Safer/Safest and simulated HTTP-only I2P. Real Windows, macOS/iOS Safari, Android devices, real Tor Browser binaries, and live I2P routers are explicitly tracked as `UNVERIFIED (Environment Unavailable)` in [`docs/COMPATIBILITY_MATRIX.md`](docs/COMPATIBILITY_MATRIX.md).
+
+---
 
 ## Verified Offline Usage
 
-For stronger protection against compromised static hosting or unexpected site updates:
+For stronger protection against compromised static hosting or unexpected online updates:
 
-1. Download `ghostenvelope-offline.tar.gz` (or `.zip`) and `SHA256SUMS.txt` from the GitHub Pages `/offline/` path or a signed release channel.
-2. Verify integrity before extracting:
+1. Download `ghostenvelope-offline.tar.gz` (or `.zip`) and `SHA256SUMS.txt` from the GitHub Pages `/offline/` path or a verified release channel.
+2. Verify checksums locally before extracting:
    ```sh
    sha256sum -c SHA256SUMS.txt
    tar -xzf ghostenvelope-offline.tar.gz
@@ -33,22 +72,49 @@ For stronger protection against compromised static hosting or unexpected site up
    ```sh
    python3 -m http.server 8080 --bind 127.0.0.1
    ```
-4. Disconnect network if desired and open `http://127.0.0.1:8080/` in your browser or Tor Browser (Standard or Safer).
+4. Disconnect network if desired and open:
+   - Full application: `http://127.0.0.1:8080/`
+   - Standalone extractor: `http://127.0.0.1:8080/extract.html`
 
-## Specification, Architecture & Qualification Index
+---
 
-- [Qualification & security evidence report (audits, tests, fuzzing, E2E, external audit status)](docs/QUALIFICATION_REPORT.md)
-- [Product specification, measurable requirements (`PR-001`–`PR-033`) & 26-topic Help contract](docs/PRODUCT_SPEC.md)
-- [System architecture, module boundaries, Vite CSP config & TypeScript contracts](docs/ARCHITECTURE.md)
+## Specification, Architecture, Security & Qualification Index
+
+### Security & Governance
+- [Security policy, non-guarantees, audit status & vulnerability reporting](SECURITY.md)
+- [Threat model and security controls (`TM-01`–`TM-36`)](docs/THREAT_MODEL.md)
+- [Security & bug findings ledger](docs/SECURITY_FINDINGS.md)
+- [Independent AI-assisted Red-Team assessment report](docs/RED_TEAM_REPORT.md)
+- [Blue-Team remediation & verification report](docs/BLUE_TEAM_REPORT.md)
+
+### v2 Ephemeral Deniable Envelopes Specifications
+- [Cryptographic specification (`GENV` v1/v2, `AES-256-GCM`, `XChaCha20-Poly1305`, `Argon2id`, `HPKE`, CMT-4)](docs/CRYPTOGRAPHIC_SPEC.md)
+- [Envelope binary wire format (`GENV` v2 dual-compartment + v1 coexistence)](docs/ENVELOPE_FORMAT.md)
+- [Offline expiration policy & isolated `src/policy-store/` design](docs/EXPIRATION_POLICY.md)
+- [Multi-carrier steganography specification (`PNG`/`BMP` `GES1` & `JPEG` `GEJ1` DCT)](docs/CARRIER_FORMATS.md)
+- [35 Metadata compatibility profiles & anti-fabrication guard](docs/METADATA_PROFILES.md)
+- [System architecture, module boundaries, Vite multi-page CSP & worker contracts](docs/ARCHITECTURE.md)
+
+### Frozen v1 Specifications & Interoperability
+- [Product specification & 26-topic offline Help contract](docs/PRODUCT_SPEC.md)
 - [Frozen v1 cryptographic wire protocol (`GENV` v1, `GEKB` v1, `GEAR` v1)](docs/PROTOCOL.md)
-- [Frozen PNG v1 steganography specification (`GES1`)](docs/STEGANOGRAPHY.md)
+- [Frozen v1 PNG steganography specification (`GES1`)](docs/STEGANOGRAPHY.md)
 - [Frozen GhostPay data-only interoperability specification (`GhostPay@79389d42`)](docs/GHOSTPAY_INTEROP.md)
-- [Threat model and security controls (`TM-01`–`TM-26`)](docs/THREAT_MODEL.md)
-- [Open-source foundation and dependency research register](docs/OSS_RESEARCH.md)
-- [Engineering implementation plan, dependency graph, and release gates](docs/ENGINEERING_PLAN.md)
 - [PNG preflight validator (`GE05-A`)](docs/PNG_PREFLIGHT.md)
 - [Bounded PNG image-data validation (`GE05-B`)](docs/PNG_DECODING.md)
-- [Active work and milestone ledger](docs/ai/ACTIVE_WORK.md)
+- [Open-source foundation and dependency research register](docs/OSS_RESEARCH.md)
+
+### Testing, Qualification & Operations
+- [Browser, OS, Tor & I2P compatibility qualification matrix](docs/COMPATIBILITY_MATRIX.md)
+- [Qualification & security evidence report](docs/QUALIFICATION_REPORT.md)
+- [Test, fuzz & stress verification plan](docs/TEST_PLAN.md)
+- [Test, fuzz & browser verification results ledger](docs/TEST_RESULTS.md)
+- [Engineering implementation plan & release gates](docs/ENGINEERING_PLAN.md)
+- [Mission completion checklist](docs/COMPLETION.md)
+- [Engineering handoff ledger](docs/HANDOFF.md)
+- [Active work ledger](docs/ai/ACTIVE_WORK.md)
+
+---
 
 ## Development & Qualification Commands
 
@@ -58,14 +124,14 @@ npm run typecheck
 npm run lint
 npm run check:boundaries
 npm run check:licenses
-npm test                  # 387 tests across 20 files (unit, KAT, differential, 14,200+ fuzz runs)
+npm test                  # Full unit, KAT, differential, policy, carrier, metadata, help & fuzz suites
 npm run build             # Library ESM build -> dist/
-npm run build:offline     # Production static web app -> dist-web/ + deterministic offline bundles -> dist-offline/
-npm run check:dist        # Verify strict CSP, zero remote assets, zero forbidden network/storage symbols
-npm run test:browser      # GE05-B 3-browser PNG worker suite
-npm run test:e2e          # Full Playwright E2E (Tor Safer, offline, GhostPay, 26-topic Help, mobile, iframe guard)
+npm run build:offline     # Multi-page static web app (index.html + extract.html) -> dist-web/ + deterministic archives -> dist-offline/
+npm run check:dist        # Verify strict CSP, isolated assets/policy-store-*.js chunk, zero remote assets, zero forbidden symbols
+npm run test:browser      # GE05-B multi-browser PNG worker suite
+npm run test:e2e          # Multi-browser Playwright E2E (v1/v2 deniable, expiration, PNG/BMP/JPEG, extract.html, Tor Safer/Safest, I2P HTTP, GhostPay, Help, mobile, iframe guard)
 ```
 
 ## Licensing
 
-Runtime dependencies are restricted to exactly four pinned, permissive-licensed packages (`@noble/hashes@2.5.0`, `@noble/ciphers@2.5.0`, `@noble/curves@2.5.0`, `pako@3.0.3` — `MIT` and `MIT AND Zlib`); full notices are bundled in [`THIRD_PARTY_LICENSES.txt`](THIRD_PARTY_LICENSES.txt) and verified by `npm run check:licenses`.
+Runtime dependencies are restricted to exactly four pinned, permissive-licensed packages (`@noble/hashes@2.5.0`, `@noble/ciphers@2.5.0`, `@noble/curves@2.5.0`, `pako@3.0.3` — `MIT` and `MIT AND Zlib`); full third-party notices are bundled in [`THIRD_PARTY_LICENSES.txt`](THIRD_PARTY_LICENSES.txt) and verified by `npm run check:licenses`.

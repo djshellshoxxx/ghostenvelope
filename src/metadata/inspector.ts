@@ -14,16 +14,21 @@ import {
   type Result,
 } from "../shared/index.js";
 import {
+  MAX_EXIF_ASCII_TEXT_BYTES,
   buildExifTiff,
   sanitizeMetadataPreview,
   wrapExifApp1,
   type ExifWriteFields,
 } from "./exif.js";
 import {
+  MAX_PNG_ANCILLARY_EMIT_CHUNKS,
+  MAX_PNG_TEXT_CHUNK_BYTES,
   SRGB_GAMMA_INT,
   buildPngAncillaryChunks,
   dpiToPixelsPerMeter,
+  isValidPngLatin1Text,
   isValidPngTextKeyword,
+  isValidPngUtf8Text,
   type PngTextEntry,
 } from "./png-meta.js";
 import {
@@ -91,8 +96,12 @@ const FORBIDDEN_SUBSTRING_COMPACT_PATTERNS: readonly string[] = [
   "c2pa",
   "jumbf",
   "contentcredential",
+  "contentauthenticity",
+  "synthid",
+  "watermark",
   "provenance",
   "attestation",
+  "notary",
   "digitalsignature",
   "cryptographicsignature",
   "signature",
@@ -105,16 +114,23 @@ const FORBIDDEN_SUBSTRING_COMPACT_PATTERNS: readonly string[] = [
   "longitude",
   "altitude",
   "geolocation",
+  "geotag",
+  "location",
   "coordinates",
+  "serial",
   "serialnumber",
   "bodyserial",
   "lensserial",
   "cameraserial",
   "deviceserial",
+  "imei",
+  "uuid",
+  "guid",
   "imageuniqueid",
   "uniqueid",
   "documentid",
   "instanceid",
+  "owner",
   "cameraowner",
   "ownername",
   "deviceid",
@@ -122,6 +138,13 @@ const FORBIDDEN_SUBSTRING_COMPACT_PATTERNS: readonly string[] = [
   "macaddress",
   "makernote",
   "thumbnail",
+  "ifd1",
+  "rawprofiletype",
+  "datetimeoriginal",
+  "datetimedigitized",
+  "author",
+  "artist",
+  "copyright",
   "xmp",
   "iptc",
 ];
@@ -173,6 +196,27 @@ const AI_BARE_KEYS = new Set<string>([
 
 const CONFIRMED_EMITTABLE_SENSITIVE_EXIF_KEYS = new Set<string>(["EXIF:Artist", "EXIF:Copyright"]);
 
+const COMPAT_FOLD_MAP: Readonly<Record<string, string>> = Object.freeze({
+  ß: "ss",
+  æ: "ae",
+  œ: "oe",
+  ø: "o",
+  đ: "d",
+  ð: "d",
+  ł: "l",
+  þ: "th",
+  "⁰": "0",
+  "¹": "1",
+  "²": "2",
+  "³": "3",
+  "⁴": "4",
+  "⁵": "5",
+  "⁶": "6",
+  "⁷": "7",
+  "⁸": "8",
+  "⁹": "9",
+});
+
 function stripKnownPrefix(rawKey: string): string {
   return rawKey
     .trim()
@@ -181,14 +225,18 @@ function stripKnownPrefix(rawKey: string): string {
 }
 
 function compactKey(rawKey: string): string {
-  return rawKey.toLowerCase().replace(/[^a-z0-9]/g, "");
+  const folded = rawKey
+    .normalize("NFKD")
+    .toLowerCase()
+    .replace(/[ßæœøđðłþ⁰¹²³⁴⁵⁶⁷⁸⁹]/g, (ch) => COMPAT_FOLD_MAP[ch] ?? ch);
+  return folded.replace(/[^a-z0-9]/g, "");
 }
 
 /**
  * Anti-fabrication guard: returns true if a user-supplied metadata key attempts
  * to fabricate provenance/C2PA/JUMBF/signatures/attestations, GPS coordinates,
- * hardware serial numbers, unique capture IDs, owner names, MakerNotes,
- * thumbnails, XMP/IPTC packets, or prototype-pollution keys.
+ * hardware serial numbers, unique capture IDs, owner/author/artist/copyright names,
+ * MakerNotes, thumbnails, XMP/IPTC packets, or prototype-pollution keys.
  */
 export function isForbiddenFabricationKey(key: string): boolean {
   if (typeof key !== "string" || key.trim().length === 0) return true;
@@ -197,13 +245,17 @@ export function isForbiddenFabricationKey(key: string): boolean {
 
   if (PROTOTYPE_POLLUTION_KEYS.has(lowerTrimmed)) return true;
 
-  if (/^(?:c2pa|jumbf|gps|xmp|iptc):/i.test(trimmed)) {
+  if (/^(?:c2pa|jumbf|gps|xmp|iptc|cai):/i.test(trimmed)) {
     return true;
   }
 
   const fullCompact = compactKey(trimmed);
   const bareCompact = compactKey(stripKnownPrefix(trimmed));
   if (fullCompact.length === 0 || bareCompact.length === 0) return true;
+
+  if (/^cai/i.test(fullCompact) || /^cai/i.test(bareCompact)) {
+    return true;
+  }
 
   if (
     PROTOTYPE_POLLUTION_KEYS.has(bareCompact) ||
@@ -223,7 +275,7 @@ export function isForbiddenFabricationKey(key: string): boolean {
 
 /**
  * Validate a single user-supplied metadata key/value entry against length bounds,
- * printable character rules, and the strict anti-fabrication policy.
+ * strict 7-bit printable ASCII keyword rules, and the strict anti-fabrication policy.
  */
 export function validateCustomMetadataEntry(
   entry: UserMetadataEntry,
@@ -259,11 +311,15 @@ export function validateCustomMetadataEntry(
   }
 
   const bareKey = stripKnownPrefix(trimmedKey);
-  if (!isValidPngTextKeyword(bareKey)) {
+  if (
+    !isValidPngTextKeyword(bareKey) ||
+    !PRINTABLE_ASCII_RE.test(bareKey) ||
+    !PRINTABLE_ASCII_RE.test(trimmedKey)
+  ) {
     return err(
       "MALFORMED_PAYLOAD",
       "INVALID_METADATA_KEY",
-      "Metadata key must be 1..79 printable Latin-1 characters without control chars or double spaces.",
+      "Metadata key must be 1..79 printable 7-bit ASCII characters without control chars or double spaces.",
     );
   }
 
@@ -431,7 +487,17 @@ function hasAnyExifField(e: MutableExifFields): boolean {
 }
 
 function isExifAsciiSafe(text: string): boolean {
-  return text.length > 0 && text.length <= MAX_CUSTOM_FIELD_VALUE_BYTES && PRINTABLE_ASCII_RE.test(text);
+  return text.length > 0 && text.length <= MAX_EXIF_ASCII_TEXT_BYTES && PRINTABLE_ASCII_RE.test(text);
+}
+
+function computePngTextChunkByteLength(keyword: string, value: string): number | null {
+  const keywordBytes = keyword.length; // validated 1-byte Latin-1 keyword
+  if (isValidPngLatin1Text(value)) {
+    return keywordBytes + 1 + value.length;
+  }
+  const utf8Val = encodeUtf8Strict(value);
+  if (utf8Val === null) return null;
+  return keywordBytes + 5 + utf8Val.byteLength;
 }
 
 /**
@@ -561,6 +627,10 @@ export function planMetadataExport(
   // =========================================================================
   let emitExifForPreserve = false;
   if (mode === "preserve-safe" || mode === "preserve-genuine-raw") {
+    const preservedPngTextMeta = new Map<
+      string,
+      { readonly diffIndices: number[]; readonly outputFieldIndices: number[] }
+    >();
     if (mode === "preserve-genuine-raw") {
       warnings.push(
         "Preserve Genuine Raw retains non-sensitive source metadata and may reveal tool or workflow details. Sensitive fields remain stripped unless individually confirmed.",
@@ -864,26 +934,44 @@ export function planMetadataExport(
               pngSrgbIntent = intentNum;
             }
             if (pngGamma === undefined) pngGamma = SRGB_GAMMA_INT;
+            if (f.key === "EXIF:ColorSpace") {
+              exifDraft.colorSpace = "sRGB";
+            }
+            diff.push({
+              key: f.key,
+              category: "color",
+              sensitive: false,
+              sourceValue: srcPreview,
+              outputValue: "sRGB",
+              status: "preserved",
+              reason: "Preserved in PNG sRGB color metadata.",
+            });
+            outputFields.push({
+              key: "PNG:sRGB",
+              category: "color",
+              sensitive: false,
+              value: "sRGB",
+              container: "png-srgb",
+            });
+          } else {
+            exifDraft.colorSpace = "Uncalibrated";
+            diff.push({
+              key: f.key,
+              category: "color",
+              sensitive: false,
+              sourceValue: srcPreview,
+              outputValue: "Uncalibrated",
+              status: "preserved",
+              reason: "Preserved in PNG eXIf ColorSpace tag (Uncalibrated; no sRGB chunk emitted).",
+            });
+            outputFields.push({
+              key: "EXIF:ColorSpace",
+              category: "color",
+              sensitive: false,
+              value: "Uncalibrated",
+              container: "exif",
+            });
           }
-          if (f.key === "EXIF:ColorSpace") {
-            exifDraft.colorSpace = isSrgb ? "sRGB" : "Uncalibrated";
-          }
-          diff.push({
-            key: f.key,
-            category: "color",
-            sensitive: false,
-            sourceValue: srcPreview,
-            outputValue: isSrgb ? "sRGB" : "Uncalibrated",
-            status: "preserved",
-            reason: "Preserved in PNG color metadata.",
-          });
-          outputFields.push({
-            key: "PNG:sRGB",
-            category: "color",
-            sensitive: false,
-            value: isSrgb ? "sRGB" : "Uncalibrated",
-            container: "png-srgb",
-          });
         }
         continue;
       }
@@ -995,33 +1083,65 @@ export function planMetadataExport(
           continue;
         }
         if (targetFormat === "png") {
-          if (!isValidPngTextKeyword(bare) || rawText.length > 4_096) {
+          const normalizedText = rawText.replace(/\r\n?/g, "\n");
+          if (!isValidPngTextKeyword(bare)) {
             diff.push({
               key: f.key,
               category: f.category,
               sensitive: f.sensitive,
               sourceValue: srcPreview,
               status: "removed",
-              reason: "PNG text keyword or length exceeds emission safety bounds.",
+              reason: "PNG text keyword is invalid for canonical re-emission.",
             });
             continue;
           }
-          upsertPngText(bare, rawText);
+          if (!isValidPngUtf8Text(normalizedText)) {
+            diff.push({
+              key: f.key,
+              category: f.category,
+              sensitive: f.sensitive,
+              sourceValue: srcPreview,
+              status: "removed",
+              reason: "PNG text chunk contains forbidden control or BiDi characters and was stripped.",
+            });
+            continue;
+          }
+          const serializedLen = computePngTextChunkByteLength(bare, normalizedText);
+          if (serializedLen === null || serializedLen > MAX_PNG_TEXT_CHUNK_BYTES) {
+            diff.push({
+              key: f.key,
+              category: f.category,
+              sensitive: f.sensitive,
+              sourceValue: srcPreview,
+              status: "removed",
+              reason: "PNG text chunk serialized byte length exceeds 4,096-byte safety limit.",
+            });
+            continue;
+          }
+          upsertPngText(bare, normalizedText);
+          const lowerKey = bare.toLowerCase();
+          let meta = preservedPngTextMeta.get(lowerKey);
+          if (!meta) {
+            meta = { diffIndices: [], outputFieldIndices: [] };
+            preservedPngTextMeta.set(lowerKey, meta);
+          }
+          meta.diffIndices.push(diff.length);
           diff.push({
             key: f.key,
             category: f.category,
             sensitive: f.sensitive,
             sourceValue: srcPreview,
-            outputValue: sanitizeMetadataPreview(rawText),
+            outputValue: sanitizeMetadataPreview(normalizedText),
             status: "preserved",
             reason: "Preserved in uncompressed PNG text chunk.",
           });
+          meta.outputFieldIndices.push(outputFields.length);
           outputFields.push({
             key: f.key,
             category: f.category,
             sensitive: f.sensitive,
-            value: sanitizeMetadataPreview(rawText),
-            rawValue: rawText,
+            value: sanitizeMetadataPreview(normalizedText),
+            rawValue: normalizedText,
             container: f.container,
           });
         } else {
@@ -1079,6 +1199,54 @@ export function planMetadataExport(
         preservedSourcePixelX !== undefined ||
         preservedSourcePixelY !== undefined);
     emitExifForPreserve = emitExif;
+
+    // Enforce total PNG ancillary chunk budget (<= 32 accounting for sRGB/gAMA/pHYs/eXIf)
+    // by cleanly dropping excess preserved source text chunks instead of aborting export.
+    if (targetFormat === "png" && pngTextEntries.length > 0) {
+      const reservedNonTextChunks =
+        (includePngSrgb ? 1 : 0) +
+        (pngGamma !== undefined ? 1 : 0) +
+        (effectiveDpi !== undefined ? 1 : 0) +
+        (emitExif ? 1 : 0);
+      const maxTextChunks = Math.max(0, MAX_PNG_ANCILLARY_EMIT_CHUNKS - reservedNonTextChunks);
+      if (pngTextEntries.length > maxTextChunks) {
+        const droppedEntries = pngTextEntries.splice(maxTextChunks);
+        const droppedOutputFieldIndices = new Set<number>();
+        for (const dropped of droppedEntries) {
+          const lowerKey = dropped.keyword.toLowerCase();
+          pngTextIndexByLowerKey.delete(lowerKey);
+          const meta = preservedPngTextMeta.get(lowerKey);
+          if (meta) {
+            for (const diffIdx of meta.diffIndices) {
+              const existing = diff[diffIdx];
+              if (existing) {
+                diff[diffIdx] = {
+                  key: existing.key,
+                  category: existing.category,
+                  sensitive: existing.sensitive,
+                  sourceValue: existing.sourceValue,
+                  status: "removed",
+                  reason: `PNG ancillary chunk budget (${MAX_PNG_ANCILLARY_EMIT_CHUNKS} chunks max) exceeded; excess source text chunk dropped.`,
+                };
+              }
+            }
+            for (const outIdx of meta.outputFieldIndices) {
+              droppedOutputFieldIndices.add(outIdx);
+            }
+          }
+        }
+        if (droppedOutputFieldIndices.size > 0) {
+          const kept: MetadataField[] = [];
+          for (let i = 0; i < outputFields.length; i++) {
+            if (!droppedOutputFieldIndices.has(i)) {
+              kept.push(outputFields[i]!);
+            }
+          }
+          outputFields.length = 0;
+          outputFields.push(...kept);
+        }
+      }
+    }
 
     if (emitExif) {
       if (effectiveDpi !== undefined && exifDraft.xResolution === undefined) {

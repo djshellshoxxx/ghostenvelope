@@ -1084,7 +1084,16 @@ export function embedEnvelopeInJpeg(
   });
 
   if (directEligible) {
-    return embedIntoDctAndVerify(dct, envelope, placement, placementKey, "direct", {
+    const canonicalDct: JpegDctEncodeInput = {
+      width: dct.width,
+      height: dct.height,
+      components: dct.components.map((comp, idx) => ({
+        ...comp,
+        id: idx + 1,
+      })),
+      quantTables: dct.quantTables,
+    };
+    return embedIntoDctAndVerify(canonicalDct, envelope, placement, placementKey, "direct", {
       dpi: embedOpts?.dpi,
       exifApp1Bytes: embedOpts?.exifApp1Bytes,
       codecOpts,

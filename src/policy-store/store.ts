@@ -46,6 +46,7 @@ import {
   parsePolicyIdFromStorageKey,
   parseStoredPolicyRecord,
   policyStorageKey,
+  resolveEffectiveExpiryMs,
   serializeHighWaterClockRecord,
   serializeStoredPolicyRecord,
   validateAuthenticatedEnvelopePolicy,
@@ -106,6 +107,14 @@ export interface ManagedPolicySummary {
   readonly revoked: boolean;
   readonly expireOnSessionEnd: boolean;
   readonly updatedAtMs: number;
+}
+
+/** Non-secret diagnostic summary of `ge_policy_v1:*` localStorage health (`SEC-05`). */
+export interface PolicyStorageHealth {
+  readonly validCount: number;
+  readonly corruptedRecordCount: number;
+  readonly corruptedHwm: boolean;
+  readonly totalPrefixedKeys: number;
 }
 
 export interface PolicyStoreChangeEvent {
@@ -407,7 +416,6 @@ export class VolatileSessionPolicyVault {
     if (!clockRes.ok) {
       return expiredFailure("INVALID_SYSTEM_CLOCK", MSG_INVALID_CLOCK);
     }
-    this.maxSeenUtcMs = clockRes.value.effectiveNowMs;
 
     if (entry.maxCount > 0 && entry.usedCount >= entry.maxCount) {
       this.wipeEntryKey(entry);
@@ -514,6 +522,15 @@ export class VolatileSessionPolicyVault {
   /** Delete a volatile session DWK and mark the entry revoked. */
   deleteDeviceKey(policyIdHex: string, nowMs: number = Date.now()): boolean {
     return this.revoke(policyIdHex, nowMs);
+  }
+
+  /** Remove an unpublished volatile session policy completely, immediately wiping its DWK. */
+  remove(policyIdHex: string): boolean {
+    const entry = this.entries.get(policyIdHex);
+    if (!entry) return false;
+    this.wipeEntryKey(entry);
+    this.entries.delete(policyIdHex);
+    return true;
   }
 
   /** Return safe non-secret metadata for UI display (never includes key material). */
@@ -780,12 +797,24 @@ export class LocalPolicyManager {
     }
 
     let storedHwm = 0;
+    let hwmCorrupted = false;
     if (rawHwm !== null) {
       const parsedHwm = parseHighWaterClockRecord(rawHwm);
       if (!parsedHwm.ok) {
-        return storageFailure("POLICY_RECORD_CORRUPTED", MSG_POLICY_CORRUPTED);
+        hwmCorrupted = true;
+      } else {
+        storedHwm = parsedHwm.value.maxSeenUtcMs;
       }
-      storedHwm = parsedHwm.value.maxSeenUtcMs;
+    }
+
+    if (hwmCorrupted) {
+      if (rawRecord !== null) {
+        const parsedRec = parseStoredPolicyRecord(rawRecord, policyIdHex);
+        if (parsedRec.ok) {
+          this.purgeIfRecordDeadUnderCorruptedHwm(storage, recordKey, parsedRec.value);
+        }
+      }
+      return storageFailure("POLICY_RECORD_CORRUPTED", MSG_POLICY_CORRUPTED);
     }
 
     if (rawRecord === null) {
@@ -830,7 +859,6 @@ export class LocalPolicyManager {
           deviceKeyDeleted: record.deviceKeyHex !== undefined,
         });
       }
-      this.tryAdvanceHwmBestEffort(storage, effectiveNow, storedHwm);
       return expiredFailure("TIMESTAMP_EXPIRED", MSG_EXPIRED);
     }
 
@@ -861,8 +889,8 @@ export class LocalPolicyManager {
    * - Portable `never` / `timestamp-only`: **ZERO writes**, fail-open read-only on
    *   `SecurityError`, still fails closed on corrupted existing `ge_policy_v1:*` records.
    * - Persistent `maxExtractions > 0` or `isDeviceBound`: enforces monotonic `__hwm`,
-   *   executes async lease-settle CAS with live `storage` event watch, deterministic
-   *   `leaseTabId` tie-break, max 1 retry, and immediate `deviceKeyHex` deletion
+   *   executes async lease-settle CAS with live `storage` event watch, fail-closed
+   *   collision handling, max 1 retry, and immediate `deviceKeyHex` deletion
    *   (with `removeItem` priority fallback on `QuotaExceededError`).
    */
   async claimPolicy(policy: AuthenticatedEnvelopePolicy): Promise<PolicyClaimResult> {
@@ -1089,20 +1117,23 @@ export class LocalPolicyManager {
 
     const writeRes = this.safeSetItem(storage, recordKey, serializeStoredPolicyRecord(revokedRecord));
     if (!writeRes.ok) {
-      // Priority fallback: removeItem guarantees DWK destruction even when quota is exhausted.
-      try {
-        storage.removeItem(recordKey);
-      } catch {
-        return writeRes;
+      if (existing.mode === "device-bound" || existing.deviceKeyHex !== undefined) {
+        // Priority fallback: removeItem guarantees DWK destruction even when quota is exhausted.
+        try {
+          storage.removeItem(recordKey);
+        } catch {
+          return writeRes;
+        }
+        this.emitChange({
+          kind: "removed",
+          policyIdHex,
+          source: "local",
+          revoked: true,
+          deviceKeyDeleted: true,
+        });
+        return ok(undefined);
       }
-      this.emitChange({
-        kind: "removed",
-        policyIdHex,
-        source: "local",
-        revoked: true,
-        deviceKeyDeleted: true,
-      });
-      return ok(undefined);
+      return writeRes;
     }
 
     this.tryAdvanceHwmBestEffort(storage, effectiveNow, storedHwm);
@@ -1160,6 +1191,149 @@ export class LocalPolicyManager {
       return a.policyIdHex < b.policyIdHex ? -1 : a.policyIdHex > b.policyIdHex ? 1 : 0;
     });
     return out;
+  }
+
+  /**
+   * Scan `ge_policy_v1:*` keys safely (`try/catch`, read-only, zero writes) to report
+   * valid records, corrupted records, corrupted `__hwm`, and total prefixed keys (`SEC-05`).
+   */
+  inspectStorageHealth(): PolicyStorageHealth {
+    let validCount = 0;
+    let corruptedRecordCount = 0;
+    let corruptedHwm = false;
+    let totalPrefixedKeys = 0;
+
+    const storage = this.getStorage();
+    if (storage === null) {
+      return { validCount, corruptedRecordCount, corruptedHwm, totalPrefixedKeys };
+    }
+
+    try {
+      const len = storage.length;
+      for (let i = 0; i < len; i++) {
+        const storageKey = storage.key(i);
+        if (typeof storageKey !== "string" || !storageKey.startsWith(POLICY_STORAGE_PREFIX)) {
+          continue;
+        }
+        totalPrefixedKeys++;
+
+        if (storageKey === POLICY_HWM_STORAGE_KEY) {
+          const rawHwm = storage.getItem(storageKey);
+          if (rawHwm !== null && !parseHighWaterClockRecord(rawHwm).ok) {
+            corruptedHwm = true;
+          }
+          continue;
+        }
+
+        const policyIdHex = parsePolicyIdFromStorageKey(storageKey);
+        if (policyIdHex === null) {
+          corruptedRecordCount++;
+          continue;
+        }
+        const raw = storage.getItem(storageKey);
+        if (raw === null) {
+          continue;
+        }
+        if (parseStoredPolicyRecord(raw, policyIdHex).ok) {
+          validCount++;
+        } else {
+          corruptedRecordCount++;
+        }
+      }
+    } catch {
+      // Blocked or throwing storage must never crash callers; return partial/zero health.
+    }
+
+    return { validCount, corruptedRecordCount, corruptedHwm, totalPrefixedKeys };
+  }
+
+  /**
+   * Read-only expiration check using `Math.max(nowMs, storedHwm) >= expiresAtMs` (`RT-11`).
+   * - Returns `false` when `expiresAtMs <= 0` (never expires).
+   * - Performs ZERO storage writes.
+   * - Fails closed returning `true` if `ge_policy_v1:__hwm` is corrupted or system clock is invalid.
+   */
+  isPolicyExpiredNow(expiresAtMs: number): boolean {
+    if (typeof expiresAtMs !== "number" || !Number.isFinite(expiresAtMs)) {
+      return true;
+    }
+    if (expiresAtMs <= 0) {
+      return false;
+    }
+
+    let storedHwm = 0;
+    const storage = this.getStorage();
+    if (storage !== null) {
+      let rawHwm: string | null = null;
+      try {
+        rawHwm = storage.getItem(POLICY_HWM_STORAGE_KEY);
+      } catch {
+        rawHwm = null;
+      }
+      if (rawHwm !== null) {
+        const parsedHwm = parseHighWaterClockRecord(rawHwm);
+        if (!parsedHwm.ok) {
+          return true;
+        }
+        storedHwm = parsedHwm.value.maxSeenUtcMs;
+      }
+    }
+
+    const clockRes = evaluateEffectiveClock(this.nowProvider(), storedHwm);
+    if (!clockRes.ok) {
+      return true;
+    }
+    return isTimestampExpired(expiresAtMs, clockRes.value.effectiveNowMs);
+  }
+
+  /**
+   * Roll back an unpublished policy registration (e.g., failed multi-compartment seal or
+   * failed carrier export before output is emitted) (`BUG-06`).
+   * Removes `policyIdHex` from `volatileVault` (wiping its DWK) OR deletes
+   * `ge_policy_v1:<policyIdHex>` via `storage.removeItem` WITHOUT writing a revoked tombstone.
+   */
+  removeUnpublishedPolicy(policyIdHex: string): void {
+    if (!isNonZeroPolicyIdHex(policyIdHex)) {
+      return;
+    }
+
+    if (this.volatileVault.remove(policyIdHex)) {
+      this.emitChange({
+        kind: "removed",
+        policyIdHex,
+        source: "local",
+        revoked: false,
+        deviceKeyDeleted: true,
+      });
+      return;
+    }
+
+    const storage = this.getStorage();
+    if (storage === null) {
+      return;
+    }
+
+    const recordKey = policyStorageKey(policyIdHex);
+    let existed = true;
+    try {
+      existed = storage.getItem(recordKey) !== null;
+    } catch {
+      existed = true;
+    }
+    try {
+      storage.removeItem(recordKey);
+    } catch {
+      return;
+    }
+    if (existed) {
+      this.emitChange({
+        kind: "removed",
+        policyIdHex,
+        source: "local",
+        revoked: false,
+        deviceKeyDeleted: true,
+      });
+    }
   }
 
   /**
@@ -1253,7 +1427,11 @@ export class LocalPolicyManager {
       let readBlocked = false;
 
       try {
-        rawHwm = storage.getItem(POLICY_HWM_STORAGE_KEY);
+        // Only read/validate `__hwm` when timestamp expiration is enabled (`RT-05`)
+        // so a corrupted `__hwm` never DoSes `never`-expiring portable envelopes.
+        if (policy.expiresAtMs > 0) {
+          rawHwm = storage.getItem(POLICY_HWM_STORAGE_KEY);
+        }
         if (policy.policyIdHex !== ZERO_POLICY_ID_HEX) {
           rawRecord = storage.getItem(policyStorageKey(policy.policyIdHex));
         }
@@ -1263,7 +1441,7 @@ export class LocalPolicyManager {
       }
 
       if (!readBlocked) {
-        if (rawHwm !== null) {
+        if (policy.expiresAtMs > 0 && rawHwm !== null) {
           const parsedHwm = parseHighWaterClockRecord(rawHwm);
           if (!parsedHwm.ok) {
             return storageFailure("POLICY_RECORD_CORRUPTED", MSG_POLICY_CORRUPTED);
@@ -1350,12 +1528,14 @@ export class LocalPolicyManager {
       }
 
       let storedHwm = 0;
+      let hwmCorrupted = false;
       if (rawHwm !== null) {
         const parsedHwm = parseHighWaterClockRecord(rawHwm);
         if (!parsedHwm.ok) {
-          return storageFailure("POLICY_RECORD_CORRUPTED", MSG_POLICY_CORRUPTED);
+          hwmCorrupted = true;
+        } else {
+          storedHwm = parsedHwm.value.maxSeenUtcMs;
         }
-        storedHwm = parsedHwm.value.maxSeenUtcMs;
       }
 
       let parsedRecord: StoredPolicyRecord | null = null;
@@ -1365,6 +1545,19 @@ export class LocalPolicyManager {
           return storageFailure("POLICY_RECORD_CORRUPTED", MSG_POLICY_CORRUPTED);
         }
         parsedRecord = parsedRec.value;
+      }
+
+      if (hwmCorrupted) {
+        if (parsedRecord !== null) {
+          this.purgeIfRecordDeadUnderCorruptedHwm(
+            storage,
+            recordKey,
+            parsedRecord,
+            policy.expiresAtMs,
+            policy.maxExtractions,
+          );
+        }
+        return storageFailure("POLICY_RECORD_CORRUPTED", MSG_POLICY_CORRUPTED);
       }
 
       const clockRes = evaluateEffectiveClock(this.nowProvider(), storedHwm);
@@ -1418,7 +1611,16 @@ export class LocalPolicyManager {
       // Async lease-settle CAS claim (`maxExtractions > 0`).
       const currentRecord = baselineRecord!;
       const nextRecord = buildCasClaimRecord(currentRecord, policy, this.tabId, effectiveNow);
-      const writeRes = this.safeSetItem(storage, recordKey, serializeStoredPolicyRecord(nextRecord));
+      let maxForeignUsedCountBeforeWrite = currentRecord.usedCount;
+      for (const evt of foreignEvents) {
+        if (!evt.removed && !evt.corrupted && evt.record !== null) {
+          if (evt.record.usedCount > maxForeignUsedCountBeforeWrite) {
+            maxForeignUsedCountBeforeWrite = evt.record.usedCount;
+          }
+        }
+      }
+      const serializedNext = serializeStoredPolicyRecord(nextRecord);
+      const writeRes = this.safeSetItem(storage, recordKey, serializedNext);
       if (!writeRes.ok) {
         return storageFailure(writeRes.error.reason, writeRes.error.message);
       }
@@ -1450,6 +1652,8 @@ export class LocalPolicyManager {
         foreignEvents,
         maxExtractions: policy.maxExtractions,
         isDeviceBound: policy.isDeviceBound,
+        baselineRevSeq: currentRecord.revSeq,
+        baselineUsedCount: currentRecord.usedCount,
       });
 
       if (casOutcome.won) {
@@ -1468,8 +1672,192 @@ export class LocalPolicyManager {
         };
       }
 
+      // BT-01 / BT-01-R1 / BT-01-R2: Inspect foreign events whenever ANY arrived during the
+      // watcher window — even if a 3rd tab subsequently overwrote our stale write during our
+      // settle window — so we NEVER resurrect a concurrently revoked/deleted DWK, NEVER delete
+      // a portable revocation tombstone, and NEVER allow 1-step or multi-step `usedCount` regression.
+      let suppressRetryAfterReconcile = false;
+      if (foreignEvents.length > 0) {
+        let sawRemoved = false;
+        let lastForeignWasRemoved = false;
+        let sawNonRemoveDestructive = false;
+        let maxForeignRevSeq = currentRecord.revSeq;
+        let maxForeignUsedCount = currentRecord.usedCount;
+        const nonStaleForeignRecords: StoredPolicyRecord[] = [];
+
+        for (const evt of foreignEvents) {
+          if (evt.removed) {
+            sawRemoved = true;
+            lastForeignWasRemoved = true;
+            continue;
+          }
+          if (evt.corrupted || evt.record === null) {
+            lastForeignWasRemoved = false;
+            sawNonRemoveDestructive = true;
+            continue;
+          }
+          if (
+            !sawRemoved &&
+            !evt.record.revoked &&
+            evt.record.usedCount < policy.maxExtractions &&
+            (currentRecord.mode !== "device-bound" || evt.record.deviceKeyHex !== undefined) &&
+            evt.record.revSeq <= currentRecord.revSeq &&
+            evt.record.usedCount <= currentRecord.usedCount
+          ) {
+            // Strictly stale pre-baseline non-destructive event already reflected in baseline.
+            continue;
+          }
+          lastForeignWasRemoved = false;
+          nonStaleForeignRecords.push(evt.record);
+          if (evt.record.revSeq > maxForeignRevSeq) {
+            maxForeignRevSeq = evt.record.revSeq;
+          }
+          if (evt.record.usedCount > maxForeignUsedCount) {
+            maxForeignUsedCount = evt.record.usedCount;
+          }
+          if (
+            evt.record.revoked ||
+            evt.record.usedCount >= policy.maxExtractions ||
+            (currentRecord.mode === "device-bound" && evt.record.deviceKeyHex === undefined)
+          ) {
+            sawNonRemoveDestructive = true;
+          }
+        }
+
+        let latestRaw: string | null = null;
+        try {
+          latestRaw = storage.getItem(recordKey);
+        } catch {
+          latestRaw = null;
+        }
+        const latestParsed =
+          latestRaw !== null ? parseStoredPolicyRecord(latestRaw, policy.policyIdHex) : null;
+        const stillOurWrite = latestRaw !== null && latestRaw === serializedNext;
+
+        if (stillOurWrite && lastForeignWasRemoved && !sawNonRemoveDestructive) {
+          try {
+            storage.removeItem(recordKey);
+          } catch {
+            // Best-effort cleanup if storage became blocked.
+          }
+          this.emitChange({
+            kind: "removed",
+            policyIdHex: policy.policyIdHex,
+            source: "local",
+            revoked: true,
+            exhausted: true,
+            deviceKeyDeleted: currentRecord.mode === "device-bound",
+          });
+          suppressRetryAfterReconcile = true;
+        } else if (
+          sawNonRemoveDestructive ||
+          (sawRemoved && currentRecord.mode === "device-bound")
+        ) {
+          suppressRetryAfterReconcile = true;
+          if (
+            latestParsed !== null &&
+            latestParsed.ok &&
+            (!latestParsed.value.revoked || latestParsed.value.deviceKeyHex !== undefined)
+          ) {
+            const purgeBase: StoredPolicyRecord = {
+              ...latestParsed.value,
+              revSeq: Math.max(latestParsed.value.revSeq, maxForeignRevSeq),
+              usedCount: Math.max(latestParsed.value.usedCount, maxForeignUsedCount),
+            };
+            this.purgePersistentDeviceKey(storage, recordKey, purgeBase, effectiveNow);
+            this.emitChange({
+              kind: "updated",
+              policyIdHex: policy.policyIdHex,
+              source: "local",
+              revoked: true,
+              exhausted: purgeBase.usedCount >= policy.maxExtractions,
+              deviceKeyDeleted: latestParsed.value.deviceKeyHex !== undefined,
+            });
+          }
+        } else if (latestParsed !== null && latestParsed.ok && !latestParsed.value.revoked) {
+          const latestRec = latestParsed.value;
+          let countForeignAtOrAboveLatest = 0;
+          let hasDistinctForeignAtOrAboveLatest = false;
+          if (!stillOurWrite) {
+            for (const rec of nonStaleForeignRecords) {
+              if (rec.usedCount >= latestRec.usedCount) {
+                countForeignAtOrAboveLatest++;
+                if (
+                  rec.leaseTabId !== latestRec.leaseTabId ||
+                  rec.revSeq !== latestRec.revSeq ||
+                  rec.updatedAtMs !== latestRec.updatedAtMs
+                ) {
+                  hasDistinctForeignAtOrAboveLatest = true;
+                }
+              }
+            }
+          }
+
+          const shadowedRegression =
+            !stillOurWrite &&
+            maxForeignUsedCount > nextRecord.usedCount &&
+            (maxForeignUsedCount > latestRec.usedCount ||
+              maxForeignUsedCountBeforeWrite > nextRecord.usedCount ||
+              countForeignAtOrAboveLatest >= 2 ||
+              hasDistinctForeignAtOrAboveLatest);
+
+          const needsReconcile = stillOurWrite
+            ? maxForeignUsedCount > latestRec.usedCount || maxForeignRevSeq > latestRec.revSeq
+            : shadowedRegression || maxForeignRevSeq > latestRec.revSeq;
+
+          if (needsReconcile) {
+            const baseWatermark = Math.max(latestRec.usedCount, maxForeignUsedCount);
+            const reconciledUsedCount = shadowedRegression
+              ? Math.min(policy.maxExtractions, baseWatermark + 1)
+              : baseWatermark;
+            const exhausted = reconciledUsedCount >= policy.maxExtractions;
+            const reconciledBase: StoredPolicyRecord = {
+              v: 1,
+              mode: latestRec.mode,
+              policyIdHex: latestRec.policyIdHex,
+              ...(latestRec.deviceKeyHex !== undefined && !exhausted
+                ? { deviceKeyHex: latestRec.deviceKeyHex }
+                : {}),
+              usedCount: reconciledUsedCount,
+              maxCount: Math.max(latestRec.maxCount, policy.maxExtractions),
+              expiresAtMs: latestRec.expiresAtMs,
+              revoked: latestRec.revoked || exhausted,
+              revSeq: Math.max(latestRec.revSeq, maxForeignRevSeq),
+              leaseTabId: "",
+              updatedAtMs: effectiveNow,
+            };
+            if (exhausted) {
+              this.purgePersistentDeviceKey(storage, recordKey, reconciledBase, effectiveNow);
+            } else {
+              const reconciled: StoredPolicyRecord = {
+                ...reconciledBase,
+                revSeq: reconciledBase.revSeq + 1,
+              };
+              const reconcileWrite = this.safeSetItem(
+                storage,
+                recordKey,
+                serializeStoredPolicyRecord(reconciled),
+              );
+              if (!reconcileWrite.ok) {
+                this.purgePersistentDeviceKey(storage, recordKey, reconciledBase, effectiveNow);
+              }
+            }
+            this.emitChange({
+              kind: "updated",
+              policyIdHex: policy.policyIdHex,
+              source: "local",
+              revoked: reconciledBase.revoked,
+              exhausted,
+              deviceKeyDeleted:
+                latestRec.deviceKeyHex !== undefined && reconciledBase.deviceKeyHex === undefined,
+            });
+            suppressRetryAfterReconcile = true;
+          }
+        }
+      }
+
       // At most 1 retry if remaining extractions > 0 and record is still active.
-      if (attempt === 0 && casOutcome.canRetry) {
+      if (attempt === 0 && casOutcome.canRetry && !suppressRetryAfterReconcile) {
         return this.executePersistentClaimAttempt(policy, 1);
       }
 
@@ -1477,6 +1865,52 @@ export class LocalPolicyManager {
     } finally {
       detachWatcher();
     }
+  }
+
+  /**
+   * Even when `ge_policy_v1:__hwm` is corrupted (`RT-05`), still purge any retained
+   * `deviceKeyHex` on records that are already revoked, exhausted, or expired by wall clock
+   * BEFORE returning `STORAGE_UNAVAILABLE (POLICY_RECORD_CORRUPTED)`.
+   */
+  private purgeIfRecordDeadUnderCorruptedHwm(
+    storage: StorageLike,
+    recordKey: string,
+    record: StoredPolicyRecord,
+    policyExpiresAtMs: number = 0,
+    policyMaxExtractions: number = 0,
+  ): void {
+    const rawNow = this.nowProvider();
+    const nowValid =
+      typeof rawNow === "number" &&
+      Number.isFinite(rawNow) &&
+      rawNow >= 0 &&
+      rawNow <= MAX_EXPIRY_TIMESTAMP_MS;
+    const now = nowValid ? Math.trunc(rawNow) : 0;
+
+    const effectiveExpiry = resolveEffectiveExpiryMs(policyExpiresAtMs, record.expiresAtMs);
+    const effectiveMax =
+      policyMaxExtractions > 0 && record.maxCount > 0
+        ? Math.min(policyMaxExtractions, record.maxCount)
+        : policyMaxExtractions || record.maxCount;
+
+    const isExhausted = effectiveMax > 0 && record.usedCount >= effectiveMax;
+    const isExpired = effectiveExpiry > 0 && nowValid && now >= effectiveExpiry;
+    const shouldPurge =
+      (record.revoked && record.deviceKeyHex !== undefined) ||
+      ((isExhausted || isExpired) && (record.deviceKeyHex !== undefined || !record.revoked));
+
+    if (!shouldPurge) return;
+
+    const purgeNow = nowValid ? now : record.updatedAtMs;
+    this.purgePersistentDeviceKey(storage, recordKey, record, purgeNow);
+    this.emitChange({
+      kind: "updated",
+      policyIdHex: record.policyIdHex,
+      source: "local",
+      revoked: true,
+      ...(isExhausted ? { exhausted: true } : {}),
+      deviceKeyDeleted: record.deviceKeyHex !== undefined,
+    });
   }
 
   private purgePersistentDeviceKey(
@@ -1487,8 +1921,10 @@ export class LocalPolicyManager {
   ): void {
     const revokedRecord = buildRevokedPolicyRecord(record, this.tabId, effectiveNow);
     const writeRes = this.safeSetItem(storage, recordKey, serializeStoredPolicyRecord(revokedRecord));
-    if (!writeRes.ok) {
+    if (!writeRes.ok && (record.mode === "device-bound" || record.deviceKeyHex !== undefined)) {
       // Priority fallback: deleting DWK via removeItem ALWAYS takes precedence over tombstone write.
+      // For portable ledger records (no DWK), never removeItem on quota failure because deleting
+      // the ledger entry would reset usedCount to 0 instead of preserving the existing state.
       try {
         storage.removeItem(recordKey);
       } catch {

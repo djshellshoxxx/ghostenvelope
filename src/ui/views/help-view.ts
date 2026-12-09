@@ -175,7 +175,12 @@ function renderCapacityCalcWidget(): HTMLElement {
   return el(
     "div",
     { class: "card stack", "data-demo": "capacity-calc" },
-    el("div", { class: "row" }, el("strong", undefined, "Interactive Local PNG Capacity Calculator"), createBadge("info", "100% Local")),
+    el(
+      "div",
+      { class: "row" },
+      el("strong", undefined, "Interactive Local PNG / BMP Pixel Capacity Calculator"),
+      createBadge("info", "100% Local"),
+    ),
     el(
       "div",
       { class: "grid-2" },
@@ -185,6 +190,11 @@ function renderCapacityCalcWidget(): HTMLElement {
       el("div", { class: "field" }, el("label", { for: "help-demo-cap-depth" }, "LSB Depth"), depthSelect),
     ),
     output,
+    el(
+      "p",
+      { class: "small muted" },
+      "Note: GENV v2 dual-compartment envelopes start at 1,353 bytes (vs. 182 bytes for legacy GENV v1). JPEG (GEJ1) capacity depends on image texture (eligible luminance AC DCT coefficients 2 <= |c| <= 1023, capped at 4 MiB) and is measured directly when you drop a JPEG in Create or Verify.",
+    ),
   );
 }
 
@@ -351,7 +361,11 @@ export function renderHelpView(session: AppSession): HTMLElement {
       "div",
       undefined,
       el("h2", undefined, "Offline Help & Documentation"),
-      el("p", { class: "muted small" }, "26 offline topics, local SVG diagrams, and interactive simulators — zero network requests."),
+      el(
+        "p",
+        { class: "muted small" },
+        "26 offline topics covering GENV v1/v2 deniable envelopes, offline expiration, PNG/BMP/JPEG carriers, metadata profiles, Tor & I2P, local SVG diagrams, and interactive simulators — zero network requests.",
+      ),
     ),
     faqJumpBtn,
   );
@@ -368,7 +382,7 @@ export function renderHelpView(session: AppSession): HTMLElement {
     id: "help-topic-search",
     type: "search",
     class: "input",
-    placeholder: "Search 26 offline topics...",
+    placeholder: "Search 26 offline topics (decoy, expiry, jpeg, i2p...)",
     autocomplete: "off",
     spellcheck: "false",
   });

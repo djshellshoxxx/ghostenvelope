@@ -31,6 +31,7 @@ import {
   LocalPolicyManager,
   VolatileSessionPolicyVault,
   createLocalPolicyManager,
+  type PolicyStorageHealth,
   type PolicyStoreChangeEvent,
   type StorageEventLike,
   type StorageEventListener,
@@ -1128,15 +1129,21 @@ describe("Mandatory 14-Scenario Threat & Failure Matrix (EXPIRATION_POLICY.md §
     // Corrupted record was NEVER overwritten/reset.
     expect(storage.data.get(policyStorageKey(id))).toBe('{"v":1,"mode":"device-bound","policyIdHex":');
 
-    // Corrupted __hwm fails closed across ALL modes (including portable `never` and registration).
+    // Corrupted __hwm never DoSes `never`-expiring portable envelopes (RT-05),
+    // while STILL failing closed on timestamp-expiring portable envelopes and persistent registration!
     storage.data.delete(policyStorageKey(id));
     storage.data.set(POLICY_HWM_STORAGE_KEY, '{"v":1,"maxSeenUtcMs":-999}');
 
     const neverWithBadHwm = await mgr.claimPolicy(makeAuthPolicy({ policyIdHex: id }));
-    expect(neverWithBadHwm.ok).toBe(false);
-    if (!neverWithBadHwm.ok) {
-      expect(neverWithBadHwm.code).toBe("STORAGE_UNAVAILABLE");
-      expect(neverWithBadHwm.reason).toBe("POLICY_RECORD_CORRUPTED");
+    expect(neverWithBadHwm.ok).toBe(true);
+
+    const timestampWithBadHwm = await mgr.claimPolicy(
+      makeAuthPolicy({ policyIdHex: id, expiresAtMs: BASE_NOW + 60_000 }),
+    );
+    expect(timestampWithBadHwm.ok).toBe(false);
+    if (!timestampWithBadHwm.ok) {
+      expect(timestampWithBadHwm.code).toBe("STORAGE_UNAVAILABLE");
+      expect(timestampWithBadHwm.reason).toBe("POLICY_RECORD_CORRUPTED");
     }
 
     const regWithBadHwm = mgr.registerSealedPolicy({
@@ -1153,8 +1160,8 @@ describe("Mandatory 14-Scenario Threat & Failure Matrix (EXPIRATION_POLICY.md §
     }
   });
 
-  it("Scenario 6: Concurrent tabs (maxExtractions = 1 & 2) enforce async lease-settle CAS, deterministic tie-break, max 1 retry & cross-tab sync", async () => {
-    // 6A: Both tabs race on maxExtractions = 1 (Tab A < Tab B; Tab A writes first, Tab B overwrites -> Tab B wins, Tab A loses).
+  it("Scenario 6: Concurrent tabs (maxExtractions = 1 & 2) enforce async lease-settle CAS, fail-closed collision, max 1 retry & cross-tab sync", async () => {
+    // 6A: Both tabs collide on maxExtractions = 1 at identical revSeq -> BOTH fail closed (0 winners, NEVER 2)!
     {
       const bus = new FakeStorageEventBus();
       const shared = new FakeStorage(bus);
@@ -1224,17 +1231,21 @@ describe("Mandatory 14-Scenario Threat & Failure Matrix (EXPIRATION_POLICY.md §
       releaseSleepB();
       const [resA, resB] = await Promise.all([pA, pB]);
 
-      // Exactly 1 winner ("zzzz" > "aaaa"), 1 CONCURRENT_EXTRACTION_CONFLICT, DWK deleted!
+      // Identical-revSeq collision fails closed for BOTH tabs regardless of lexical order (0 winners, NEVER 2), DWK deleted!
       expect(resA.ok).toBe(false);
       if (!resA.ok) {
         expect(resA.code).toBe("ENVELOPE_EXPIRED");
         expect(resA.reason).toBe("CONCURRENT_EXTRACTION_CONFLICT");
       }
-      expect(resB.ok).toBe(true);
+      expect(resB.ok).toBe(false);
+      if (!resB.ok) {
+        expect(resB.code).toBe("ENVELOPE_EXPIRED");
+        expect(resB.reason).toBe("CONCURRENT_EXTRACTION_CONFLICT");
+      }
       expect(shared.data.get(policyStorageKey(id))!).not.toContain(bytesToLowerHex(dwk));
     }
 
-    // 6B: Reverse write order where lexically smaller tab ("aaaa") overwrites "zzzz" -> FAIL CLOSED (0 winners, NEVER 2)!
+    // 6B: Pure evaluateCasVerification fails closed on identical-revSeq collision in BOTH lexical orderings!
     {
       const writtenA: StoredPolicyRecord = {
         v: 1,
@@ -1250,7 +1261,7 @@ describe("Mandatory 14-Scenario Threat & Failure Matrix (EXPIRATION_POLICY.md §
       };
       const foreignZ: StoredPolicyRecord = { ...writtenA, leaseTabId: "zzzz" };
 
-      // Tab A sees its own record in storage, PLUS foreign event from "zzzz" -> "aaaa" <= "zzzz" -> loses!
+      // Lexically smaller tab ("aaaa") observes its own write + foreign identical-revSeq event from "zzzz" -> fails closed!
       const outA = evaluateCasVerification({
         written: writtenA,
         observed: writtenA,
@@ -1258,8 +1269,23 @@ describe("Mandatory 14-Scenario Threat & Failure Matrix (EXPIRATION_POLICY.md §
         foreignEvents: [{ removed: false, corrupted: false, record: foreignZ }],
         maxExtractions: 1,
         isDeviceBound: true,
+        baselineRevSeq: 0,
+        baselineUsedCount: 0,
       });
       expect(outA.won).toBe(false);
+
+      // Lexically larger tab ("zzzz") observes its own write + foreign identical-revSeq event from "aaaa" -> ALSO fails closed (RT-01)!
+      const outZOwnObserved = evaluateCasVerification({
+        written: foreignZ,
+        observed: foreignZ,
+        currentTabId: "zzzz",
+        foreignEvents: [{ removed: false, corrupted: false, record: writtenA }],
+        maxExtractions: 1,
+        isDeviceBound: true,
+        baselineRevSeq: 0,
+        baselineUsedCount: 0,
+      });
+      expect(outZOwnObserved.won).toBe(false);
 
       // Tab Z sees "aaaa" in storage -> leaseTabId !== "zzzz" -> also loses!
       const outZ = evaluateCasVerification({
@@ -1269,6 +1295,8 @@ describe("Mandatory 14-Scenario Threat & Failure Matrix (EXPIRATION_POLICY.md §
         foreignEvents: [{ removed: false, corrupted: false, record: writtenA }],
         maxExtractions: 1,
         isDeviceBound: true,
+        baselineRevSeq: 0,
+        baselineUsedCount: 0,
       });
       expect(outZ.won).toBe(false);
     }
@@ -1719,4 +1747,1476 @@ describe("Mandatory 14-Scenario Threat & Failure Matrix (EXPIRATION_POLICY.md §
     mgr.dispose();
   });
 });
+
+// ============================================================================
+// 4. Phase 9–16 Security & Red-Team Remediation Regressions
+// ============================================================================
+
+describe("Phase 9–16 Security & Red-Team Regressions (RT-01, SEC-03, RT-05, SEC-05, BUG-06, RT-11, RT-09)", () => {
+  it("RT-01: stalled lexically larger tab CANNOT double-extract maxExtractions = 1", async () => {
+    for (const [fastId, stalledId] of [
+      ["aaaa", "zzzz"],
+      ["zzzz", "aaaa"],
+    ] as const) {
+      const bus = new FakeStorageEventBus();
+      const shared = new FakeStorage(bus);
+      const id = makePolicyIdHex(fastId === "aaaa" ? 201 : 202);
+      const dwk = makeDeviceKey(fastId === "aaaa" ? 201 : 202);
+      const policy = makeAuthPolicy({ policyIdHex: id, maxExtractions: 1, isDeviceBound: true });
+
+      const fastTab = new LocalPolicyManager({
+        storage: shared.viewForTab(fastId),
+        eventSource: bus.forTab(fastId),
+        tabId: fastId,
+        nowMs: () => BASE_NOW,
+        settleWindowMs: 0,
+      });
+
+      expect(
+        fastTab.registerSealedPolicy({
+          policyIdHex: id,
+          expiresAtMs: 0,
+          maxExtractions: 1,
+          isDeviceBound: true,
+          expireOnSessionEnd: false,
+          deviceKey: dwk,
+        }).ok,
+      ).toBe(true);
+
+      // Model the stalled tab attaching its watcher and reading baseline revSeq=0, then
+      // stalling past fastTab's entire >50 ms settle window so fastTab finishes & wins first,
+      // firing fastTab's revSeq=1 storage event into stalledTab's watcher before stalledTab writes!
+      const rawBaseline = shared.data.get(policyStorageKey(id))!;
+      const stalledBaseView = shared.viewForTab(stalledId);
+      let firstBaselineRead = true;
+      let fastClaimPromise: Promise<Awaited<ReturnType<LocalPolicyManager["claimPolicy"]>>> | undefined;
+
+      const stalledStorage: StorageLike = {
+        get length() {
+          return stalledBaseView.length;
+        },
+        getItem(key: string): string | null {
+          if (key === policyStorageKey(id) && firstBaselineRead) {
+            firstBaselineRead = false;
+            // Fast tab runs and commits revSeq=1 while stalled tab is paused after reading revSeq=0!
+            fastClaimPromise = fastTab.claimPolicy(policy);
+            return rawBaseline;
+          }
+          return stalledBaseView.getItem(key);
+        },
+        setItem(key: string, value: string): void {
+          stalledBaseView.setItem(key, value);
+        },
+        removeItem(key: string): void {
+          stalledBaseView.removeItem(key);
+        },
+        key(index: number): string | null {
+          return stalledBaseView.key(index);
+        },
+      };
+
+      let releaseStalledSleep!: () => void;
+      const stalledTab = new LocalPolicyManager({
+        storage: stalledStorage,
+        eventSource: bus.forTab(stalledId),
+        tabId: stalledId,
+        nowMs: () => BASE_NOW,
+        settleWindowMs: DEFAULT_LEASE_SETTLE_WINDOW_MS,
+        sleep: () => new Promise<void>((r) => { releaseStalledSleep = r; }),
+      });
+
+      const stalledClaimPromise = stalledTab.claimPolicy(policy);
+      expect(fastClaimPromise).toBeDefined();
+      const fastRes = await fastClaimPromise!;
+      // Now let stalledTab finish its settle window (it sees its own leaseTabId in storage,
+      // PLUS fastTab's identical-revSeq foreign event).
+      releaseStalledSleep();
+      const stalledRes = await stalledClaimPromise;
+
+      // At most 1 winner across BOTH lexical orderings — NEVER 2!
+      const winnerCount = (fastRes.ok ? 1 : 0) + (stalledRes.ok ? 1 : 0);
+      expect(winnerCount).toBeLessThanOrEqual(1);
+      expect(stalledRes.ok).toBe(false);
+      if (!stalledRes.ok) {
+        expect(stalledRes.code).toBe("ENVELOPE_EXPIRED");
+        expect(stalledRes.reason).toBe("CONCURRENT_EXTRACTION_CONFLICT");
+      }
+      expect(shared.data.get(policyStorageKey(id))!).not.toContain(bytesToLowerHex(dwk));
+    }
+  });
+
+  it("SEC-03: delayed pre-baseline storage event does NOT drop final-use plaintext or double-burn multi-use counter", async () => {
+    // 1. Final-use (2 of 2) plaintext is NOT dropped by delayed IPC from already-folded extraction #1.
+    {
+      const bus = new FakeStorageEventBus();
+      const shared = new FakeStorage(bus);
+      const id = makePolicyIdHex(203);
+      const dwk = makeDeviceKey(203);
+      const policy = makeAuthPolicy({ policyIdHex: id, maxExtractions: 2, isDeviceBound: true });
+
+      const tabA = new LocalPolicyManager({
+        storage: shared.viewForTab("tab-a"),
+        eventSource: bus.forTab("tab-a"),
+        tabId: "tab-a",
+        nowMs: () => BASE_NOW,
+        settleWindowMs: 0,
+      });
+
+      expect(
+        tabA.registerSealedPolicy({
+          policyIdHex: id,
+          expiresAtMs: 0,
+          maxExtractions: 2,
+          isDeviceBound: true,
+          expireOnSessionEnd: false,
+          deviceKey: dwk,
+        }).ok,
+      ).toBe(true);
+
+      // Tab A completes extraction #1 (writes revSeq=1, usedCount=1).
+      const first = await tabA.claimPolicy(policy);
+      expect(first.ok).toBe(true);
+      const rawAfterFirst = shared.data.get(policyStorageKey(id))!;
+
+      // Tab B begins extraction #2 (reads baseline revSeq=1, usedCount=1), writes revSeq=2, usedCount=2.
+      // During Tab B's settle window, delayed IPC delivers Tab A's already-folded revSeq=1 event!
+      let releaseSleepB!: () => void;
+      const tabB = new LocalPolicyManager({
+        storage: shared.viewForTab("tab-b"),
+        eventSource: bus.forTab("tab-b"),
+        tabId: "tab-b",
+        nowMs: () => BASE_NOW,
+        settleWindowMs: DEFAULT_LEASE_SETTLE_WINDOW_MS,
+        sleep: () => new Promise<void>((r) => { releaseSleepB = r; }),
+      });
+
+      const pB = tabB.claimPolicy(policy);
+      bus.dispatchFrom("tab-a", { key: policyStorageKey(id), newValue: rawAfterFirst });
+      releaseSleepB();
+
+      const second = await pB;
+      expect(second.ok).toBe(true);
+      if (second.ok) {
+        expect(second.summary.usedExtractions).toBe(2);
+        expect(second.summary.remainingExtractions).toBe(0);
+      }
+      expect(shared.data.get(policyStorageKey(id))!).not.toContain(bytesToLowerHex(dwk));
+    }
+
+    // 2. Multi-use (3-use): delayed pre-baseline event from use #1 does NOT trigger spurious retry double-burning use #2 -> #3!
+    {
+      const bus = new FakeStorageEventBus();
+      const shared = new FakeStorage(bus);
+      const id = makePolicyIdHex(204);
+      const policy = makeAuthPolicy({ policyIdHex: id, maxExtractions: 3 });
+
+      const tabA = new LocalPolicyManager({
+        storage: shared.viewForTab("tab-a"),
+        eventSource: bus.forTab("tab-a"),
+        tabId: "tab-a",
+        nowMs: () => BASE_NOW,
+        settleWindowMs: 0,
+      });
+
+      expect((await tabA.claimPolicy(policy)).ok).toBe(true);
+      const rawAfterFirst = shared.data.get(policyStorageKey(id))!;
+
+      let sleepCalls = 0;
+      let releaseSleepB!: () => void;
+      const tabB = new LocalPolicyManager({
+        storage: shared.viewForTab("tab-b"),
+        eventSource: bus.forTab("tab-b"),
+        tabId: "tab-b",
+        nowMs: () => BASE_NOW,
+        settleWindowMs: DEFAULT_LEASE_SETTLE_WINDOW_MS,
+        sleep: () => {
+          sleepCalls++;
+          return new Promise<void>((r) => { releaseSleepB = r; });
+        },
+      });
+
+      const pB = tabB.claimPolicy(policy);
+      bus.dispatchFrom("tab-a", { key: policyStorageKey(id), newValue: rawAfterFirst });
+      releaseSleepB();
+
+      const second = await pB;
+      expect(sleepCalls).toBe(1); // Zero spurious retry!
+      expect(second.ok).toBe(true);
+      if (second.ok) {
+        expect(second.summary.usedExtractions).toBe(2);
+        expect(second.summary.remainingExtractions).toBe(1);
+      }
+
+      // 3rd extraction still available (was NOT double-burned)!
+      const third = await tabA.claimPolicy(policy);
+      expect(third.ok).toBe(true);
+      if (third.ok) {
+        expect(third.summary.usedExtractions).toBe(3);
+        expect(third.summary.remainingExtractions).toBe(0);
+      }
+    }
+
+    // 3. Destructive pre-baseline/concurrent events (removed, corrupted, or revoked) are NEVER ignored as stale!
+    const written: StoredPolicyRecord = {
+      v: 1,
+      mode: "ledger",
+      policyIdHex: makePolicyIdHex(205),
+      usedCount: 2,
+      maxCount: 3,
+      expiresAtMs: 0,
+      revoked: false,
+      revSeq: 2,
+      leaseTabId: "tab-b",
+      updatedAtMs: BASE_NOW,
+    };
+    const revokedPreBaseline: StoredPolicyRecord = {
+      ...written,
+      usedCount: 1,
+      revSeq: 1,
+      revoked: true,
+      leaseTabId: "tab-a",
+    };
+
+    for (const badEvent of [
+      { removed: true, corrupted: false, record: null },
+      { removed: false, corrupted: true, record: null },
+      { removed: false, corrupted: false, record: revokedPreBaseline },
+    ]) {
+      const outcome = evaluateCasVerification({
+        written,
+        observed: written,
+        currentTabId: "tab-b",
+        foreignEvents: [badEvent],
+        maxExtractions: 3,
+        isDeviceBound: false,
+        baselineRevSeq: 1,
+        baselineUsedCount: 1,
+      });
+      expect(outcome.won).toBe(false);
+      expect(outcome.canRetry).toBe(false);
+    }
+  });
+
+  it("RT-05: corrupted __hwm STILL purges expired/revoked/exhausted DWK in resolveDeviceKey & claimPolicy, while never-expiring portable still opens", async () => {
+    let clock = BASE_NOW;
+    const storage = new FakeStorage();
+    const mgr = new LocalPolicyManager({
+      storage,
+      eventSource: null,
+      nowMs: () => clock,
+      settleWindowMs: 0,
+    });
+
+    const expResolveId = makePolicyIdHex(206);
+    const expResolveDwk = makeDeviceKey(206);
+    const expClaimId = makePolicyIdHex(207);
+    const expClaimDwk = makeDeviceKey(207);
+    const unexpiredId = makePolicyIdHex(208);
+    const unexpiredDwk = makeDeviceKey(208);
+    const quotaExpId = makePolicyIdHex(209);
+    const quotaExpDwk = makeDeviceKey(209);
+
+    for (const [id, dwk, exp] of [
+      [expResolveId, expResolveDwk, BASE_NOW + 60_000],
+      [expClaimId, expClaimDwk, BASE_NOW + 60_000],
+      [unexpiredId, unexpiredDwk, BASE_NOW + 600_000],
+      [quotaExpId, quotaExpDwk, BASE_NOW + 60_000],
+    ] as const) {
+      expect(
+        mgr.registerSealedPolicy({
+          policyIdHex: id,
+          expiresAtMs: exp,
+          maxExtractions: 0,
+          isDeviceBound: true,
+          expireOnSessionEnd: false,
+          deviceKey: dwk,
+        }).ok,
+      ).toBe(true);
+    }
+
+    // Advance wall clock past the 60s expiry, then corrupt ge_policy_v1:__hwm!
+    clock = BASE_NOW + 120_000;
+    storage.data.set(POLICY_HWM_STORAGE_KEY, "{corrupted-hwm");
+
+    // 1. resolveDeviceKey on expired device-bound record: purges DWK BEFORE returning POLICY_RECORD_CORRUPTED!
+    const resolveRes = mgr.resolveDeviceKey(expResolveId);
+    expect(resolveRes.ok).toBe(false);
+    if (!resolveRes.ok) {
+      expect(resolveRes.code).toBe("STORAGE_UNAVAILABLE");
+      expect(resolveRes.reason).toBe("POLICY_RECORD_CORRUPTED");
+    }
+    expect(storage.data.get(policyStorageKey(expResolveId))!).not.toContain(
+      bytesToLowerHex(expResolveDwk),
+    );
+
+    // 2. claimPolicy on expired device-bound record: purges DWK BEFORE returning POLICY_RECORD_CORRUPTED!
+    const claimRes = await mgr.claimPolicy(
+      makeAuthPolicy({
+        policyIdHex: expClaimId,
+        expiresAtMs: BASE_NOW + 60_000,
+        isDeviceBound: true,
+      }),
+    );
+    expect(claimRes.ok).toBe(false);
+    if (!claimRes.ok) {
+      expect(claimRes.code).toBe("STORAGE_UNAVAILABLE");
+      expect(claimRes.reason).toBe("POLICY_RECORD_CORRUPTED");
+    }
+    expect(storage.data.get(policyStorageKey(expClaimId))!).not.toContain(
+      bytesToLowerHex(expClaimDwk),
+    );
+
+    // 3. Unexpired device-bound record still fails closed WITHOUT destroying its live DWK!
+    const unexpiredRes = mgr.resolveDeviceKey(unexpiredId);
+    expect(unexpiredRes.ok).toBe(false);
+    if (!unexpiredRes.ok) {
+      expect(unexpiredRes.code).toBe("STORAGE_UNAVAILABLE");
+      expect(unexpiredRes.reason).toBe("POLICY_RECORD_CORRUPTED");
+    }
+    expect(storage.data.get(policyStorageKey(unexpiredId))!).toContain(
+      bytesToLowerHex(unexpiredDwk),
+    );
+
+    // 4. QuotaExceededError during corrupted-HWM purge STILL deletes expired DWK via removeItem fallback!
+    storage.throwOnSet = makeQuotaError();
+    const quotaRes = mgr.resolveDeviceKey(quotaExpId);
+    expect(quotaRes.ok).toBe(false);
+    if (!quotaRes.ok) {
+      expect(quotaRes.code).toBe("STORAGE_UNAVAILABLE");
+      expect(quotaRes.reason).toBe("POLICY_RECORD_CORRUPTED");
+    }
+    expect(storage.data.has(policyStorageKey(quotaExpId))).toBe(false);
+    storage.throwOnSet = null;
+
+    // 5. Portable `never`-expiring envelope STILL opens despite corrupted __hwm!
+    const neverPortable = await mgr.claimPolicy(
+      makeAuthPolicy({ policyIdHex: makePolicyIdHex(210), expiresAtMs: 0 }),
+    );
+    expect(neverPortable.ok).toBe(true);
+
+    // 6. Portable `timestamp-only` envelope STILL fails closed on corrupted __hwm!
+    const tsPortable = await mgr.claimPolicy(
+      makeAuthPolicy({ policyIdHex: makePolicyIdHex(211), expiresAtMs: BASE_NOW + 600_000 }),
+    );
+    expect(tsPortable.ok).toBe(false);
+    if (!tsPortable.ok) {
+      expect(tsPortable.code).toBe("STORAGE_UNAVAILABLE");
+      expect(tsPortable.reason).toBe("POLICY_RECORD_CORRUPTED");
+    }
+  });
+
+  it("SEC-05: inspectStorageHealth accurately reports valid, corrupted, HWM, and total prefixed keys safely", () => {
+    const storage = new FakeStorage();
+    const mgr = new LocalPolicyManager({
+      storage,
+      eventSource: null,
+      nowMs: () => BASE_NOW,
+      settleWindowMs: 0,
+    });
+
+    // Empty storage
+    const emptyHealth: PolicyStorageHealth = mgr.inspectStorageHealth();
+    expect(emptyHealth).toEqual({
+      validCount: 0,
+      corruptedRecordCount: 0,
+      corruptedHwm: false,
+      totalPrefixedKeys: 0,
+    });
+
+    // Register 2 valid persistent policies + add unrelated key
+    storage.data.set("other_app_setting", "value");
+    const id1 = makePolicyIdHex(212);
+    const id2 = makePolicyIdHex(213);
+    expect(
+      mgr.registerSealedPolicy({
+        policyIdHex: id1,
+        expiresAtMs: 0,
+        maxExtractions: 1,
+        isDeviceBound: true,
+        expireOnSessionEnd: false,
+        deviceKey: makeDeviceKey(212),
+      }).ok,
+    ).toBe(true);
+    expect(
+      mgr.registerSealedPolicy({
+        policyIdHex: id2,
+        expiresAtMs: BASE_NOW + 60_000,
+        maxExtractions: 2,
+        isDeviceBound: false,
+        expireOnSessionEnd: false,
+      }).ok,
+    ).toBe(true);
+
+    expect(mgr.inspectStorageHealth()).toEqual({
+      validCount: 2,
+      corruptedRecordCount: 0,
+      corruptedHwm: false,
+      totalPrefixedKeys: 3, // id1, id2, __hwm
+    });
+
+    // Corrupt 1 policy JSON record, 1 malformed prefixed key, and __hwm
+    const badId = makePolicyIdHex(214);
+    storage.data.set(policyStorageKey(badId), "{truncated");
+    storage.data.set("ge_policy_v1:not-valid-hex", "{}");
+    storage.data.set(POLICY_HWM_STORAGE_KEY, "bad-hwm");
+
+    expect(mgr.inspectStorageHealth()).toEqual({
+      validCount: 2,
+      corruptedRecordCount: 2,
+      corruptedHwm: true,
+      totalPrefixedKeys: 5,
+    });
+
+    // Blocked / null storage never throws and returns zeroed health
+    const throwing = new FakeStorage();
+    throwing.throwOnLength = makeSecurityError();
+    const blockedMgr = new LocalPolicyManager({ storage: throwing, eventSource: null });
+    expect(blockedMgr.inspectStorageHealth()).toEqual({
+      validCount: 0,
+      corruptedRecordCount: 0,
+      corruptedHwm: false,
+      totalPrefixedKeys: 0,
+    });
+
+    const nullMgr = new LocalPolicyManager({ storage: null, eventSource: null });
+    expect(nullMgr.inspectStorageHealth()).toEqual({
+      validCount: 0,
+      corruptedRecordCount: 0,
+      corruptedHwm: false,
+      totalPrefixedKeys: 0,
+    });
+  });
+
+  it("BUG-06: removeUnpublishedPolicy removes persistent key without tombstone and wipes volatile RAM entry", () => {
+    const storage = new FakeStorage();
+    const mgr = new LocalPolicyManager({
+      storage,
+      eventSource: null,
+      nowMs: () => BASE_NOW,
+      settleWindowMs: 0,
+    });
+
+    const persistentId = makePolicyIdHex(215);
+    const sessionId = makePolicyIdHex(216);
+
+    expect(
+      mgr.registerSealedPolicy({
+        policyIdHex: persistentId,
+        expiresAtMs: 0,
+        maxExtractions: 1,
+        isDeviceBound: true,
+        expireOnSessionEnd: false,
+        deviceKey: makeDeviceKey(215),
+      }).ok,
+    ).toBe(true);
+    expect(
+      mgr.registerSealedPolicy({
+        policyIdHex: sessionId,
+        expiresAtMs: 0,
+        maxExtractions: 1,
+        isDeviceBound: true,
+        expireOnSessionEnd: true,
+        deviceKey: makeDeviceKey(216),
+      }).ok,
+    ).toBe(true);
+
+    expect(storage.data.has(policyStorageKey(persistentId))).toBe(true);
+    expect(mgr.volatileVault.has(sessionId)).toBe(true);
+
+    // Roll back persistent policy: deleted via removeItem, ZERO setItem tombstone written!
+    const setsBefore = storage.setCalls;
+    mgr.removeUnpublishedPolicy(persistentId);
+    expect(storage.setCalls).toBe(setsBefore);
+    expect(storage.data.has(policyStorageKey(persistentId))).toBe(false);
+    expect(mgr.listManagedPolicies().some((p) => p.policyIdHex === persistentId)).toBe(false);
+
+    // Roll back volatile policy: DWK zeroed with .fill(0) and entry completely removed (no revoked stub)!
+    const fillSpy = vi.spyOn(Uint8Array.prototype, "fill");
+    try {
+      mgr.removeUnpublishedPolicy(sessionId);
+      const zeroWiped32 = fillSpy.mock.calls.some((args, idx) => {
+        const instance = fillSpy.mock.instances[idx];
+        return args[0] === 0 && instance instanceof Uint8Array && instance.byteLength === 32;
+      });
+      expect(zeroWiped32).toBe(true);
+    } finally {
+      fillSpy.mockRestore();
+    }
+    expect(mgr.volatileVault.has(sessionId)).toBe(false);
+    expect(mgr.volatileVault.size).toBe(0);
+    expect(mgr.listManagedPolicies()).toHaveLength(0);
+  });
+
+  it("RT-11: isPolicyExpiredNow uses max(nowMs, storedHwm), performs zero writes, and fails closed on corrupted __hwm", () => {
+    let clock = BASE_NOW;
+    const storage = new FakeStorage();
+    const mgr = new LocalPolicyManager({
+      storage,
+      eventSource: null,
+      nowMs: () => clock,
+      settleWindowMs: 0,
+    });
+
+    // expiresAtMs <= 0 -> false (never expires, zero writes)
+    expect(mgr.isPolicyExpiredNow(0)).toBe(false);
+    expect(mgr.isPolicyExpiredNow(-1)).toBe(false);
+
+    // Wall-clock check before and at boundary (zero writes)
+    expect(mgr.isPolicyExpiredNow(BASE_NOW + 60_000)).toBe(false);
+    expect(mgr.isPolicyExpiredNow(BASE_NOW)).toBe(true);
+    expect(storage.setCalls).toBe(0);
+
+    // Stored HWM ahead of rolled-back wall clock STILL reports expired (anti-rollback)!
+    storage.data.set(
+      POLICY_HWM_STORAGE_KEY,
+      serializeHighWaterClockRecord({ v: 1, maxSeenUtcMs: BASE_NOW + 120_000 }),
+    );
+    clock = BASE_NOW; // rolled back
+    expect(mgr.isPolicyExpiredNow(BASE_NOW + 60_000)).toBe(true);
+    expect(mgr.isPolicyExpiredNow(BASE_NOW + 120_001)).toBe(false);
+    expect(storage.setCalls).toBe(0);
+
+    // Corrupted __hwm fails closed returning true (still zero writes)!
+    storage.data.set(POLICY_HWM_STORAGE_KEY, '{"v":1,"maxSeenUtcMs":"corrupt"}');
+    expect(mgr.isPolicyExpiredNow(BASE_NOW + 999_999)).toBe(true);
+    expect(mgr.isPolicyExpiredNow(0)).toBe(false); // never-expiring remains false
+    expect(storage.setCalls).toBe(0);
+
+    // Non-finite expiresAtMs fails closed returning true
+    expect(mgr.isPolicyExpiredNow(Number.NaN)).toBe(true);
+    expect(mgr.isPolicyExpiredNow(Number.POSITIVE_INFINITY)).toBe(true);
+  });
+
+  it("RT-09: resolveDeviceKey NEVER advances ge_policy_v1:__hwm (only claimPolicy advances __hwm)", async () => {
+    let clock = BASE_NOW;
+    const storage = new FakeStorage();
+    const mgr = new LocalPolicyManager({
+      storage,
+      eventSource: null,
+      nowMs: () => clock,
+      settleWindowMs: 0,
+    });
+
+    const liveId = makePolicyIdHex(217);
+    const liveDwk = makeDeviceKey(217);
+    const expId = makePolicyIdHex(218);
+    const expDwk = makeDeviceKey(218);
+
+    expect(
+      mgr.registerSealedPolicy({
+        policyIdHex: liveId,
+        expiresAtMs: BASE_NOW + 600_000,
+        maxExtractions: 0,
+        isDeviceBound: true,
+        expireOnSessionEnd: false,
+        deviceKey: liveDwk,
+      }).ok,
+    ).toBe(true);
+    expect(
+      mgr.registerSealedPolicy({
+        policyIdHex: expId,
+        expiresAtMs: BASE_NOW + 60_000,
+        maxExtractions: 0,
+        isDeviceBound: true,
+        expireOnSessionEnd: false,
+        deviceKey: expDwk,
+      }).ok,
+    ).toBe(true);
+
+    const initialHwmRaw = storage.data.get(POLICY_HWM_STORAGE_KEY)!;
+    const initialHwm = parseHighWaterClockRecord(initialHwmRaw);
+    expect(initialHwm.ok).toBe(true);
+    if (!initialHwm.ok) return;
+    expect(initialHwm.value.maxSeenUtcMs).toBe(BASE_NOW);
+
+    // Advance wall clock by 2 minutes and call resolveDeviceKey on BOTH live and expired records:
+    // __hwm MUST NOT advance!
+    clock = BASE_NOW + 120_000;
+    expect(mgr.resolveDeviceKey(liveId).ok).toBe(true);
+    expect(mgr.resolveDeviceKey(expId).ok).toBe(false);
+    // Expired DWK was purged, yet __hwm stayed strictly at BASE_NOW!
+    expect(storage.data.get(policyStorageKey(expId))!).not.toContain(bytesToLowerHex(expDwk));
+    const hwmAfterResolve = parseHighWaterClockRecord(storage.data.get(POLICY_HWM_STORAGE_KEY));
+    expect(hwmAfterResolve.ok).toBe(true);
+    if (hwmAfterResolve.ok) {
+      expect(hwmAfterResolve.value.maxSeenUtcMs).toBe(BASE_NOW);
+    }
+
+    // Authenticated claimPolicy DOES advance __hwm to BASE_NOW + 120_000!
+    const claimed = await mgr.claimPolicy(
+      makeAuthPolicy({
+        policyIdHex: liveId,
+        expiresAtMs: BASE_NOW + 600_000,
+        isDeviceBound: true,
+      }),
+    );
+    expect(claimed.ok).toBe(true);
+    const hwmAfterClaim = parseHighWaterClockRecord(storage.data.get(POLICY_HWM_STORAGE_KEY));
+    expect(hwmAfterClaim.ok).toBe(true);
+    if (hwmAfterClaim.ok) {
+      expect(hwmAfterClaim.value.maxSeenUtcMs).toBe(BASE_NOW + 120_000);
+    }
+  });
+
+  it("BT-01 Variant A: losing multi-use (maxExtractions = 2) CAS writer NEVER resurrects concurrently revoked/deleted DWK", async () => {
+    for (const action of ["revoke", "delete-key", "remove-key"] as const) {
+      const bus = new FakeStorageEventBus();
+      const shared = new FakeStorage(bus);
+      const id = makePolicyIdHex(action === "revoke" ? 211 : action === "delete-key" ? 212 : 213);
+      const dwk = makeDeviceKey(action === "revoke" ? 211 : action === "delete-key" ? 212 : 213);
+      const dwkHex = bytesToLowerHex(dwk);
+      const policy = makeAuthPolicy({ policyIdHex: id, maxExtractions: 2, isDeviceBound: true });
+
+      const tabA = new LocalPolicyManager({
+        storage: shared.viewForTab("tabA"),
+        eventSource: bus.forTab("tabA"),
+        tabId: "tabA",
+        nowMs: () => BASE_NOW,
+        settleWindowMs: 0,
+      });
+
+      expect(
+        tabA.registerSealedPolicy({
+          policyIdHex: id,
+          expiresAtMs: 0,
+          maxExtractions: 2,
+          isDeviceBound: true,
+          expireOnSessionEnd: false,
+          deviceKey: dwk,
+        }).ok,
+      ).toBe(true);
+
+      const rawBaseline = shared.data.get(policyStorageKey(id))!;
+      const tabBView = shared.viewForTab("tabB");
+      let injectedConcurrentAction = false;
+
+      // Tab B reads baseline (usedCount=0, revSeq=0, deviceKeyHex=DWK), then before Tab B
+      // writes its stale usedCount=1 (revoked:false, deviceKeyHex:DWK), Tab A revokes/deletes/removes!
+      const stalledStorage: StorageLike = {
+        get length() {
+          return tabBView.length;
+        },
+        getItem(key: string): string | null {
+          if (key === policyStorageKey(id) && !injectedConcurrentAction) {
+            injectedConcurrentAction = true;
+            if (action === "revoke") {
+              tabA.revokePolicy(id);
+            } else if (action === "delete-key") {
+              tabA.deleteDeviceKey(id);
+            } else {
+              shared.viewForTab("tabA").removeItem(policyStorageKey(id));
+            }
+            return rawBaseline;
+          }
+          return tabBView.getItem(key);
+        },
+        setItem(key: string, value: string): void {
+          tabBView.setItem(key, value);
+        },
+        removeItem(key: string): void {
+          tabBView.removeItem(key);
+        },
+        key(index: number): string | null {
+          return tabBView.key(index);
+        },
+      };
+
+      const tabB = new LocalPolicyManager({
+        storage: stalledStorage,
+        eventSource: bus.forTab("tabB"),
+        tabId: "tabB",
+        nowMs: () => BASE_NOW,
+        settleWindowMs: 0,
+      });
+
+      const resB = await tabB.claimPolicy(policy);
+      expect(resB.ok).toBe(false);
+      if (!resB.ok) {
+        expect(resB.code).toBe("ENVELOPE_EXPIRED");
+      }
+
+      // CRITICAL BT-01 ASSERTIONS: DWK MUST NEVER be resurrected in localStorage,
+      // and subsequent resolveDeviceKey / claimPolicy on any tab MUST fail closed!
+      const finalRaw = shared.data.get(policyStorageKey(id));
+      if (action === "remove-key") {
+        expect(finalRaw).toBeUndefined();
+      } else {
+        expect(finalRaw).toBeDefined();
+        expect(finalRaw!).not.toContain(dwkHex);
+        const parsed = parseStoredPolicyRecord(finalRaw!, id);
+        expect(parsed.ok).toBe(true);
+        if (parsed.ok) {
+          expect(parsed.value.revoked).toBe(true);
+          expect(parsed.value.deviceKeyHex).toBeUndefined();
+        }
+      }
+      expect(tabA.resolveDeviceKey(id).ok).toBe(false);
+      expect((await tabA.claimPolicy(policy)).ok).toBe(false);
+    }
+  });
+
+  it("BT-01 Variant B: stalled 3rd writer on maxExtractions = 3 NEVER regresses usedCount or permits 4 extractions", async () => {
+    const bus = new FakeStorageEventBus();
+    const shared = new FakeStorage(bus);
+    const id = makePolicyIdHex(214);
+    const dwk = makeDeviceKey(214);
+    const dwkHex = bytesToLowerHex(dwk);
+    const policy = makeAuthPolicy({ policyIdHex: id, maxExtractions: 3, isDeviceBound: true });
+
+    const tabA = new LocalPolicyManager({
+      storage: shared.viewForTab("tabA"),
+      eventSource: bus.forTab("tabA"),
+      tabId: "tabA",
+      nowMs: () => BASE_NOW,
+      settleWindowMs: 0,
+    });
+
+    expect(
+      tabA.registerSealedPolicy({
+        policyIdHex: id,
+        expiresAtMs: 0,
+        maxExtractions: 3,
+        isDeviceBound: true,
+        expireOnSessionEnd: false,
+        deviceKey: dwk,
+      }).ok,
+    ).toBe(true);
+
+    const rawBaseline = shared.data.get(policyStorageKey(id))!;
+    const tabBView = shared.viewForTab("tabB");
+    let firstRead = true;
+
+    // Tab B attaches casWatcher and reads baseline (usedCount=0, revSeq=0), then stalls
+    // while Tab A commits extraction #1 (usedCount=1, revSeq=1) and Tab C commits extraction #2
+    // (usedCount=2, revSeq=2) cleanly. Tab B then overwrites storage back down to (usedCount=1, revSeq=1)!
+    const stalledStorage: StorageLike = {
+      get length() {
+        return tabBView.length;
+      },
+      getItem(key: string): string | null {
+        if (key === policyStorageKey(id) && firstRead) {
+          firstRead = false;
+          const afterA: StoredPolicyRecord = {
+            v: 1,
+            mode: "device-bound",
+            policyIdHex: id,
+            deviceKeyHex: dwkHex,
+            usedCount: 1,
+            maxCount: 3,
+            expiresAtMs: 0,
+            revoked: false,
+            revSeq: 1,
+            leaseTabId: "tabA",
+            updatedAtMs: BASE_NOW,
+          };
+          const afterC: StoredPolicyRecord = {
+            ...afterA,
+            usedCount: 2,
+            revSeq: 2,
+            leaseTabId: "tabC",
+          };
+          shared.viewForTab("tabA").setItem(key, serializeStoredPolicyRecord(afterA));
+          shared.viewForTab("tabC").setItem(key, serializeStoredPolicyRecord(afterC));
+          return rawBaseline;
+        }
+        return tabBView.getItem(key);
+      },
+      setItem(key: string, value: string): void {
+        tabBView.setItem(key, value);
+      },
+      removeItem(key: string): void {
+        tabBView.removeItem(key);
+      },
+      key(index: number): string | null {
+        return tabBView.key(index);
+      },
+    };
+
+    const tabB = new LocalPolicyManager({
+      storage: stalledStorage,
+      eventSource: bus.forTab("tabB"),
+      tabId: "tabB",
+      nowMs: () => BASE_NOW,
+      settleWindowMs: 0,
+    });
+
+    const resB = await tabB.claimPolicy(policy);
+    expect(resB.ok).toBe(false);
+
+    // Storage MUST be reconciled to monotonic watermark usedCount === 2 (NOT regressed to 1!)
+    const reconciled = parseStoredPolicyRecord(shared.data.get(policyStorageKey(id))!, id);
+    expect(reconciled.ok).toBe(true);
+    if (reconciled.ok) {
+      expect(reconciled.value.usedCount).toBe(2);
+      expect(reconciled.value.revSeq).toBe(3);
+      expect(reconciled.value.revoked).toBe(false);
+    }
+
+    // Exactly ONE more legitimate extraction (#3 of 3) succeeds, and a 4th MUST fail closed!
+    const third = await tabA.claimPolicy(policy);
+    expect(third.ok).toBe(true);
+    if (third.ok) {
+      expect(third.summary.usedExtractions).toBe(3);
+      expect(third.summary.remainingExtractions).toBe(0);
+    }
+    const fourth = await tabA.claimPolicy(policy);
+    expect(fourth.ok).toBe(false);
+    expect(tabA.resolveDeviceKey(id).ok).toBe(false);
+  });
+
+  it("BT-01-R1: 3-tab settle-window race (Tab A revokes/removes -> Tab B writes stale -> Tab D writes during settle) still purges DWK and never retries", async () => {
+    for (const action of ["revoke", "remove-key"] as const) {
+      const bus = new FakeStorageEventBus();
+      const shared = new FakeStorage(bus);
+      const id = makePolicyIdHex(action === "revoke" ? 219 : 220);
+      const dwk = makeDeviceKey(action === "revoke" ? 219 : 220);
+      const dwkHex = bytesToLowerHex(dwk);
+      const policy = makeAuthPolicy({ policyIdHex: id, maxExtractions: 3, isDeviceBound: true });
+
+      const tabA = new LocalPolicyManager({
+        storage: shared.viewForTab("tabA"),
+        eventSource: bus.forTab("tabA"),
+        tabId: "tabA",
+        nowMs: () => BASE_NOW,
+        settleWindowMs: 0,
+      });
+
+      expect(
+        tabA.registerSealedPolicy({
+          policyIdHex: id,
+          expiresAtMs: 0,
+          maxExtractions: 3,
+          isDeviceBound: true,
+          expireOnSessionEnd: false,
+          deviceKey: dwk,
+        }).ok,
+      ).toBe(true);
+
+      const rawBaseline = shared.data.get(policyStorageKey(id))!;
+      const tabBView = shared.viewForTab("tabB");
+      let firstRead = true;
+      let sleepCalls = 0;
+
+      // Tab B reads baseline (usedCount=0, revSeq=0, deviceKeyHex=dwkHex) -> Tab A revokes/removes
+      // -> Tab B writes stale unrevoked record -> during Tab B's settle window, Tab D reads Tab B's
+      // resurrected record and writes leaseTabId="tabD" (usedCount=2, revSeq=2, deviceKeyHex=dwkHex)!
+      const stalledStorage: StorageLike = {
+        get length() {
+          return tabBView.length;
+        },
+        getItem(key: string): string | null {
+          if (key === policyStorageKey(id) && firstRead) {
+            firstRead = false;
+            if (action === "revoke") {
+              tabA.revokePolicy(id);
+            } else {
+              shared.viewForTab("tabA").removeItem(policyStorageKey(id));
+            }
+            return rawBaseline;
+          }
+          return tabBView.getItem(key);
+        },
+        setItem(key: string, value: string): void {
+          tabBView.setItem(key, value);
+        },
+        removeItem(key: string): void {
+          tabBView.removeItem(key);
+        },
+        key(index: number): string | null {
+          return tabBView.key(index);
+        },
+      };
+
+      const tabB = new LocalPolicyManager({
+        storage: stalledStorage,
+        eventSource: bus.forTab("tabB"),
+        tabId: "tabB",
+        nowMs: () => BASE_NOW,
+        settleWindowMs: DEFAULT_LEASE_SETTLE_WINDOW_MS,
+        sleep: async () => {
+          sleepCalls++;
+          // Tab D reads Tab B's resurrected write and commits its own lease during Tab B's settle window
+          const tabDRecord: StoredPolicyRecord = {
+            v: 1,
+            mode: "device-bound",
+            policyIdHex: id,
+            deviceKeyHex: dwkHex,
+            usedCount: 2,
+            maxCount: 3,
+            expiresAtMs: 0,
+            revoked: false,
+            revSeq: 2,
+            leaseTabId: "tabD",
+            updatedAtMs: BASE_NOW,
+          };
+          shared.viewForTab("tabD").setItem(policyStorageKey(id), serializeStoredPolicyRecord(tabDRecord));
+        },
+      });
+
+      const resB = await tabB.claimPolicy(policy);
+      expect(resB.ok).toBe(false);
+      // MUST NOT retry once a destructive foreign event was seen!
+      expect(sleepCalls).toBe(1);
+
+      const finalRaw = shared.data.get(policyStorageKey(id));
+      expect(finalRaw).toBeDefined();
+      expect(finalRaw!).not.toContain(dwkHex);
+      const parsed = parseStoredPolicyRecord(finalRaw!, id);
+      expect(parsed.ok).toBe(true);
+      if (parsed.ok) {
+        expect(parsed.value.revoked).toBe(true);
+        expect(parsed.value.deviceKeyHex).toBeUndefined();
+      }
+      expect(tabA.resolveDeviceKey(id).ok).toBe(false);
+      expect((await tabA.claimPolicy(policy)).ok).toBe(false);
+    }
+
+    // Also verify evaluateCasVerification directly scans foreignEvents before returning on observed mismatch!
+    const baseRec: StoredPolicyRecord = {
+      v: 1,
+      mode: "device-bound",
+      policyIdHex: makePolicyIdHex(221),
+      deviceKeyHex: bytesToLowerHex(makeDeviceKey(221)),
+      usedCount: 1,
+      maxCount: 3,
+      expiresAtMs: 0,
+      revoked: false,
+      revSeq: 1,
+      leaseTabId: "tabB",
+      updatedAtMs: BASE_NOW,
+    };
+    const tabDObserved: StoredPolicyRecord = {
+      ...baseRec,
+      usedCount: 2,
+      revSeq: 2,
+      leaseTabId: "tabD",
+    };
+    const revokedEvt: StoredPolicyRecord = {
+      v: 1,
+      mode: "device-bound",
+      policyIdHex: baseRec.policyIdHex,
+      usedCount: 0,
+      maxCount: 3,
+      expiresAtMs: 0,
+      revoked: true,
+      revSeq: 1,
+      leaseTabId: "tabA",
+      updatedAtMs: BASE_NOW,
+    };
+    const outcome = evaluateCasVerification({
+      written: baseRec,
+      observed: tabDObserved,
+      currentTabId: "tabB",
+      foreignEvents: [
+        { removed: false, corrupted: false, record: tabDObserved },
+        { removed: false, corrupted: false, record: revokedEvt },
+      ],
+      maxExtractions: 3,
+      isDeviceBound: true,
+      baselineRevSeq: 0,
+      baselineUsedCount: 0,
+    });
+    expect(outcome).toEqual({ won: false, canRetry: false });
+  });
+
+  it("BT-01-R1 (3-tab usedCount regression): Tab D reading Tab B's regressed write is still reconciled upward to maxForeignUsedCount", async () => {
+    const bus = new FakeStorageEventBus();
+    const shared = new FakeStorage(bus);
+    const id = makePolicyIdHex(222);
+    const dwk = makeDeviceKey(222);
+    const dwkHex = bytesToLowerHex(dwk);
+    const policy = makeAuthPolicy({ policyIdHex: id, maxExtractions: 4, isDeviceBound: true });
+
+    const tabA = new LocalPolicyManager({
+      storage: shared.viewForTab("tabA"),
+      eventSource: bus.forTab("tabA"),
+      tabId: "tabA",
+      nowMs: () => BASE_NOW,
+      settleWindowMs: 0,
+    });
+    expect(
+      tabA.registerSealedPolicy({
+        policyIdHex: id,
+        expiresAtMs: 0,
+        maxExtractions: 4,
+        isDeviceBound: true,
+        expireOnSessionEnd: false,
+        deviceKey: dwk,
+      }).ok,
+    ).toBe(true);
+
+    const rawBaseline = shared.data.get(policyStorageKey(id))!;
+    const tabBView = shared.viewForTab("tabB");
+    let firstRead = true;
+
+    // Tabs A, C, E advance storage cleanly to usedCount=3, revSeq=3 before stalled Tab B writes
+    // usedCount=1, revSeq=1; then Tab D reads Tab B's regressed write and writes usedCount=2, revSeq=2.
+    const stalledStorage: StorageLike = {
+      get length() {
+        return tabBView.length;
+      },
+      getItem(key: string): string | null {
+        if (key === policyStorageKey(id) && firstRead) {
+          firstRead = false;
+          for (const [tab, count] of [
+            ["tabA", 1],
+            ["tabC", 2],
+            ["tabE", 3],
+          ] as const) {
+            const rec: StoredPolicyRecord = {
+              v: 1,
+              mode: "device-bound",
+              policyIdHex: id,
+              deviceKeyHex: dwkHex,
+              usedCount: count,
+              maxCount: 4,
+              expiresAtMs: 0,
+              revoked: false,
+              revSeq: count,
+              leaseTabId: tab,
+              updatedAtMs: BASE_NOW,
+            };
+            shared.viewForTab(tab).setItem(key, serializeStoredPolicyRecord(rec));
+          }
+          return rawBaseline;
+        }
+        return tabBView.getItem(key);
+      },
+      setItem(key: string, value: string): void {
+        tabBView.setItem(key, value);
+      },
+      removeItem(key: string): void {
+        tabBView.removeItem(key);
+      },
+      key(index: number): string | null {
+        return tabBView.key(index);
+      },
+    };
+
+    const tabB = new LocalPolicyManager({
+      storage: stalledStorage,
+      eventSource: bus.forTab("tabB"),
+      tabId: "tabB",
+      nowMs: () => BASE_NOW,
+      settleWindowMs: DEFAULT_LEASE_SETTLE_WINDOW_MS,
+      sleep: async () => {
+        const tabDRec: StoredPolicyRecord = {
+          v: 1,
+          mode: "device-bound",
+          policyIdHex: id,
+          deviceKeyHex: dwkHex,
+          usedCount: 2,
+          maxCount: 4,
+          expiresAtMs: 0,
+          revoked: false,
+          revSeq: 2,
+          leaseTabId: "tabD",
+          updatedAtMs: BASE_NOW,
+        };
+        shared.viewForTab("tabD").setItem(policyStorageKey(id), serializeStoredPolicyRecord(tabDRec));
+      },
+    });
+
+    const resB = await tabB.claimPolicy(policy);
+    expect(resB.ok).toBe(false);
+
+    // Shadowed regression fails closed by charging Tab D's potential claim (`3 + 1 = 4 === maxExtractions`)
+    // and immediately purging DWK so an extra extraction is impossible regardless of Tab D's settle timing!
+    const parsed = parseStoredPolicyRecord(shared.data.get(policyStorageKey(id))!, id);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.value.usedCount).toBe(4);
+      expect(parsed.value.revSeq).toBe(4);
+      expect(parsed.value.revoked).toBe(true);
+      expect(parsed.value.deviceKeyHex).toBeUndefined();
+    }
+
+    expect((await tabA.claimPolicy(policy)).ok).toBe(false);
+    expect(tabA.resolveDeviceKey(id).ok).toBe(false);
+  });
+
+  it("BT-01-R1 (1-step shadowed regression Counterexamples A & B): NEVER permits maxExtractions + 1 regardless of Tab B vs Tab D settle ordering", async () => {
+    // Counterexample A (maxExtractions = 4, Tab B wakes BEFORE Tab D settles):
+    // 3 prior extractions -> Tab B regresses 3 -> 2 -> Tab D reads 2, writes 3 -> Tab B wakes at t=50ms,
+    // charges 3+1=4 & purges DWK BEFORE Tab D wakes at t=51ms -> Tab D fails closed & future Tab A fails closed!
+    {
+      const bus = new FakeStorageEventBus();
+      const shared = new FakeStorage(bus);
+      const id = makePolicyIdHex(225);
+      const dwk = makeDeviceKey(225);
+      const dwkHex = bytesToLowerHex(dwk);
+      const policy = makeAuthPolicy({ policyIdHex: id, maxExtractions: 4, isDeviceBound: true });
+
+      const tabA = new LocalPolicyManager({
+        storage: shared.viewForTab("tabA"),
+        eventSource: bus.forTab("tabA"),
+        tabId: "tabA",
+        nowMs: () => BASE_NOW,
+        settleWindowMs: 0,
+      });
+      expect(
+        tabA.registerSealedPolicy({
+          policyIdHex: id,
+          expiresAtMs: 0,
+          maxExtractions: 4,
+          isDeviceBound: true,
+          expireOnSessionEnd: false,
+          deviceKey: dwk,
+        }).ok,
+      ).toBe(true);
+
+      // Extraction #1 cleanly won by Tab A -> (usedCount=1, revSeq=1)
+      expect((await tabA.claimPolicy(policy)).ok).toBe(true);
+      const rawAfterOne = shared.data.get(policyStorageKey(id))!;
+
+      const tabBView = shared.viewForTab("tabB");
+      let firstRead = true;
+      let releaseTabD!: () => void;
+      let tabDPromise!: Promise<Awaited<ReturnType<LocalPolicyManager["claimPolicy"]>>>;
+
+      const tabD = new LocalPolicyManager({
+        storage: shared.viewForTab("tabD"),
+        eventSource: bus.forTab("tabD"),
+        tabId: "tabD",
+        nowMs: () => BASE_NOW,
+        settleWindowMs: DEFAULT_LEASE_SETTLE_WINDOW_MS,
+        sleep: () => new Promise<void>((resolve) => {
+          releaseTabD = resolve;
+        }),
+      });
+
+      const stalledStorage: StorageLike = {
+        get length() {
+          return tabBView.length;
+        },
+        getItem(key: string): string | null {
+          if (key === policyStorageKey(id) && firstRead) {
+            firstRead = false;
+            // Tabs C and E win Extractions #2 and #3 -> storage at (3,3)
+            for (const [tab, count] of [
+              ["tabC", 2],
+              ["tabE", 3],
+            ] as const) {
+              const rec: StoredPolicyRecord = {
+                v: 1,
+                mode: "device-bound",
+                policyIdHex: id,
+                deviceKeyHex: dwkHex,
+                usedCount: count,
+                maxCount: 4,
+                expiresAtMs: 0,
+                revoked: false,
+                revSeq: count,
+                leaseTabId: tab,
+                updatedAtMs: BASE_NOW,
+              };
+              shared.viewForTab(tab).setItem(key, serializeStoredPolicyRecord(rec));
+            }
+            return rawAfterOne;
+          }
+          return tabBView.getItem(key);
+        },
+        setItem(key: string, value: string): void {
+          tabBView.setItem(key, value);
+        },
+        removeItem(key: string): void {
+          tabBView.removeItem(key);
+        },
+        key(index: number): string | null {
+          return tabBView.key(index);
+        },
+      };
+
+      const tabB = new LocalPolicyManager({
+        storage: stalledStorage,
+        eventSource: bus.forTab("tabB"),
+        tabId: "tabB",
+        nowMs: () => BASE_NOW,
+        settleWindowMs: DEFAULT_LEASE_SETTLE_WINDOW_MS,
+        sleep: async () => {
+          // Tab D reads Tab B's regressed (2,2), writes (3,3,"tabD"), and pauses in its own settle window
+          tabDPromise = tabD.claimPolicy(policy);
+          await Promise.resolve();
+        },
+      });
+
+      const resB = await tabB.claimPolicy(policy);
+      expect(resB.ok).toBe(false);
+
+      // Now Tab D wakes at t=51ms -> sees Tab B's purged (4,4, revoked=true) and MUST fail closed!
+      releaseTabD();
+      const resD = await tabDPromise;
+      expect(resD.ok).toBe(false);
+
+      // Storage is exhausted & DWK purged; Tab A cannot extract a 5th time!
+      expect(shared.data.get(policyStorageKey(id))!).not.toContain(dwkHex);
+      expect((await tabA.claimPolicy(policy)).ok).toBe(false);
+      expect(tabA.resolveDeviceKey(id).ok).toBe(false);
+    }
+
+    // Counterexample B (maxExtractions = 3, Tab D settles cleanly BEFORE Tab B wakes!):
+    // Tabs A & C win #1 & #2 -> Tab B (attempt=0) regresses 2 -> 1 -> Tab D reads 1, writes 2, and
+    // wins #3 cleanly -> Tab B wakes, detects shadowed 1-step regression, charges 2+1=3 & purges DWK,
+    // suppresses attempt=1 retry -> total deliveries === 3 (NEVER 4)!
+    {
+      const bus = new FakeStorageEventBus();
+      const shared = new FakeStorage(bus);
+      const id = makePolicyIdHex(226);
+      const dwk = makeDeviceKey(226);
+      const dwkHex = bytesToLowerHex(dwk);
+      const policy = makeAuthPolicy({ policyIdHex: id, maxExtractions: 3, isDeviceBound: true });
+
+      const tabA = new LocalPolicyManager({
+        storage: shared.viewForTab("tabA"),
+        eventSource: bus.forTab("tabA"),
+        tabId: "tabA",
+        nowMs: () => BASE_NOW,
+        settleWindowMs: 0,
+      });
+      expect(
+        tabA.registerSealedPolicy({
+          policyIdHex: id,
+          expiresAtMs: 0,
+          maxExtractions: 3,
+          isDeviceBound: true,
+          expireOnSessionEnd: false,
+          deviceKey: dwk,
+        }).ok,
+      ).toBe(true);
+
+      const rawBaseline = shared.data.get(policyStorageKey(id))!;
+      const tabBView = shared.viewForTab("tabB");
+      let firstRead = true;
+      let tabBSleepCalls = 0;
+      let tabDResult!: Awaited<ReturnType<LocalPolicyManager["claimPolicy"]>>;
+
+      const tabD = new LocalPolicyManager({
+        storage: shared.viewForTab("tabD"),
+        eventSource: bus.forTab("tabD"),
+        tabId: "tabD",
+        nowMs: () => BASE_NOW,
+        settleWindowMs: 0,
+      });
+
+      const stalledStorage: StorageLike = {
+        get length() {
+          return tabBView.length;
+        },
+        getItem(key: string): string | null {
+          if (key === policyStorageKey(id) && firstRead) {
+            firstRead = false;
+            for (const [tab, count] of [
+              ["tabA", 1],
+              ["tabC", 2],
+            ] as const) {
+              const rec: StoredPolicyRecord = {
+                v: 1,
+                mode: "device-bound",
+                policyIdHex: id,
+                deviceKeyHex: dwkHex,
+                usedCount: count,
+                maxCount: 3,
+                expiresAtMs: 0,
+                revoked: false,
+                revSeq: count,
+                leaseTabId: tab,
+                updatedAtMs: BASE_NOW,
+              };
+              shared.viewForTab(tab).setItem(key, serializeStoredPolicyRecord(rec));
+            }
+            return rawBaseline;
+          }
+          return tabBView.getItem(key);
+        },
+        setItem(key: string, value: string): void {
+          tabBView.setItem(key, value);
+        },
+        removeItem(key: string): void {
+          tabBView.removeItem(key);
+        },
+        key(index: number): string | null {
+          return tabBView.key(index);
+        },
+      };
+
+      const tabB = new LocalPolicyManager({
+        storage: stalledStorage,
+        eventSource: bus.forTab("tabB"),
+        tabId: "tabB",
+        nowMs: () => BASE_NOW,
+        settleWindowMs: DEFAULT_LEASE_SETTLE_WINDOW_MS,
+        sleep: async () => {
+          tabBSleepCalls++;
+          // Tab D reads Tab B's regressed (1,1), writes (2,2), and settles cleanly BEFORE Tab B wakes!
+          tabDResult = await tabD.claimPolicy(policy);
+        },
+      });
+
+      const resB = await tabB.claimPolicy(policy);
+      expect(tabDResult.ok).toBe(true); // Extraction #3 of 3
+      expect(resB.ok).toBe(false);
+      expect(tabBSleepCalls).toBe(1); // MUST NOT retry into attempt=1!
+
+      // Storage is now exhausted at usedCount=3, revoked=true, DWK purged -> #4 is IMPOSSIBLE!
+      const finalRaw = shared.data.get(policyStorageKey(id))!;
+      expect(finalRaw).not.toContain(dwkHex);
+      const parsed = parseStoredPolicyRecord(finalRaw, id);
+      expect(parsed.ok).toBe(true);
+      if (parsed.ok) {
+        expect(parsed.value.usedCount).toBe(3);
+        expect(parsed.value.revoked).toBe(true);
+        expect(parsed.value.deviceKeyHex).toBeUndefined();
+      }
+      expect((await tabA.claimPolicy(policy)).ok).toBe(false);
+      expect(tabA.resolveDeviceKey(id).ok).toBe(false);
+    }
+  });
+
+  it("BT-01-R2: portable revocation tombstone is NEVER deleted on same-tab revokePolicy collision, [removed, revoked], [revoked, removed], or portable quota error", async () => {
+    // Case 1: Same-tab revokePolicy during settle window after a foreign removeItem on portable maxExtractions = 2
+    {
+      const bus = new FakeStorageEventBus();
+      const shared = new FakeStorage(bus);
+      const id = makePolicyIdHex(223);
+      const policy = makeAuthPolicy({ policyIdHex: id, maxExtractions: 2, isDeviceBound: false });
+
+      const holder: { mgr?: LocalPolicyManager } = {};
+      const tabB = new LocalPolicyManager({
+        storage: shared.viewForTab("tabB"),
+        eventSource: bus.forTab("tabB"),
+        tabId: "tabB",
+        nowMs: () => BASE_NOW,
+        settleWindowMs: DEFAULT_LEASE_SETTLE_WINDOW_MS,
+        sleep: async () => {
+          // Foreign tab removes key (sawRemoved=true), then same-tab revokes portable policy
+          // creating a tombstone with revSeq=1, leaseTabId="tabB" (colliding with nextRecord's revSeq & tabId)!
+          shared.viewForTab("tabA").removeItem(policyStorageKey(id));
+          holder.mgr?.revokePolicy(id);
+        },
+      });
+      holder.mgr = tabB;
+
+      const resB = await tabB.claimPolicy(policy);
+      expect(resB.ok).toBe(false);
+
+      const finalRaw = shared.data.get(policyStorageKey(id));
+      expect(finalRaw).toBeDefined();
+      const parsed = parseStoredPolicyRecord(finalRaw!, id);
+      expect(parsed.ok).toBe(true);
+      if (parsed.ok) {
+        expect(parsed.value.revoked).toBe(true);
+      }
+      expect((await tabB.claimPolicy(policy)).ok).toBe(false);
+    }
+
+    // Case 2: Foreign [removed, revoked] AND [revoked, removed] sequences before stalled Tab B writes
+    for (const order of ["removed-then-revoked", "revoked-then-removed"] as const) {
+      const bus = new FakeStorageEventBus();
+      const shared = new FakeStorage(bus);
+      const id = makePolicyIdHex(order === "removed-then-revoked" ? 224 : 227);
+      const policy = makeAuthPolicy({ policyIdHex: id, maxExtractions: 2, isDeviceBound: false });
+
+      const tabA = new LocalPolicyManager({
+        storage: shared.viewForTab("tabA"),
+        eventSource: bus.forTab("tabA"),
+        tabId: "tabA",
+        nowMs: () => BASE_NOW,
+        settleWindowMs: 0,
+      });
+
+      const tabBView = shared.viewForTab("tabB");
+      let firstRead = true;
+      const stalledStorage: StorageLike = {
+        get length() {
+          return tabBView.length;
+        },
+        getItem(key: string): string | null {
+          if (key === policyStorageKey(id) && firstRead) {
+            firstRead = false;
+            if (order === "removed-then-revoked") {
+              shared.viewForTab("tabA").removeItem(key);
+              tabA.revokePolicy(id);
+            } else {
+              tabA.revokePolicy(id);
+              shared.viewForTab("tabA").removeItem(key);
+            }
+            return null;
+          }
+          return tabBView.getItem(key);
+        },
+        setItem(key: string, value: string): void {
+          tabBView.setItem(key, value);
+        },
+        removeItem(key: string): void {
+          tabBView.removeItem(key);
+        },
+        key(index: number): string | null {
+          return tabBView.key(index);
+        },
+      };
+
+      const tabB = new LocalPolicyManager({
+        storage: stalledStorage,
+        eventSource: bus.forTab("tabB"),
+        tabId: "tabB",
+        nowMs: () => BASE_NOW,
+        settleWindowMs: 0,
+      });
+
+      const resB = await tabB.claimPolicy(policy);
+      expect(resB.ok).toBe(false);
+
+      // Tombstone MUST be preserved as revoked=true (NEVER deleted by removeItem)!
+      const finalRaw = shared.data.get(policyStorageKey(id));
+      expect(finalRaw).toBeDefined();
+      const parsed = parseStoredPolicyRecord(finalRaw!, id);
+      expect(parsed.ok).toBe(true);
+      if (parsed.ok) {
+        expect(parsed.value.revoked).toBe(true);
+      }
+      expect((await tabA.claimPolicy(policy)).ok).toBe(false);
+    }
+
+    // Case 3: Portable ledger under QuotaExceededError preserves usedCount (NEVER calls removeItem to reset count to 0!)
+    {
+      const storage = new FakeStorage();
+      let clock = BASE_NOW;
+      const mgr = new LocalPolicyManager({
+        storage,
+        eventSource: null,
+        nowMs: () => clock,
+        settleWindowMs: 0,
+      });
+      const id = makePolicyIdHex(228);
+      const policy = makeAuthPolicy({
+        policyIdHex: id,
+        expiresAtMs: BASE_NOW + 60_000,
+        maxExtractions: 2,
+        isDeviceBound: false,
+      });
+      // First extraction succeeds -> portable ledger record stored with usedCount = 1
+      expect((await mgr.claimPolicy(policy)).ok).toBe(true);
+      const savedBeforeQuota = storage.data.get(policyStorageKey(id))!;
+      expect(savedBeforeQuota).toBeDefined();
+
+      // Advance clock past expiry and trigger QuotaExceededError -> purgePersistentDeviceKey & deleteDeviceKey
+      // MUST NOT delete the portable ledger entry via removeItem!
+      clock = BASE_NOW + 120_000;
+      storage.throwOnSet = makeQuotaError();
+
+      const expiredClaim = await mgr.claimPolicy(policy);
+      expect(expiredClaim.ok).toBe(false);
+      expect(storage.data.get(policyStorageKey(id))).toBe(savedBeforeQuota);
+
+      const delKeyRes = mgr.deleteDeviceKey(id);
+      expect(delKeyRes.ok).toBe(false);
+      expect(storage.data.get(policyStorageKey(id))).toBe(savedBeforeQuota);
+
+      storage.throwOnSet = null;
+    }
+  });
+});
+
+
+
 

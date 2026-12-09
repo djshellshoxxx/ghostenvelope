@@ -92,17 +92,17 @@ function arrowRight(x1: number, y: number, x2: number, color: string): readonly 
 
 const ENCRYPTION_FLOW_DIAGRAM: HelpDiagramDescriptor = Object.freeze({
   id: "encryption-flow",
-  title: "How GhostEnvelope Protects a File (.genv v1)",
+  title: "How GhostEnvelope Protects a File (.genv v1/v2)",
   ariaLabel:
-    "Diagram showing plaintext file moving through inner metadata and optional padding into AEAD chunk encryption with Argon2id or HPKE key slots to produce a portable authenticated .genv envelope.",
+    "Diagram showing plaintext file moving through inner metadata and size-bucket padding into AES-256-GCM or XChaCha20-Poly1305 AEAD chunk encryption with Argon2id or HPKE key slots to produce a portable authenticated .genv v1/v2 envelope.",
   caption:
-    "Every payload is authenticated-encrypted locally before export or PNG embedding. Any single-bit tamper fails authentication before any plaintext is released.",
+    "Every payload is authenticated-encrypted locally before export or PNG, BMP, or JPEG carrier embedding. Any single-bit tamper fails authentication before any plaintext is released.",
   viewBox: "0 0 720 220",
   width: 720,
   height: 220,
   elements: Object.freeze<SvgNodeDescriptor[]>([
     { tag: "rect", x: 0, y: 0, width: 720, height: 220, rx: 10, fill: BG, stroke: BORDER, strokeWidth: 1.5 },
-    { tag: "text", x: 24, y: 30, text: "LOCAL AUTHENTICATED ENCRYPTION PIPELINE", fill: TEAL, fontSize: 12, fontWeight: "bold" },
+    { tag: "text", x: 24, y: 30, text: "LOCAL AUTHENTICATED ENCRYPTION PIPELINE (.GENV V1 / V2)", fill: TEAL, fontSize: 12, fontWeight: "bold" },
 
     // Step 1: Plaintext
     { tag: "rect", x: 24, y: 52, width: 140, height: 96, rx: 8, fill: SURFACE, stroke: BORDER, strokeWidth: 1.5 },
@@ -117,23 +117,23 @@ const ENCRYPTION_FLOW_DIAGRAM: HelpDiagramDescriptor = Object.freeze({
     { tag: "rect", x: 198, y: 52, width: 150, height: 96, rx: 8, fill: SURFACE, stroke: BORDER, strokeWidth: 1.5 },
     { tag: "text", x: 273, y: 80, text: "2. Inner Frame", fill: TEXT, fontSize: 13, fontWeight: "bold", textAnchor: "middle" },
     { tag: "text", x: 273, y: 102, text: "Encrypted filename,", fill: MUTED, fontSize: 11, textAnchor: "middle" },
-    { tag: "text", x: 273, y: 118, text: "MIME, payload kind,", fill: MUTED, fontSize: 11, textAnchor: "middle" },
-    { tag: "text", x: 273, y: 136, text: "+ optional bucket pad", fill: AMBER, fontSize: 10, textAnchor: "middle" },
+    { tag: "text", x: 273, y: 118, text: "MIME, policy, kind,", fill: MUTED, fontSize: 11, textAnchor: "middle" },
+    { tag: "text", x: 273, y: 136, text: "+ CSPRNG bucket pad", fill: AMBER, fontSize: 10, textAnchor: "middle" },
 
     ...arrowRight(348, 100, 382, TEAL),
 
     // Step 3: AEAD + Key Slots
     { tag: "rect", x: 382, y: 52, width: 160, height: 96, rx: 8, fill: SURFACE, stroke: ACCENT, strokeWidth: 1.5 },
     { tag: "text", x: 462, y: 78, text: "3. AEAD + Key Wrap", fill: TEXT, fontSize: 13, fontWeight: "bold", textAnchor: "middle" },
-    { tag: "text", x: 462, y: 98, text: "XChaCha20-Poly1305", fill: ACCENT, fontSize: 11, fontWeight: "bold", textAnchor: "middle" },
-    { tag: "text", x: 462, y: 115, text: "or AES-256-GCM", fill: MUTED, fontSize: 11, textAnchor: "middle" },
+    { tag: "text", x: 462, y: 98, text: "AES-256-GCM / XChaCha20", fill: ACCENT, fontSize: 11, fontWeight: "bold", textAnchor: "middle" },
+    { tag: "text", x: 462, y: 115, text: "v2 2-compartment", fill: MUTED, fontSize: 11, textAnchor: "middle" },
     { tag: "text", x: 462, y: 134, text: "Argon2id / HPKE + CMT-4", fill: GREEN, fontSize: 10, textAnchor: "middle" },
 
     ...arrowRight(542, 100, 576, GREEN),
 
     // Step 4: Output .genv
     { tag: "rect", x: 576, y: 52, width: 120, height: 96, rx: 8, fill: SURFACE, stroke: GREEN, strokeWidth: 1.5 },
-    { tag: "text", x: 636, y: 80, text: "4. .genv File", fill: TEXT, fontSize: 13, fontWeight: "bold", textAnchor: "middle" },
+    { tag: "text", x: 636, y: 80, text: "4. .genv v1/v2", fill: TEXT, fontSize: 13, fontWeight: "bold", textAnchor: "middle" },
     { tag: "text", x: 636, y: 102, text: "64 KiB chunks", fill: MUTED, fontSize: 11, textAnchor: "middle" },
     { tag: "text", x: 636, y: 118, text: "authenticated", fill: MUTED, fontSize: 11, textAnchor: "middle" },
     { tag: "text", x: 636, y: 136, text: "to final EOF", fill: GREEN, fontSize: 10, textAnchor: "middle" },
@@ -154,17 +154,17 @@ const ENCRYPTION_FLOW_DIAGRAM: HelpDiagramDescriptor = Object.freeze({
 
 const STEGO_LAYERS_DIAGRAM: HelpDiagramDescriptor = Object.freeze({
   id: "stego-layers",
-  title: "Encrypt-Before-Embed PNG Steganography (GES1)",
+  title: "Encrypt-Before-Embed Image Carriers: PNG, BMP & JPEG (GES1 / GEJ1)",
   ariaLabel:
-    "Diagram showing plaintext encrypted into .genv first, PNG ancillary metadata stripped, ciphertext embedded into least-significant bits of opaque RGB channels, verified by round-trip decode, and warning that JPEG or social-media recompression destroys embedded bytes.",
+    "Diagram showing plaintext encrypted into .genv v1/v2 first, PNG, BMP, or JPEG carrier decoded in pure TypeScript with default strip-all metadata and opt-in safe profiles, ciphertext embedded via GES1 LSB or GEJ1 AC DCT, verified by round-trip decode, and warning that recompression or resizing destroys embedded bytes.",
   caption:
-    "Steganography adds casual visual concealment on top of encryption. It never replaces encryption and does not survive JPEG conversion or social-media recompression.",
+    "Steganography adds casual visual concealment on top of encryption across PNG, BMP, and JPEG carriers. It never replaces encryption and does not survive platform recompression or resizing.",
   viewBox: "0 0 720 240",
   width: 720,
   height: 240,
   elements: Object.freeze<SvgNodeDescriptor[]>([
     { tag: "rect", x: 0, y: 0, width: 720, height: 240, rx: 10, fill: BG, stroke: BORDER, strokeWidth: 1.5 },
-    { tag: "text", x: 24, y: 30, text: "ENCRYPT-BEFORE-EMBED PNG CARRIER FLOW", fill: TEAL, fontSize: 12, fontWeight: "bold" },
+    { tag: "text", x: 24, y: 30, text: "ENCRYPT-BEFORE-EMBED PNG / BMP / JPEG CARRIER FLOW", fill: TEAL, fontSize: 12, fontWeight: "bold" },
 
     { tag: "rect", x: 24, y: 48, width: 138, height: 92, rx: 8, fill: SURFACE, stroke: ACCENT, strokeWidth: 1.5 },
     { tag: "text", x: 93, y: 74, text: "1. .genv First", fill: TEXT, fontSize: 12, fontWeight: "bold", textAnchor: "middle" },
@@ -175,17 +175,17 @@ const STEGO_LAYERS_DIAGRAM: HelpDiagramDescriptor = Object.freeze({
     ...arrowRight(162, 94, 192, TEAL),
 
     { tag: "rect", x: 192, y: 48, width: 152, height: 92, rx: 8, fill: SURFACE, stroke: BORDER, strokeWidth: 1.5 },
-    { tag: "text", x: 268, y: 74, text: "2. Strip Carrier", fill: TEXT, fontSize: 12, fontWeight: "bold", textAnchor: "middle" },
-    { tag: "text", x: 268, y: 95, text: "Pure-JS PNG decode", fill: MUTED, fontSize: 11, textAnchor: "middle" },
-    { tag: "text", x: 268, y: 112, text: "Drops EXIF / tEXt", fill: MUTED, fontSize: 11, textAnchor: "middle" },
-    { tag: "text", x: 268, y: 128, text: "Checks opaque cap", fill: TEAL, fontSize: 11, textAnchor: "middle" },
+    { tag: "text", x: 268, y: 74, text: "2. Prep Carrier", fill: TEXT, fontSize: 12, fontWeight: "bold", textAnchor: "middle" },
+    { tag: "text", x: 268, y: 95, text: "Pure-TS PNG/BMP/JPEG", fill: MUTED, fontSize: 10, textAnchor: "middle" },
+    { tag: "text", x: 268, y: 112, text: "Default strip-all meta", fill: MUTED, fontSize: 10, textAnchor: "middle" },
+    { tag: "text", x: 268, y: 128, text: "(opt-in safe profiles)", fill: TEAL, fontSize: 10, textAnchor: "middle" },
 
     ...arrowRight(344, 94, 374, TEAL),
 
     { tag: "rect", x: 374, y: 48, width: 152, height: 92, rx: 8, fill: SURFACE, stroke: TEAL, strokeWidth: 1.5 },
-    { tag: "text", x: 450, y: 74, text: "3. GES1 LSB Write", fill: TEXT, fontSize: 12, fontWeight: "bold", textAnchor: "middle" },
-    { tag: "text", x: 450, y: 95, text: "1-bit or 2-bit RGB", fill: TEAL, fontSize: 11, textAnchor: "middle" },
-    { tag: "text", x: 450, y: 112, text: "Opaque pixels only", fill: MUTED, fontSize: 11, textAnchor: "middle" },
+    { tag: "text", x: 450, y: 74, text: "3. GES1 / GEJ1", fill: TEXT, fontSize: 12, fontWeight: "bold", textAnchor: "middle" },
+    { tag: "text", x: 450, y: 95, text: "PNG/BMP 1-2b RGB LSB", fill: TEAL, fontSize: 10, textAnchor: "middle" },
+    { tag: "text", x: 450, y: 112, text: "JPEG 1b AC DCT |c|>=2", fill: MUTED, fontSize: 10, textAnchor: "middle" },
     { tag: "text", x: 450, y: 128, text: "Standard or keyed", fill: MUTED, fontSize: 11, textAnchor: "middle" },
 
     ...arrowRight(526, 94, 556, GREEN),
@@ -194,16 +194,16 @@ const STEGO_LAYERS_DIAGRAM: HelpDiagramDescriptor = Object.freeze({
     { tag: "text", x: 626, y: 74, text: "4. Round-Trip OK", fill: TEXT, fontSize: 12, fontWeight: "bold", textAnchor: "middle" },
     { tag: "text", x: 626, y: 95, text: "Re-decode + extract", fill: GREEN, fontSize: 11, textAnchor: "middle" },
     { tag: "text", x: 626, y: 112, text: "Exact byte match", fill: MUTED, fontSize: 11, textAnchor: "middle" },
-    { tag: "text", x: 626, y: 128, text: "IHDR/IDAT/IEND only", fill: MUTED, fontSize: 10, textAnchor: "middle" },
+    { tag: "text", x: 626, y: 128, text: "No GPS/serial leaks", fill: MUTED, fontSize: 10, textAnchor: "middle" },
 
     // Warning strip
     { tag: "rect", x: 24, y: 158, width: 672, height: 60, rx: 6, fill: SURFACE, stroke: AMBER, strokeWidth: 1.5 },
-    { tag: "text", x: 40, y: 181, text: "FRAGILE TO RECOMPRESSION:", fill: AMBER, fontSize: 11, fontWeight: "bold" },
+    { tag: "text", x: 40, y: 181, text: "METADATA & RECOMPRESSION:", fill: AMBER, fontSize: 11, fontWeight: "bold" },
     {
       tag: "text",
-      x: 215,
+      x: 225,
       y: 181,
-      text: "Send PNGs as unmodified files or documents, never via photo compression.",
+      text: "Default strip-all metadata (opt-in safe profiles). Send unmodified files.",
       fill: TEXT,
       fontSize: 11,
     },
@@ -211,7 +211,7 @@ const STEGO_LAYERS_DIAGRAM: HelpDiagramDescriptor = Object.freeze({
       tag: "text",
       x: 40,
       y: 202,
-      text: "Resizing, screenshots, JPEG/WebP conversion, or chat image optimization silently destroys embedded bytes.",
+      text: "Resizing, screenshots, format conversion, or chat/social recompression silently destroys embedded bytes.",
       fill: MUTED,
       fontSize: 11,
     },
@@ -265,9 +265,9 @@ const TOR_OFFLINE_TRUST_DIAGRAM: HelpDiagramDescriptor = Object.freeze({
   id: "tor-offline-trust",
   title: "Tor Browser, Offline Execution & Trust Boundaries",
   ariaLabel:
-    "Diagram showing GhostEnvelope running inside local browser workers with zero network requests, zero persistent storage, zero WebAssembly, and zero Canvas pixel readback, while explicitly noting out-of-scope threats such as compromised OS or extensions.",
+    "Diagram showing GhostEnvelope running inside local browser workers with zero network requests, zero storage writes by default with opt-in local policy, zero WebAssembly, and zero Canvas pixel readback, while explicitly noting out-of-scope threats such as compromised OS or extensions.",
   caption:
-    "GhostEnvelope runs locally in Tor Browser Standard/Safer and verified offline archives, but cannot protect against a compromised device, browser extension, or operating system.",
+    "GhostEnvelope runs locally in Tor Browser Standard/Safer, I2P HTTP-only origins, and verified offline archives with zero storage writes by default, but cannot protect against a compromised device, browser extension, or operating system.",
   viewBox: "0 0 720 230",
   width: 720,
   height: 230,
@@ -279,7 +279,7 @@ const TOR_OFFLINE_TRUST_DIAGRAM: HelpDiagramDescriptor = Object.freeze({
     { tag: "rect", x: 24, y: 48, width: 328, height: 158, rx: 8, fill: SURFACE, stroke: GREEN, strokeWidth: 1.5 },
     { tag: "text", x: 40, y: 74, text: "In-Scope Local Guarantees", fill: GREEN, fontSize: 13, fontWeight: "bold" },
     { tag: "text", x: 40, y: 98, text: "• Zero backend, zero uploads, zero telemetry", fill: TEXT, fontSize: 11 },
-    { tag: "text", x: 40, y: 118, text: "• Zero persistent browser storage or cookies", fill: TEXT, fontSize: 11 },
+    { tag: "text", x: 40, y: 118, text: "• Zero storage writes by default (opt-in policy)", fill: TEXT, fontSize: 11 },
     { tag: "text", x: 40, y: 138, text: "• Zero WebAssembly (Tor Safer compatible)", fill: TEXT, fontSize: 11 },
     { tag: "text", x: 40, y: 158, text: "• Zero Canvas pixel readback (no Tor prompt)", fill: TEXT, fontSize: 11 },
     { tag: "text", x: 40, y: 178, text: "• Dedicated Workers with cancel & timeout", fill: TEXT, fontSize: 11 },

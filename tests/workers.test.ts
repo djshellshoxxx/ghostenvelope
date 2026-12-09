@@ -2167,5 +2167,211 @@ describe("v2 deniable envelopes, two-phase policy RPC, I2P watchdog & unified ca
       expect(openRes.value.envelopeVersion).toBe(2);
     }
   });
+
+  it("SEC-01: cancelling in-process offline fallback openEnvelope mid-Argon2id settles cleanly without hanging awaitRpc and wipes buffers", async () => {
+    const { client } = createRealTestHarness();
+    const sealedPw = await client.sealDeniable({
+      kdfPreset: "mobile-tor",
+      primary: {
+        kind: "note",
+        payload: enc.encode("Secret cancelled mid-Argon2id in offline fallback"),
+        filename: "mid-kdf.txt",
+        mimeType: "text/plain",
+        password: "mid-argon2-cancel-password",
+      },
+    });
+    expect(sealedPw.ok).toBe(true);
+    if (!sealedPw.ok) return;
+
+    // 1. Direct handleCryptoWorkerMessage cancelled mid-Argon2id BEFORE awaitRpc is reached
+    const directEvents: CryptoWorkerEvent[] = [];
+    const inputCopy = sealedPw.value.bytes.slice();
+    let cancelSent = false;
+    const directScope: WorkerMessageScope<CryptoWorkerRequest, CryptoWorkerEvent> = {
+      onmessage: null,
+      postMessage: (msg) => {
+        directEvents.push(msg);
+        if (msg.kind === "progress" && msg.stage === "kdf" && !cancelSent) {
+          cancelSent = true;
+          directScope.onmessage!({
+            data: { kind: "cancel", jobId: "mid-kdf-job" },
+          } as MessageEvent<CryptoWorkerRequest>);
+        }
+      },
+    };
+    attachCryptoWorker(directScope);
+
+    const workerPromise = handleCryptoWorkerMessage(
+      {
+        op: "openEnvelope",
+        bytes: inputCopy,
+        cred: { type: "password", password: "mid-argon2-cancel-password" },
+        jobId: "mid-kdf-job",
+      },
+      directScope,
+    );
+
+    // Must settle cleanly (never hang waiting on an unreachable claim-policy-reply)
+    await workerPromise;
+    expect(cancelSent).toBe(true);
+    // Must NEVER post lookup-device-key or claim-policy after cancel arrived mid-KDF!
+    expect(directEvents.some((e) => e.kind === "claim-policy" || e.kind === "lookup-device-key")).toBe(
+      false,
+    );
+    const finalDirect = directEvents.at(-1);
+    expect(finalDirect?.kind).toBe("result");
+    if (finalDirect?.kind === "result" && finalDirect.op === "openEnvelope") {
+      expect(finalDirect.result.ok).toBe(false);
+      if (!finalDirect.result.ok) {
+        expect(finalDirect.result.error.code).toBe("CANCELLED");
+      }
+    }
+    // Worker finally block MUST have wiped input buffer!
+    expect(inputCopy.every((b) => b === 0)).toBe(true);
+
+    // 2. End-to-end offline fallback client abort mid-Argon2id settles CANCELLED, never invokes claimPolicy, and frees slot
+    const offlineClient = createWorkerClient({
+      allowOfflineStartupFallback: true,
+      createCryptoWorker: () => {
+        const w = new ControlledMockWorker();
+        queueMicrotask(() => {
+          w.onerror?.({ preventDefault() {} } as ErrorEvent);
+        });
+        return w;
+      },
+    });
+
+    const ac = new AbortController();
+    let claimPolicyCalled = false;
+    const abortRes = await offlineClient.openEnvelope(
+      sealedPw.value.bytes,
+      { type: "password", password: "mid-argon2-cancel-password" },
+      {
+        signal: ac.signal,
+        onProgress: (_pct, stage) => {
+          if (stage === "kdf" && !ac.signal.aborted) {
+            ac.abort();
+          }
+        },
+        policyHooks: {
+          claimPolicy: async (policy) => {
+            claimPolicyCalled = true;
+            return {
+              ok: true,
+              summary: {
+                policyIdHex: policy.policyIdHex,
+                expiresAtMs: policy.expiresAtMs,
+                maxExtractions: policy.maxExtractions,
+                usedExtractions: 0,
+                remainingExtractions: null,
+                isDeviceBound: policy.isDeviceBound,
+                expireOnSessionEnd: policy.expireOnSessionEnd,
+              },
+            };
+          },
+        },
+      },
+    );
+    expect(ac.signal.aborted).toBe(true);
+    expect(abortRes.ok).toBe(false);
+    if (!abortRes.ok) {
+      expect(abortRes.error.code).toBe("CANCELLED");
+    }
+    // Wait briefly for in-process Argon2id background promise to reach awaitRpc and exit cleanly
+    await new Promise((r) => setTimeout(r, 150));
+    expect(claimPolicyCalled).toBe(false);
+
+    // Subsequent job on the same offlineClient runs immediately (slot released & no stale cancelled state)
+    const nextRes = await offlineClient.inspectEnvelope(sealedPw.value.bytes);
+    expect(nextRes.ok).toBe(true);
+  }, 15_000);
+
+  it("SEC-02: handleLookupDeviceKeyRpc wipes rawResult.deviceKey on happy, aborted, and malformed paths", async () => {
+    const { client } = createRealTestHarness();
+    const kp = generateKeyPair();
+
+    const sealed = await client.sealDeniable({
+      primary: {
+        kind: "note",
+        payload: enc.encode("Device-bound payload for SEC-02 wipe verification"),
+        filename: "sec02.txt",
+        mimeType: "text/plain",
+        x25519PublicKeys: [kp.publicKey],
+        policy: { isDeviceBound: true },
+      },
+    });
+    expect(sealed.ok).toBe(true);
+    if (!sealed.ok) return;
+    const reg = sealed.value.deviceKeyRegistrations[0]!;
+    expect(reg.deviceKey.some((b) => b !== 0)).toBe(true);
+
+    // 1. Happy path: rawResult.deviceKey returned by resolveDeviceKey MUST be zeroed after snapshot copy!
+    const happyReturnedKey = new Uint8Array(reg.deviceKey);
+    const happyOpen = await client.openEnvelope(
+      sealed.value.bytes,
+      { type: "x25519", privateKey: kp.privateKey },
+      {
+        policyHooks: {
+          resolveDeviceKey: () => ({ ok: true, deviceKey: happyReturnedKey }),
+        },
+      },
+    );
+    expect(happyOpen.ok).toBe(true);
+    if (happyOpen.ok) {
+      expect(dec.decode(happyOpen.value.payload)).toBe(
+        "Device-bound payload for SEC-02 wipe verification",
+      );
+    }
+    expect(happyReturnedKey.every((b) => b === 0)).toBe(true);
+
+    // 2. Aborted path: AbortSignal fires while resolveDeviceKey is pending -> returned key STILL wiped!
+    const ac = new AbortController();
+    const abortedReturnedKey = new Uint8Array(reg.deviceKey);
+    let releaseAbortedLookup!: () => void;
+    const abortedLookupGate = new Promise<void>((r) => {
+      releaseAbortedLookup = r;
+    });
+    const abortedJob = client.openEnvelope(
+      sealed.value.bytes,
+      { type: "x25519", privateKey: kp.privateKey },
+      {
+        signal: ac.signal,
+        policyHooks: {
+          resolveDeviceKey: async () => {
+            ac.abort();
+            await abortedLookupGate;
+            return { ok: true, deviceKey: abortedReturnedKey };
+          },
+        },
+      },
+    );
+    const abortedRes = await abortedJob;
+    expect(abortedRes.ok).toBe(false);
+    if (!abortedRes.ok) {
+      expect(abortedRes.error.code).toBe("CANCELLED");
+    }
+    releaseAbortedLookup();
+    // Allow handleLookupDeviceKeyRpc finally block to execute on next microtasks
+    await new Promise((r) => setTimeout(r, 20));
+    expect(abortedReturnedKey.every((b) => b === 0)).toBe(true);
+
+    // 3. Malformed length path: wrong-length deviceKey returned by hook -> fails closed & STILL wiped!
+    const badLenKey = new Uint8Array(16).fill(0xab);
+    const malformedRes = await client.openEnvelope(
+      sealed.value.bytes,
+      { type: "x25519", privateKey: kp.privateKey },
+      {
+        policyHooks: {
+          resolveDeviceKey: () => ({ ok: true, deviceKey: badLenKey }),
+        },
+      },
+    );
+    expect(malformedRes.ok).toBe(false);
+    if (!malformedRes.ok) {
+      expect(malformedRes.error.code).toBe("STORAGE_UNAVAILABLE");
+      expect(malformedRes.error.reason).toBe("POLICY_RECORD_CORRUPTED");
+    }
+    expect(badLenKey.every((b) => b === 0)).toBe(true);
+  });
 });
 

@@ -1675,81 +1675,88 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
       };
 
       const handleLookupDeviceKeyRpc = async (policyIdHex: string): Promise<void> => {
-        let rawResult: DeviceKeyLookupResult;
-        if (!policyHooks?.resolveDeviceKey) {
-          rawResult = {
-            ok: false,
-            code: "ENVELOPE_EXPIRED",
-            reason: "DEVICE_KEY_MISSING_OR_DELETED",
-            message:
-              "This device-bound envelope cannot be opened because its local key is missing or deleted.",
-          };
-        } else {
-          try {
-            rawResult = await policyHooks.resolveDeviceKey(policyIdHex);
-          } catch {
+        let rawResult: DeviceKeyLookupResult | undefined;
+        try {
+          if (!policyHooks?.resolveDeviceKey) {
             rawResult = {
               ok: false,
-              code: "STORAGE_UNAVAILABLE",
-              reason: "POLICY_HOOK_FAILED",
-              message: "Local expiration policy evaluation failed.",
+              code: "ENVELOPE_EXPIRED",
+              reason: "DEVICE_KEY_MISSING_OR_DELETED",
+              message:
+                "This device-bound envelope cannot be opened because its local key is missing or deleted.",
             };
-          }
-        }
-
-        if (settled) return;
-        if (opts?.signal?.aborted) {
-          onAbort();
-          return;
-        }
-        if (expired()) {
-          finish(timeoutErr<TOut>());
-          return;
-        }
-
-        if (rawResult && rawResult.ok === true) {
-          if (
-            !isOwnedNonSharedBytes(rawResult.deviceKey) ||
-            rawResult.deviceKey.byteLength !== 32
-          ) {
-            postRpcReply({
-              kind: "lookup-device-key-reply",
-              jobId: jobId!,
-              result: {
+          } else {
+            try {
+              rawResult = await policyHooks.resolveDeviceKey(policyIdHex);
+            } catch {
+              rawResult = {
                 ok: false,
                 code: "STORAGE_UNAVAILABLE",
-                reason: "POLICY_RECORD_CORRUPTED",
-                message: "Local policy storage record is corrupted; refusing to open fail-closed.",
-              },
-            });
+                reason: "POLICY_HOOK_FAILED",
+                message: "Local expiration policy evaluation failed.",
+              };
+            }
+          }
+
+          if (settled) return;
+          if (opts?.signal?.aborted) {
+            onAbort();
             return;
           }
-          const transfers: ArrayBuffer[] = [];
-          const keyCopy = snapshotUint8Array(rawResult.deviceKey, transfers, snapshots);
-          postRpcReply(
-            {
-              kind: "lookup-device-key-reply",
-              jobId: jobId!,
-              result: { ok: true, deviceKey: keyCopy },
-            },
-            transfers,
-          );
-          return;
-        }
+          if (expired()) {
+            finish(timeoutErr<TOut>());
+            return;
+          }
 
-        const safeErr = sanitizeWorkerError(rawResult);
-        const safeCode =
-          safeErr.code === "ENVELOPE_EXPIRED" ? "ENVELOPE_EXPIRED" : "STORAGE_UNAVAILABLE";
-        postRpcReply({
-          kind: "lookup-device-key-reply",
-          jobId: jobId!,
-          result: {
-            ok: false,
-            code: safeCode,
-            reason: safeErr.reason,
-            message: safeErr.message,
-          },
-        });
+          if (rawResult && rawResult.ok === true) {
+            if (
+              !isOwnedNonSharedBytes(rawResult.deviceKey) ||
+              rawResult.deviceKey.byteLength !== 32
+            ) {
+              postRpcReply({
+                kind: "lookup-device-key-reply",
+                jobId: jobId!,
+                result: {
+                  ok: false,
+                  code: "STORAGE_UNAVAILABLE",
+                  reason: "POLICY_RECORD_CORRUPTED",
+                  message: "Local policy storage record is corrupted; refusing to open fail-closed.",
+                },
+              });
+              return;
+            }
+            const transfers: ArrayBuffer[] = [];
+            const keyCopy = snapshotUint8Array(rawResult.deviceKey, transfers, snapshots);
+            postRpcReply(
+              {
+                kind: "lookup-device-key-reply",
+                jobId: jobId!,
+                result: { ok: true, deviceKey: keyCopy },
+              },
+              transfers,
+            );
+            return;
+          }
+
+          const safeErr = sanitizeWorkerError(rawResult);
+          const safeCode =
+            safeErr.code === "ENVELOPE_EXPIRED" ? "ENVELOPE_EXPIRED" : "STORAGE_UNAVAILABLE";
+          postRpcReply({
+            kind: "lookup-device-key-reply",
+            jobId: jobId!,
+            result: {
+              ok: false,
+              code: safeCode,
+              reason: safeErr.reason,
+              message: safeErr.message,
+            },
+          });
+        } finally {
+          const maybeKey = (rawResult as { readonly deviceKey?: unknown } | undefined)?.deviceKey;
+          if (isUint8Array(maybeKey)) {
+            safeWipeBytes(maybeKey);
+          }
+        }
       };
 
       const handleClaimPolicyRpc = async (policy: AuthenticatedEnvelopePolicy): Promise<void> => {
