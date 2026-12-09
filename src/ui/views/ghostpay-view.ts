@@ -1138,9 +1138,9 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
   const presetSelect = el(
     "select",
     { id: "gp-create-argon2-preset", class: "select" },
-    el("option", { value: "standard", selected: true }, "Standard — 32 MiB, 2 iterations (Recommended)"),
-    el("option", { value: "mobile-tor" }, "Mobile / Tor Safer — 19 MiB, 2 iterations"),
-    el("option", { value: "high" }, "High — 64 MiB, 3 iterations"),
+    el("option", { value: "standard", selected: true }, "Standard (32 MiB, t=2 — Default)"),
+    el("option", { value: "mobile-tor" }, "Mobile / Tor Safer (19 MiB, t=2)"),
+    el("option", { value: "high" }, "High (64 MiB, t=3)"),
   );
 
   const createPasswordPanel = el(

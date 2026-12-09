@@ -436,6 +436,11 @@ fieldset {
   font: 400 0.94rem/1.4 var(--sans);
 }
 
+.select {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .textarea {
   min-height: 110px;
   resize: vertical;
@@ -481,10 +486,26 @@ fieldset {
 
 .dropzone-input {
   position: absolute;
+  left: 0;
+  top: 0;
   width: 1px;
   height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
   overflow: hidden;
   clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+}
+
+@media (max-width: 520px) {
+  .main-content {
+    padding: 1rem 0.75rem 2rem;
+  }
+
+  .card {
+    padding: 0.9rem 0.85rem;
+  }
 }
 
 /* Notices & Badges */

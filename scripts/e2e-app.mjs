@@ -462,16 +462,26 @@ async function runSuiteForBrowser(browserName, browser, serverInfo, fixtureDir, 
   await page.setViewportSize({ width: 375, height: 812 });
   for (const viewId of ["create", "open", "verify", "ghostpay", "help", "about"]) {
     await page.locator(`button.nav-btn[data-view="${viewId}"]`).click();
-    const a11y = await page.evaluate(() => ({
-      hasHeader: !!document.querySelector("header"),
-      hasNav: !!document.querySelector("nav[aria-label]"),
-      hasMain: !!document.querySelector("main#main-content"),
-      hasFooter: !!document.querySelector("footer"),
-      hasSkipLink: !!document.querySelector("a.skip-link"),
-      overflowPx: document.documentElement.scrollWidth - window.innerWidth,
-    }));
+    const a11y = await page.evaluate(() => {
+      const offenders = [];
+      for (const node of document.querySelectorAll("body *")) {
+        const r = node.getBoundingClientRect();
+        if (r.width > 0 && r.right > window.innerWidth + 2) {
+          offenders.push(`${node.tagName.toLowerCase()}${node.id ? "#" + node.id : ""}${node.className ? "." + String(node.className).trim().replace(/\s+/g, ".") : ""}(right=${Math.round(r.right)})`);
+        }
+      }
+      return {
+        hasHeader: !!document.querySelector("header"),
+        hasNav: !!document.querySelector("nav[aria-label]"),
+        hasMain: !!document.querySelector("main#main-content"),
+        hasFooter: !!document.querySelector("footer"),
+        hasSkipLink: !!document.querySelector("a.skip-link"),
+        overflowPx: document.documentElement.scrollWidth - window.innerWidth,
+        offenders: offenders.slice(0, 6),
+      };
+    });
     assert.equal(a11y.hasHeader && a11y.hasNav && a11y.hasMain && a11y.hasFooter && a11y.hasSkipLink, true, "Missing WCAG landmarks");
-    assert.ok(a11y.overflowPx <= 2, `Mobile horizontal overflow on [${viewId}]: ${a11y.overflowPx}px`);
+    assert.ok(a11y.overflowPx <= 2, `Mobile horizontal overflow on [${viewId}]: ${a11y.overflowPx}px [${a11y.offenders.join(", ")}]`);
   }
 
   // 8. Top-Frame Clickjacking Guard (iframe refusal)
