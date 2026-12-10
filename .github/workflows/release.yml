@@ -1,0 +1,90 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: Install dependencies reproducibly (scripts disabled)
+        run: npm ci --ignore-scripts
+      - name: Run full static & unit/fuzz verification
+        run: |
+          npm run typecheck
+          npm run lint
+          npm run check:boundaries
+          npm run check:licenses
+          npm test
+      - name: Build deterministic offline release and verify 2-pass reproducibility
+        run: |
+          npm run build
+          npm run build:offline
+          npm run check:dist
+          (cd dist-offline && sha256sum -c SHA256SUMS.txt)
+          cp dist-offline/SHA256SUMS.txt /tmp/ge-rel-sums-1.txt
+          npm run build:offline
+          diff -u /tmp/ge-rel-sums-1.txt dist-offline/SHA256SUMS.txt
+          rm -rf /tmp/ge-rel-tar /tmp/ge-rel-zip /tmp/ge-rel-sums-1.txt
+          mkdir -p /tmp/ge-rel-tar /tmp/ge-rel-zip
+          tar -xzf dist-offline/ghostenvelope-offline.tar.gz -C /tmp/ge-rel-tar
+          (cd /tmp/ge-rel-tar/ghostenvelope-offline && sha256sum -c MANIFEST.sha256)
+          python3 -m zipfile -e dist-offline/ghostenvelope-offline.zip /tmp/ge-rel-zip
+          (cd /tmp/ge-rel-zip/ghostenvelope-offline && sha256sum -c MANIFEST.sha256)
+          rm -rf /tmp/ge-rel-tar /tmp/ge-rel-zip
+
+  publish-release:
+    needs: build-and-verify
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: Install dependencies reproducibly (scripts disabled)
+        run: npm ci --ignore-scripts
+      - name: Build reproducible offline release artifacts
+        run: |
+          npm run build
+          npm run build:offline
+          npm run check:dist
+          (cd dist-offline && sha256sum -c SHA256SUMS.txt)
+      - name: Create or update GitHub Release with SHA-256 verified offline assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              dist-offline/ghostenvelope-offline.tar.gz \
+              dist-offline/ghostenvelope-offline.zip \
+              dist-offline/SHA256SUMS.txt \
+              dist-offline/OFFLINE_README.txt \
+              dist-offline/THIRD_PARTY_LICENSES.txt \
+              --clobber
+          else
+            gh release create "${TAG}" \
+              dist-offline/ghostenvelope-offline.tar.gz \
+              dist-offline/ghostenvelope-offline.zip \
+              dist-offline/SHA256SUMS.txt \
+              dist-offline/OFFLINE_README.txt \
+              dist-offline/THIRD_PARTY_LICENSES.txt \
+              --title "GhostEnvelope ${TAG}" \
+              --generate-notes
+          fi
