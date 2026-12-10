@@ -210,8 +210,10 @@ const APNG = new Set(["acTL", "fcTL", "fdAT"]);
 export function validatePngPreflight(
   input: Uint8Array,
   overrides: Partial<PngLimits> = {},
+  options?: { readonly skipCrc?: boolean },
 ): PreflightResult {
   const limits = resolveLimits(overrides);
+  const skipCrc = options?.skipCrc === true;
   if (!(input instanceof Uint8Array)) return fail("UNSUPPORTED_FORMAT", "NOT_BYTES");
   const len = input.length;
   if (len > limits.maxFileBytes) return fail("RESOURCE_LIMIT", "FILE_TOO_LARGE");
@@ -248,7 +250,7 @@ export function validatePngPreflight(
     const type = String.fromCharCode(t0, t1, t2, t3);
     const dataStart = pos + 8;
     const dataEnd = dataStart + clen;
-    if (u32(input, dataEnd) !== crc32(input, pos + 4, dataEnd)) {
+    if (!skipCrc && u32(input, dataEnd) !== crc32(input, pos + 4, dataEnd)) {
       return fail("MALFORMED_CARRIER", "BAD_CRC", pos);
     }
 

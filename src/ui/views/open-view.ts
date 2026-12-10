@@ -684,7 +684,7 @@ export function renderOpenView(session: AppSession, options: OpenViewOptions = {
       return;
     }
     const seq = jobSeq;
-    void readFileAsBytes(file)
+    void readFileAsBytes(file, MAX_KEY_BACKUP_BYTES)
       .then((bytes) => {
         if (seq !== jobSeq) {
           wipeBytes(bytes);
@@ -1716,7 +1716,7 @@ export function renderOpenView(session: AppSession, options: OpenViewOptions = {
 
     let bytes: Uint8Array;
     try {
-      bytes = await readFileAsBytes(file);
+      bytes = await readFileAsBytes(file, MAX_INPUT_FILE_BYTES);
     } catch {
       if (seq !== jobSeq) return;
       importStatusArea.appendChild(

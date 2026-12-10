@@ -17,7 +17,7 @@ export function createNotice(
   title: string,
   body: string | readonly Node[],
 ): HTMLElement {
-  const role = kind === "error" ? "alert" : kind === "warn" ? "note" : "status";
+  const role = kind === "error" ? "alert" : kind === "info" ? "note" : "status";
   const box = el("div", { class: `notice notice-${kind} stack`, role });
 
   if (title.length > 0) {

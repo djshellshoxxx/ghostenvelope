@@ -32,6 +32,7 @@ import {
   sanitizeMetadataPreview,
   type ParsedExif,
 } from "./exif.js";
+import { isForbiddenFabricationKey, isLocationMetadataKey } from "./key-guard.js";
 import type { MetadataCategory, MetadataField, RawPngAncillaryChunk } from "./types.js";
 
 export const MAX_PNG_TEXT_CHUNK_BYTES = 4_096;
@@ -61,12 +62,6 @@ const AI_WORKFLOW_KEYS = new Set<string>([
 ]);
 
 const SOFTWARE_KEYS = new Set<string>(["software", "source", "creation software", "generator"]);
-
-const SENSITIVE_TEXT_KEY_RE =
-  /^(?:creation\s*time|xml:com\.adobe\.xmp|raw\s+profile\s+type(?:\s+(?:exif|iptc|xmp|app1|icc))?)|(?:artist|creator|author|copyright|latitude|longitude|altitude|coordinates|imei|uuid|guid|unique[\s_-]*id|document[\s_-]*id|instance[\s_-]*id|device[\s_-]*id|maker[\s_-]*note|date[\s_-]*time[\s_-]*original|date[\s_-]*time[\s_-]*digitized|serial|owner|gps|location|geotag|geolocation|xmp|iptc|c2pa|jumbf|synthid|content[\s_-]*authenticity|content[\s_-]*credential|provenance|attestation|notary|signature|watermark)/i;
-
-const LOCATION_TEXT_KEY_RE =
-  /(?:gps|location|geolocation|geotag|latitude|longitude|altitude|coordinates)/i;
 
 const FORBIDDEN_UTF8_TEXT_CONTROL_RE =
   /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u;
@@ -212,13 +207,9 @@ function classifyPngTextKey(keyword: string): {
   readonly sensitive: boolean;
 } {
   const lower = keyword.trim().toLowerCase();
-  const folded = lower.normalize("NFKD").replace(/[\u0300-\u036f]/g, "");
-  if (SENSITIVE_TEXT_KEY_RE.test(lower) || SENSITIVE_TEXT_KEY_RE.test(folded)) {
+  if (isForbiddenFabricationKey(keyword)) {
     return {
-      category:
-        LOCATION_TEXT_KEY_RE.test(lower) || LOCATION_TEXT_KEY_RE.test(folded)
-          ? "location-sensitive"
-          : "identifier-sensitive",
+      category: isLocationMetadataKey(keyword) ? "location-sensitive" : "identifier-sensitive",
       sensitive: true,
     };
   }
@@ -238,12 +229,25 @@ function findByte(bytes: Uint8Array, value: number, start: number, end: number):
   return -1;
 }
 
+export interface ExtractPngMetadataOptions {
+  readonly signal?: AbortSignal;
+  readonly skipCrc?: boolean;
+  readonly tolerantAncillary?: boolean;
+}
+
 /**
  * Extract bounded metadata fields from a PNG byte stream without EVER inflating
  * IDAT, zTXt, compressed iTXt (compressionFlag !== 0), or iCCP chunks.
  * Never throws; returns a typed Result.
  */
-export function extractPngMetadataFields(pngBytes: Uint8Array): Result<ExtractedPngMetadata> {
+export function extractPngMetadataFields(
+  pngBytes: Uint8Array,
+  options?: ExtractPngMetadataOptions,
+): Result<ExtractedPngMetadata> {
+  if (options?.signal?.aborted) {
+    return err("CANCELLED", "INSPECT_CANCELLED", "PNG metadata inspection cancelled.");
+  }
+
   const norm = normalizeBytes(pngBytes);
   if (!norm.ok) return norm;
   const bytes = norm.value;
@@ -270,6 +274,10 @@ export function extractPngMetadataFields(pngBytes: Uint8Array): Result<Extracted
   let gamma: number | undefined;
   let exif: ParsedExif | undefined;
 
+  const skipCrc = options?.skipCrc === true;
+  const tolerantAncillary = options?.tolerantAncillary === true;
+  const signal = options?.signal;
+
   const fields: MetadataField[] = [];
   let truncatedFieldCount = 0;
   let sawSensitiveField = false;
@@ -287,8 +295,29 @@ export function extractPngMetadataFields(pngBytes: Uint8Array): Result<Extracted
       }
     }
   };
+  const recordMalformedAncillary = (chunkType: string, chunkLen: number): void => {
+    pushField({
+      key: `PNG:Malformed:${chunkType}`,
+      category: "identifier-sensitive",
+      sensitive: true,
+      value: `Malformed ${chunkType} ancillary chunk (${chunkLen} bytes)`,
+      container: "png-ancillary",
+    });
+  };
+  const recordDuplicateSingleton = (chunkType: string, chunkLen: number): void => {
+    pushField({
+      key: `PNG:Duplicate:${chunkType}`,
+      category: "identifier-sensitive",
+      sensitive: true,
+      value: `Duplicate ${chunkType} chunk ignored (${chunkLen} bytes)`,
+      container: "png-ancillary",
+    });
+  };
 
   while (pos < bytes.length) {
+    if ((chunkCount & 0x3f) === 0 && signal?.aborted) {
+      return err("CANCELLED", "INSPECT_CANCELLED", "PNG metadata inspection cancelled.");
+    }
     if (bytes.length - pos < 12) {
       return err("MALFORMED_CARRIER", "TRUNCATED_CHUNK", "Truncated PNG chunk header.", pos);
     }
@@ -316,10 +345,12 @@ export function extractPngMetadataFields(pngBytes: Uint8Array): Result<Extracted
 
     const dataStart = pos + 8;
     const dataEnd = dataStart + chunkLen;
-    const declaredCrc = readU32BE(bytes, dataEnd);
-    const computedCrc = crc32(bytes, pos + 4, dataEnd);
-    if (declaredCrc !== computedCrc) {
-      return err("MALFORMED_CARRIER", "BAD_CRC", `PNG chunk ${type} failed CRC-32 check.`, dataEnd);
+    if (!skipCrc) {
+      const declaredCrc = readU32BE(bytes, dataEnd);
+      const computedCrc = crc32(bytes, pos + 4, dataEnd);
+      if (declaredCrc !== computedCrc) {
+        return err("MALFORMED_CARRIER", "BAD_CRC", "PNG chunk failed CRC-32 check.", dataEnd);
+      }
     }
 
     if (chunkCount === 1) {
@@ -345,213 +376,293 @@ export function extractPngMetadataFields(pngBytes: Uint8Array): Result<Extracted
 
     if (!CRITICAL_CHUNKS.has(type) && type !== "tRNS") {
       if (type === "pHYs") {
-        if (chunkLen !== 9) {
-          return err("MALFORMED_CARRIER", "INVALID_PHYS", "PNG pHYs chunk must be exactly 9 bytes.", pos);
+        if (phys !== undefined) {
+          recordDuplicateSingleton(type, chunkLen);
+        } else if (chunkLen !== 9) {
+          if (tolerantAncillary) {
+            recordMalformedAncillary(type, chunkLen);
+          } else {
+            return err("MALFORMED_CARRIER", "INVALID_PHYS", "PNG pHYs chunk must be exactly 9 bytes.", pos);
+          }
+        } else {
+          const ppuX = readU32BE(bytes, dataStart);
+          const ppuY = readU32BE(bytes, dataStart + 4);
+          const unit = bytes[dataStart + 8]!;
+          if (unit !== 0 && unit !== 1) {
+            if (tolerantAncillary) {
+              recordMalformedAncillary(type, chunkLen);
+            } else {
+              return err("MALFORMED_CARRIER", "INVALID_PHYS", "PNG pHYs unit specifier must be 0 or 1.", pos);
+            }
+          } else {
+            const dpiX = unit === 1 && ppuX > 0 ? pixelsPerMeterToDpi(ppuX) : undefined;
+            const dpiY = unit === 1 && ppuY > 0 ? pixelsPerMeterToDpi(ppuY) : undefined;
+            phys = { pixelsPerUnitX: ppuX, pixelsPerUnitY: ppuY, unitSpecifier: unit, dpiX, dpiY };
+            const preview =
+              unit === 1 && dpiX !== undefined && dpiY !== undefined
+                ? `${ppuX}x${ppuY} px/m (${dpiX}x${dpiY} DPI)`
+                : `${ppuX}x${ppuY} (unit ${unit})`;
+            pushField({
+              key: "PNG:pHYs",
+              category: "dimensions",
+              sensitive: false,
+              value: preview,
+              rawValue: dpiX !== undefined ? String(dpiX) : undefined,
+              container: "png-phys",
+            });
+          }
         }
-        const ppuX = readU32BE(bytes, dataStart);
-        const ppuY = readU32BE(bytes, dataStart + 4);
-        const unit = bytes[dataStart + 8]!;
-        if (unit !== 0 && unit !== 1) {
-          return err("MALFORMED_CARRIER", "INVALID_PHYS", "PNG pHYs unit specifier must be 0 or 1.", pos);
-        }
-        const dpiX = unit === 1 && ppuX > 0 ? pixelsPerMeterToDpi(ppuX) : undefined;
-        const dpiY = unit === 1 && ppuY > 0 ? pixelsPerMeterToDpi(ppuY) : undefined;
-        phys = { pixelsPerUnitX: ppuX, pixelsPerUnitY: ppuY, unitSpecifier: unit, dpiX, dpiY };
-        const preview =
-          unit === 1 && dpiX !== undefined && dpiY !== undefined
-            ? `${ppuX}x${ppuY} px/m (${dpiX}x${dpiY} DPI)`
-            : `${ppuX}x${ppuY} (unit ${unit})`;
-        pushField({
-          key: "PNG:pHYs",
-          category: "dimensions",
-          sensitive: false,
-          value: preview,
-          rawValue: dpiX !== undefined ? String(dpiX) : undefined,
-          container: "png-phys",
-        });
       } else if (type === "sRGB") {
-        if (chunkLen !== 1) {
-          return err("MALFORMED_CARRIER", "INVALID_SRGB", "PNG sRGB chunk must be 1 byte.", pos);
+        if (srgbIntent !== undefined) {
+          recordDuplicateSingleton(type, chunkLen);
+        } else if (chunkLen !== 1) {
+          if (tolerantAncillary) {
+            recordMalformedAncillary(type, chunkLen);
+          } else {
+            return err("MALFORMED_CARRIER", "INVALID_SRGB", "PNG sRGB chunk must be 1 byte.", pos);
+          }
+        } else {
+          const intent = bytes[dataStart]!;
+          if (intent > 3) {
+            if (tolerantAncillary) {
+              recordMalformedAncillary(type, chunkLen);
+            } else {
+              return err("MALFORMED_CARRIER", "INVALID_SRGB", "PNG sRGB rendering intent must be 0..3.", pos);
+            }
+          } else {
+            srgbIntent = intent;
+            pushField({
+              key: "PNG:sRGB",
+              category: "color",
+              sensitive: false,
+              value: `sRGB (${SRGB_INTENT_NAMES[intent]!})`,
+              rawValue: String(intent),
+              container: "png-srgb",
+            });
+          }
         }
-        const intent = bytes[dataStart]!;
-        if (intent > 3) {
-          return err("MALFORMED_CARRIER", "INVALID_SRGB", "PNG sRGB rendering intent must be 0..3.", pos);
-        }
-        srgbIntent = intent;
-        pushField({
-          key: "PNG:sRGB",
-          category: "color",
-          sensitive: false,
-          value: `sRGB (${SRGB_INTENT_NAMES[intent]!})`,
-          rawValue: String(intent),
-          container: "png-srgb",
-        });
       } else if (type === "gAMA") {
-        if (chunkLen !== 4) {
-          return err("MALFORMED_CARRIER", "INVALID_GAMA", "PNG gAMA chunk must be 4 bytes.", pos);
+        if (gamma !== undefined) {
+          recordDuplicateSingleton(type, chunkLen);
+        } else if (chunkLen !== 4) {
+          if (tolerantAncillary) {
+            recordMalformedAncillary(type, chunkLen);
+          } else {
+            return err("MALFORMED_CARRIER", "INVALID_GAMA", "PNG gAMA chunk must be 4 bytes.", pos);
+          }
+        } else {
+          const g = readU32BE(bytes, dataStart);
+          gamma = g;
+          pushField({
+            key: "PNG:gAMA",
+            category: "color",
+            sensitive: false,
+            value: `${(g / 100_000).toFixed(5)} (${g})`,
+            rawValue: String(g),
+            container: "png-gama",
+          });
         }
-        const g = readU32BE(bytes, dataStart);
-        gamma = g;
-        pushField({
-          key: "PNG:gAMA",
-          category: "color",
-          sensitive: false,
-          value: `${(g / 100_000).toFixed(5)} (${g})`,
-          rawValue: String(g),
-          container: "png-gama",
-        });
       } else if (type === "eXIf") {
-        if (chunkLen > MAX_EXIF_PARSE_BYTES) {
-          return err(
-            "RESOURCE_LIMIT",
-            "EXIF_TOO_LARGE",
-            "PNG eXIf chunk exceeds 65,536-byte safety limit.",
-            pos,
-          );
-        }
-        const parsed = parseExifTiff(bytes.subarray(dataStart, dataEnd));
-        if (!parsed.ok) return parsed;
-        exif = parsed.value;
-        if (parsed.value.hasSensitiveFields) {
-          sawSensitiveField = true;
-        }
-        for (const f of parsed.value.fields) {
-          pushField(f);
+        if (exif !== undefined) {
+          recordDuplicateSingleton(type, chunkLen);
+        } else if (chunkLen > MAX_EXIF_PARSE_BYTES) {
+          if (tolerantAncillary) {
+            recordMalformedAncillary(type, chunkLen);
+          } else {
+            return err(
+              "RESOURCE_LIMIT",
+              "EXIF_TOO_LARGE",
+              "PNG eXIf chunk exceeds 65,536-byte safety limit.",
+              pos,
+            );
+          }
+        } else {
+          const parsed = parseExifTiff(bytes.subarray(dataStart, dataEnd));
+          if (!parsed.ok) {
+            if (tolerantAncillary) {
+              recordMalformedAncillary(type, chunkLen);
+            } else {
+              return parsed;
+            }
+          } else {
+            exif = parsed.value;
+            if (parsed.value.hasSensitiveFields) {
+              sawSensitiveField = true;
+            }
+            for (const f of parsed.value.fields) {
+              pushField(f);
+            }
+          }
         }
       } else if (type === "tEXt") {
         const keySearchEnd = Math.min(dataEnd, dataStart + 80);
         const nulPos = findByte(bytes, 0, dataStart, keySearchEnd);
         if (nulPos <= dataStart) {
-          return err("MALFORMED_CARRIER", "INVALID_TEXT_CHUNK", "PNG tEXt chunk has invalid keyword.", pos);
-        }
-        const rawKey = decodeLatin1(bytes, dataStart, nulPos);
-        const safeKey = sanitizeMetadataPreview(rawKey, 79) || "unknown";
-        const cls = classifyPngTextKey(safeKey);
-        if (chunkLen > MAX_PNG_TEXT_CHUNK_BYTES) {
-          const sampleEnd = Math.min(dataEnd, nulPos + 1 + 256);
-          const sample = sanitizeMetadataPreview(decodeLatin1(bytes, nulPos + 1, sampleEnd));
-          pushField({
-            key: `PNG:tEXt:${safeKey}`,
-            category: cls.category,
-            sensitive: true,
-            value: sanitizeMetadataPreview(
-              `${sample} [truncated; ${chunkLen} bytes exceeds 4096 B inspection bound]`,
-            ),
-            container: "png-text",
-          });
+          if (tolerantAncillary) {
+            recordMalformedAncillary(type, chunkLen);
+          } else {
+            return err("MALFORMED_CARRIER", "INVALID_TEXT_CHUNK", "PNG tEXt chunk has invalid keyword.", pos);
+          }
         } else {
-          const rawVal = decodeLatin1(bytes, nulPos + 1, dataEnd);
-          pushField({
-            key: `PNG:tEXt:${safeKey}`,
-            category: cls.category,
-            sensitive: cls.sensitive,
-            value: sanitizeMetadataPreview(rawVal),
-            rawValue: rawVal,
-            container: "png-text",
-          });
+          const rawKey = decodeLatin1(bytes, dataStart, nulPos);
+          const safeKey = sanitizeMetadataPreview(rawKey, 79) || "unknown";
+          const cls = classifyPngTextKey(safeKey);
+          if (chunkLen > MAX_PNG_TEXT_CHUNK_BYTES) {
+            const sampleEnd = Math.min(dataEnd, nulPos + 1 + 256);
+            const sample = sanitizeMetadataPreview(decodeLatin1(bytes, nulPos + 1, sampleEnd));
+            pushField({
+              key: `PNG:tEXt:${safeKey}`,
+              category: cls.category,
+              sensitive: true,
+              value: sanitizeMetadataPreview(
+                `${sample} [truncated; ${chunkLen} bytes exceeds 4096 B inspection bound]`,
+              ),
+              container: "png-text",
+            });
+          } else {
+            const rawVal = decodeLatin1(bytes, nulPos + 1, dataEnd);
+            pushField({
+              key: `PNG:tEXt:${safeKey}`,
+              category: cls.category,
+              sensitive: cls.sensitive,
+              value: sanitizeMetadataPreview(rawVal),
+              rawValue: rawVal,
+              container: "png-text",
+            });
+          }
         }
       } else if (type === "iTXt") {
         const keySearchEnd = Math.min(dataEnd, dataStart + 80);
         const nul1 = findByte(bytes, 0, dataStart, keySearchEnd);
         if (nul1 <= dataStart || dataEnd - nul1 < 3) {
-          return err("MALFORMED_CARRIER", "INVALID_ITXT_CHUNK", "PNG iTXt chunk header is malformed.", pos);
-        }
-        const rawKey = decodeLatin1(bytes, dataStart, nul1);
-        const safeKey = sanitizeMetadataPreview(rawKey, 79) || "unknown";
-        const compressionFlag = bytes[nul1 + 1]!;
-        const cls = classifyPngTextKey(safeKey);
-
-        // CRITICAL ANTI-BOMB INVARIANT: NEVER inflate compressed iTXt (compressionFlag !== 0)
-        if (compressionFlag !== 0) {
-          hasCompressedText = true;
-          pushField({
-            key: `PNG:iTXt:${safeKey}`,
-            category: cls.sensitive ? cls.category : "identifier-sensitive",
-            sensitive: true,
-            value: `Compressed iTXt chunk (${chunkLen} bytes, not inflated)`,
-            container: "png-itxt",
-          });
-        } else if (chunkLen > MAX_PNG_TEXT_CHUNK_BYTES) {
-          pushField({
-            key: `PNG:iTXt:${safeKey}`,
-            category: cls.category,
-            sensitive: true,
-            value: `Uncompressed iTXt chunk (${chunkLen} bytes, exceeds 4096 B inspection bound)`,
-            container: "png-itxt",
-          });
+          if (tolerantAncillary) {
+            recordMalformedAncillary(type, chunkLen);
+          } else {
+            return err("MALFORMED_CARRIER", "INVALID_ITXT_CHUNK", "PNG iTXt chunk header is malformed.", pos);
+          }
         } else {
-          const langStart = nul1 + 3;
-          const nul2 = findByte(bytes, 0, langStart, dataEnd);
-          if (nul2 === -1) {
-            return err(
-              "MALFORMED_CARRIER",
-              "INVALID_ITXT_CHUNK",
-              "PNG iTXt chunk is missing language tag terminator.",
-              pos,
-            );
+          const rawKey = decodeLatin1(bytes, dataStart, nul1);
+          const safeKey = sanitizeMetadataPreview(rawKey, 79) || "unknown";
+          const compressionFlag = bytes[nul1 + 1]!;
+          const cls = classifyPngTextKey(safeKey);
+
+          // CRITICAL ANTI-BOMB INVARIANT: NEVER inflate compressed iTXt (compressionFlag !== 0)
+          if (compressionFlag !== 0) {
+            hasCompressedText = true;
+            pushField({
+              key: `PNG:iTXt:${safeKey}`,
+              category: cls.sensitive ? cls.category : "identifier-sensitive",
+              sensitive: true,
+              value: `Compressed iTXt chunk (${chunkLen} bytes, not inflated)`,
+              container: "png-itxt",
+            });
+          } else if (chunkLen > MAX_PNG_TEXT_CHUNK_BYTES) {
+            pushField({
+              key: `PNG:iTXt:${safeKey}`,
+              category: cls.category,
+              sensitive: true,
+              value: `Uncompressed iTXt chunk (${chunkLen} bytes, exceeds 4096 B inspection bound)`,
+              container: "png-itxt",
+            });
+          } else {
+            const langStart = nul1 + 3;
+            const nul2 = findByte(bytes, 0, langStart, dataEnd);
+            if (nul2 === -1) {
+              if (tolerantAncillary) {
+                recordMalformedAncillary(type, chunkLen);
+              } else {
+                return err(
+                  "MALFORMED_CARRIER",
+                  "INVALID_ITXT_CHUNK",
+                  "PNG iTXt chunk is missing language tag terminator.",
+                  pos,
+                );
+              }
+            } else {
+              const nul3 = findByte(bytes, 0, nul2 + 1, dataEnd);
+              if (nul3 === -1) {
+                if (tolerantAncillary) {
+                  recordMalformedAncillary(type, chunkLen);
+                } else {
+                  return err(
+                    "MALFORMED_CARRIER",
+                    "INVALID_ITXT_CHUNK",
+                    "PNG iTXt chunk is missing translated keyword terminator.",
+                    pos,
+                  );
+                }
+              } else {
+                const textBytes = bytes.subarray(nul3 + 1, dataEnd);
+                const decoded = decodeUtf8Strict(textBytes);
+                if (decoded === null) {
+                  if (tolerantAncillary) {
+                    recordMalformedAncillary(type, chunkLen);
+                  } else {
+                    return err(
+                      "MALFORMED_CARRIER",
+                      "INVALID_ITXT_UTF8",
+                      "PNG iTXt chunk contains invalid UTF-8 bytes.",
+                      nul3 + 1,
+                    );
+                  }
+                } else {
+                  pushField({
+                    key: `PNG:iTXt:${safeKey}`,
+                    category: cls.category,
+                    sensitive: cls.sensitive,
+                    value: sanitizeMetadataPreview(decoded),
+                    rawValue: decoded,
+                    container: "png-itxt",
+                  });
+                }
+              }
+            }
           }
-          const nul3 = findByte(bytes, 0, nul2 + 1, dataEnd);
-          if (nul3 === -1) {
-            return err(
-              "MALFORMED_CARRIER",
-              "INVALID_ITXT_CHUNK",
-              "PNG iTXt chunk is missing translated keyword terminator.",
-              pos,
-            );
-          }
-          const textBytes = bytes.subarray(nul3 + 1, dataEnd);
-          const decoded = decodeUtf8Strict(textBytes);
-          if (decoded === null) {
-            return err(
-              "MALFORMED_CARRIER",
-              "INVALID_ITXT_UTF8",
-              "PNG iTXt chunk contains invalid UTF-8 bytes.",
-              nul3 + 1,
-            );
-          }
-          pushField({
-            key: `PNG:iTXt:${safeKey}`,
-            category: cls.category,
-            sensitive: cls.sensitive,
-            value: sanitizeMetadataPreview(decoded),
-            rawValue: decoded,
-            container: "png-itxt",
-          });
         }
       } else if (type === "zTXt") {
         // CRITICAL ANTI-BOMB INVARIANT: NEVER inflate zTXt
         const keySearchEnd = Math.min(dataEnd, dataStart + 80);
         const nulPos = findByte(bytes, 0, dataStart, keySearchEnd);
         if (nulPos <= dataStart || dataEnd - nulPos < 2) {
-          return err("MALFORMED_CARRIER", "INVALID_ZTXT_CHUNK", "PNG zTXt chunk header is malformed.", pos);
+          if (tolerantAncillary) {
+            recordMalformedAncillary(type, chunkLen);
+          } else {
+            return err("MALFORMED_CARRIER", "INVALID_ZTXT_CHUNK", "PNG zTXt chunk header is malformed.", pos);
+          }
+        } else {
+          const rawKey = decodeLatin1(bytes, dataStart, nulPos);
+          const safeKey = sanitizeMetadataPreview(rawKey, 79) || "unknown";
+          hasCompressedText = true;
+          pushField({
+            key: `PNG:zTXt:${safeKey}`,
+            category: "identifier-sensitive",
+            sensitive: true,
+            value: `Compressed zTXt chunk (${chunkLen} bytes, not inflated)`,
+            container: "png-ztxt",
+          });
         }
-        const rawKey = decodeLatin1(bytes, dataStart, nulPos);
-        const safeKey = sanitizeMetadataPreview(rawKey, 79) || "unknown";
-        hasCompressedText = true;
-        pushField({
-          key: `PNG:zTXt:${safeKey}`,
-          category: "identifier-sensitive",
-          sensitive: true,
-          value: `Compressed zTXt chunk (${chunkLen} bytes, not inflated)`,
-          container: "png-ztxt",
-        });
       } else if (type === "tIME") {
         if (chunkLen !== 7) {
-          return err("MALFORMED_CARRIER", "INVALID_TIME_CHUNK", "PNG tIME chunk must be 7 bytes.", pos);
+          if (tolerantAncillary) {
+            recordMalformedAncillary(type, chunkLen);
+          } else {
+            return err("MALFORMED_CARRIER", "INVALID_TIME_CHUNK", "PNG tIME chunk must be 7 bytes.", pos);
+          }
+        } else {
+          const year = (bytes[dataStart]! << 8) | bytes[dataStart + 1]!;
+          const month = String(bytes[dataStart + 2]!).padStart(2, "0");
+          const day = String(bytes[dataStart + 3]!).padStart(2, "0");
+          const hour = String(bytes[dataStart + 4]!).padStart(2, "0");
+          const min = String(bytes[dataStart + 5]!).padStart(2, "0");
+          const sec = String(bytes[dataStart + 6]!).padStart(2, "0");
+          pushField({
+            key: "PNG:tIME",
+            category: "descriptive",
+            sensitive: true,
+            value: `${year}-${month}-${day} ${hour}:${min}:${sec} UTC`,
+            container: "png-ancillary",
+          });
         }
-        const year = (bytes[dataStart]! << 8) | bytes[dataStart + 1]!;
-        const month = String(bytes[dataStart + 2]!).padStart(2, "0");
-        const day = String(bytes[dataStart + 3]!).padStart(2, "0");
-        const hour = String(bytes[dataStart + 4]!).padStart(2, "0");
-        const min = String(bytes[dataStart + 5]!).padStart(2, "0");
-        const sec = String(bytes[dataStart + 6]!).padStart(2, "0");
-        pushField({
-          key: "PNG:tIME",
-          category: "descriptive",
-          sensitive: true,
-          value: `${year}-${month}-${day} ${hour}:${min}:${sec} UTC`,
-          container: "png-ancillary",
-        });
       } else if (type === "iCCP") {
         // NEVER inflate compressed ICC profile
         pushField({
@@ -706,6 +817,15 @@ export function buildPngAncillaryChunks(
         "MALFORMED_PAYLOAD",
         "EXIF_BAD_BYTE_ORDER",
         "PNG eXIf chunk must contain raw TIFF bytes starting with 'II' or 'MM' (without 'Exif\\0\\0').",
+      );
+    }
+    const exifCheck = parseExifTiff(exifBytes);
+    if (!exifCheck.ok) {
+      return err(
+        exifCheck.error.code,
+        exifCheck.error.reason,
+        exifCheck.error.message,
+        exifCheck.error.offset,
       );
     }
     chunks.push({ type: "eXIf", data: exifBytes.slice() });

@@ -87,100 +87,109 @@ export function packArchive(
 
   let totalBytes = GEAR_HEADER_BYTES;
 
-  for (let i = 0; i < entries.length; i++) {
-    const entry = entries[i]!;
-    if (entry === null || typeof entry !== "object") {
-      return err("MALFORMED_PAYLOAD", "INVALID_ARCHIVE_ENTRY", "Archive entry is malformed.");
-    }
-    if (!isValidEnvelopeFilename(entry.filename, false)) {
-      return err(
-        "MALFORMED_PAYLOAD",
-        "INVALID_ARCHIVE_FILENAME",
-        "Archive contains an invalid or unsafe filename.",
-      );
-    }
-    const dedupKey = canonicalArchiveNameKey(entry.filename);
-    if (seenNames.has(dedupKey)) {
-      return err(
-        "MALFORMED_PAYLOAD",
-        "DUPLICATE_ARCHIVE_FILENAME",
-        "Archive contains duplicate filenames (case-insensitive NFC collision).",
-      );
-    }
-    seenNames.add(dedupKey);
+  try {
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i]!;
+      if (entry === null || typeof entry !== "object") {
+        return err("MALFORMED_PAYLOAD", "INVALID_ARCHIVE_ENTRY", "Archive entry is malformed.");
+      }
+      if (!isValidEnvelopeFilename(entry.filename, false)) {
+        return err(
+          "MALFORMED_PAYLOAD",
+          "INVALID_ARCHIVE_FILENAME",
+          "Archive contains an invalid or unsafe filename.",
+        );
+      }
+      const dedupKey = canonicalArchiveNameKey(entry.filename);
+      if (seenNames.has(dedupKey)) {
+        return err(
+          "MALFORMED_PAYLOAD",
+          "DUPLICATE_ARCHIVE_FILENAME",
+          "Archive contains duplicate filenames (case-insensitive NFC collision).",
+        );
+      }
+      seenNames.add(dedupKey);
 
-    if (!isValidMimeAscii(entry.mimeType)) {
-      return err(
-        "MALFORMED_PAYLOAD",
-        "INVALID_ARCHIVE_MIME",
-        "Archive entry contains an invalid MIME type.",
-      );
-    }
-    if (!isUint8Array(entry.bytes) || isSharedBuffer(entry.bytes)) {
-      return err(
-        "MALFORMED_PAYLOAD",
-        "INVALID_ARCHIVE_FILE_BYTES",
-        "Archive entry bytes must be a non-shared Uint8Array.",
-      );
+      if (!isValidMimeAscii(entry.mimeType)) {
+        return err(
+          "MALFORMED_PAYLOAD",
+          "INVALID_ARCHIVE_MIME",
+          "Archive entry contains an invalid MIME type.",
+        );
+      }
+      if (!isUint8Array(entry.bytes) || isSharedBuffer(entry.bytes)) {
+        return err(
+          "MALFORMED_PAYLOAD",
+          "INVALID_ARCHIVE_FILE_BYTES",
+          "Archive entry bytes must be a non-shared Uint8Array.",
+        );
+      }
+
+      const nameBytes = encodeUtf8Strict(entry.filename);
+      const mimeBytes = encodeUtf8Strict(entry.mimeType);
+      if (
+        nameBytes === null ||
+        nameBytes.byteLength < 1 ||
+        nameBytes.byteLength > MAX_FILENAME_UTF8_BYTES ||
+        mimeBytes === null ||
+        mimeBytes.byteLength > MAX_MIME_ASCII_BYTES
+      ) {
+        wipeBytes(nameBytes, mimeBytes);
+        return err(
+          "MALFORMED_PAYLOAD",
+          "INVALID_ARCHIVE_METADATA",
+          "Archive entry metadata failed encoding validation.",
+        );
+      }
+
+      const entryOverhead = 2 + nameBytes.byteLength + 2 + mimeBytes.byteLength + 8;
+      const nextTotal = totalBytes + entryOverhead + entry.bytes.byteLength;
+      if (nextTotal > maxArchiveBytes) {
+        wipeBytes(nameBytes, mimeBytes);
+        return err(
+          "RESOURCE_LIMIT",
+          "ARCHIVE_SIZE_LIMIT_EXCEEDED",
+          "Archive exceeds the maximum payload size ceiling.",
+        );
+      }
+      totalBytes = nextTotal;
+      prepared.push({ nameBytes, mimeBytes, data: entry.bytes });
     }
 
-    const nameBytes = encodeUtf8Strict(entry.filename);
-    const mimeBytes = encodeUtf8Strict(entry.mimeType);
-    if (
-      nameBytes === null ||
-      nameBytes.byteLength < 1 ||
-      nameBytes.byteLength > MAX_FILENAME_UTF8_BYTES ||
-      mimeBytes === null ||
-      mimeBytes.byteLength > MAX_MIME_ASCII_BYTES
-    ) {
-      return err(
-        "MALFORMED_PAYLOAD",
-        "INVALID_ARCHIVE_METADATA",
-        "Archive entry metadata failed encoding validation.",
-      );
+    const out = new Uint8Array(totalBytes);
+    out[0] = GEAR_MAGIC[0];
+    out[1] = GEAR_MAGIC[1];
+    out[2] = GEAR_MAGIC[2];
+    out[3] = GEAR_MAGIC[3];
+    out[4] = GEAR_VERSION;
+    writeU16BE(out, 5, prepared.length);
+
+    let pos = GEAR_HEADER_BYTES;
+    for (let i = 0; i < prepared.length; i++) {
+      const item = prepared[i]!;
+      writeU16BE(out, pos, item.nameBytes.byteLength);
+      pos += 2;
+      out.set(item.nameBytes, pos);
+      pos += item.nameBytes.byteLength;
+
+      writeU16BE(out, pos, item.mimeBytes.byteLength);
+      pos += 2;
+      out.set(item.mimeBytes, pos);
+      pos += item.mimeBytes.byteLength;
+
+      writeU64BE(out, pos, BigInt(item.data.byteLength));
+      pos += 8;
+      out.set(item.data, pos);
+      pos += item.data.byteLength;
     }
 
-    const entryOverhead = 2 + nameBytes.byteLength + 2 + mimeBytes.byteLength + 8;
-    const nextTotal = totalBytes + entryOverhead + entry.bytes.byteLength;
-    if (nextTotal > maxArchiveBytes) {
-      return err(
-        "RESOURCE_LIMIT",
-        "ARCHIVE_SIZE_LIMIT_EXCEEDED",
-        "Archive exceeds the maximum payload size ceiling.",
-      );
+    return ok(out);
+  } finally {
+    for (let i = 0; i < prepared.length; i++) {
+      const item = prepared[i]!;
+      wipeBytes(item.nameBytes, item.mimeBytes);
     }
-    totalBytes = nextTotal;
-    prepared.push({ nameBytes, mimeBytes, data: entry.bytes });
   }
-
-  const out = new Uint8Array(totalBytes);
-  out[0] = GEAR_MAGIC[0];
-  out[1] = GEAR_MAGIC[1];
-  out[2] = GEAR_MAGIC[2];
-  out[3] = GEAR_MAGIC[3];
-  out[4] = GEAR_VERSION;
-  writeU16BE(out, 5, prepared.length);
-
-  let pos = GEAR_HEADER_BYTES;
-  for (let i = 0; i < prepared.length; i++) {
-    const item = prepared[i]!;
-    writeU16BE(out, pos, item.nameBytes.byteLength);
-    pos += 2;
-    out.set(item.nameBytes, pos);
-    pos += item.nameBytes.byteLength;
-
-    writeU16BE(out, pos, item.mimeBytes.byteLength);
-    pos += 2;
-    out.set(item.mimeBytes, pos);
-    pos += item.mimeBytes.byteLength;
-
-    writeU64BE(out, pos, BigInt(item.data.byteLength));
-    pos += 8;
-    out.set(item.data, pos);
-    pos += item.data.byteLength;
-  }
-
-  return ok(out);
 }
 
 /**

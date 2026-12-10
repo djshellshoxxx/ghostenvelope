@@ -134,9 +134,15 @@ export function isNonZeroPolicyIdHex(value: unknown): value is string {
   return isValidPolicyIdHex(value) && value !== ZERO_POLICY_ID_HEX;
 }
 
-/** Check whether a value is a syntactically valid 64-char lowercase hex 32-byte DWK. */
+const ZERO_DEVICE_KEY_HEX = "0".repeat(64);
+
+/** Check whether a value is a syntactically valid non-zero 64-char lowercase hex 32-byte DWK. */
 export function isValidDeviceKeyHex(value: unknown): value is string {
-  return typeof value === "string" && DEVICE_KEY_HEX_RE.test(value);
+  return (
+    typeof value === "string" &&
+    DEVICE_KEY_HEX_RE.test(value) &&
+    value !== ZERO_DEVICE_KEY_HEX
+  );
 }
 
 /** Check whether a value is a safe opaque tab lease identifier. */
@@ -400,6 +406,13 @@ export function resolveExpirationPolicyConfig(
   }
 
   const expireOnSessionEnd = config.expireOnSessionEnd === true;
+  if (expireOnSessionEnd && config.isDeviceBound === false) {
+    return err(
+      "MALFORMED_ENVELOPE",
+      "INVALID_EXPIRATION_POLICY",
+      "expireOnSessionEnd cannot be combined with explicit isDeviceBound: false.",
+    );
+  }
   const isDeviceBound = config.isDeviceBound === true || expireOnSessionEnd;
 
   let policyFlags = 0;
@@ -786,7 +799,12 @@ export function parseStoredPolicyRecord(
     }
   }
 
-  if (typeof usedCount !== "number" || !Number.isSafeInteger(usedCount) || usedCount < 0) {
+  if (
+    typeof usedCount !== "number" ||
+    !Number.isSafeInteger(usedCount) ||
+    usedCount < 0 ||
+    usedCount > MAX_EXTRACTION_LIMIT
+  ) {
     return corruptedRecordError();
   }
   if (
@@ -806,7 +824,12 @@ export function parseStoredPolicyRecord(
     return corruptedRecordError();
   }
   if (typeof revoked !== "boolean") return corruptedRecordError();
-  if (typeof revSeq !== "number" || !Number.isSafeInteger(revSeq) || revSeq < 0) {
+  if (
+    typeof revSeq !== "number" ||
+    !Number.isSafeInteger(revSeq) ||
+    revSeq < 0 ||
+    revSeq >= Number.MAX_SAFE_INTEGER
+  ) {
     return corruptedRecordError();
   }
   if (!isValidLeaseTabId(leaseTabId)) return corruptedRecordError();

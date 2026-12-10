@@ -15,12 +15,24 @@ export interface ConfirmDialogOptions {
 }
 
 let dialogCounter = 0;
+const activeDialogDismissers = new Set<() => void>();
+
+/**
+ * Programmatically dismiss all open confirmation dialogs (resolving `false`),
+ * used by `AppSession.clearSession()` so stale modals never linger after wipe.
+ */
+export function dismissAllConfirmDialogs(): void {
+  for (const dismiss of [...activeDialogDismissers]) {
+    dismiss();
+  }
+}
 
 export function showConfirmDialog(options: ConfirmDialogOptions): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
     const seq = ++dialogCounter;
     const titleId = `ge-dialog-title-${seq}`;
     const descId = `ge-dialog-desc-${seq}`;
+    const detailsId = `ge-dialog-details-${seq}`;
     const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
     const titleEl = el("h3", { id: titleId }, options.title);
@@ -28,7 +40,7 @@ export function showConfirmDialog(options: ConfirmDialogOptions): Promise<boolea
 
     let detailsList: HTMLUListElement | null = null;
     if (options.details && options.details.length > 0) {
-      detailsList = el("ul", { class: "small muted" });
+      detailsList = el("ul", { id: detailsId, class: "small muted" });
       for (const item of options.details) {
         detailsList.appendChild(el("li", undefined, item));
       }
@@ -48,16 +60,19 @@ export function showConfirmDialog(options: ConfirmDialogOptions): Promise<boolea
       "dialog",
       {
         class: "ge-dialog",
+        "aria-modal": "true",
         "aria-labelledby": titleId,
-        "aria-describedby": descId,
+        "aria-describedby": detailsList ? `${descId} ${detailsId}` : descId,
       },
       body,
     );
 
     let settled = false;
+    const dismissFalse = (): void => cleanup(false);
     const cleanup = (accepted: boolean): void => {
       if (settled) return;
       settled = true;
+      activeDialogDismissers.delete(dismissFalse);
       if (dialog.open && typeof dialog.close === "function") {
         dialog.close();
       }
@@ -67,6 +82,7 @@ export function showConfirmDialog(options: ConfirmDialogOptions): Promise<boolea
       }
       resolve(accepted);
     };
+    activeDialogDismissers.add(dismissFalse);
 
     cancelBtn.addEventListener("click", () => cleanup(false));
     confirmBtn.addEventListener("click", () => cleanup(true));
@@ -80,6 +96,27 @@ export function showConfirmDialog(options: ConfirmDialogOptions): Promise<boolea
       if (event.key === "Escape") {
         event.preventDefault();
         cleanup(false);
+        return;
+      }
+      if (event.key === "Tab") {
+        const focusables = Array.from(
+          dialog.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        );
+        if (focusables.length === 0) return;
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        const active = document.activeElement;
+        if (event.shiftKey) {
+          if (active === first || !dialog.contains(active)) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (active === last || !dialog.contains(active)) {
+          event.preventDefault();
+          first.focus();
+        }
       }
     });
 

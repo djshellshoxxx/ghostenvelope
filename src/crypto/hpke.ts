@@ -194,8 +194,8 @@ export function deriveKeyPairX25519(ikm: Uint8Array): {
   readonly privateKey: Uint8Array;
   readonly publicKey: Uint8Array;
 } {
-  if (!isUint8Array(ikm) || ikm.byteLength < N_SK) {
-    throw new RangeError("DeriveKeyPair ikm must be a Uint8Array of at least 32 bytes.");
+  if (!isUint8Array(ikm) || isSharedBuffer(ikm) || ikm.byteLength < N_SK) {
+    throw new RangeError("DeriveKeyPair ikm must be a non-shared Uint8Array of at least 32 bytes.");
   }
   const dkpPrk = labeledExtract(KEM_SUITE_ID, EMPTY_BYTES, LABEL_DKP_PRK, ikm);
   try {

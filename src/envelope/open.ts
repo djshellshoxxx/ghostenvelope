@@ -181,6 +181,7 @@ export async function openEnvelope(
       // Constant-count scan over ALL HPKE slots without early exit.
       const slotAad = buildHpkeSlotAad(parsed.headerBase);
       const matchedFk = new Uint8Array(32);
+      fk = matchedFk;
       const dummyFk = new Uint8Array(32);
       let matchedFlag = 0;
 
@@ -219,11 +220,9 @@ export async function openEnvelope(
       }
 
       if (matchedFlag === 0) {
-        wipeBytes(matchedFk);
         return authFailed();
       }
 
-      fk = matchedFk;
       const subkeys = deriveEnvelopeSubkeys(fk, headerHash, parsed.aead);
       payloadKey = subkeys.payloadKey;
       noncePrefix = subkeys.noncePrefix;
@@ -250,7 +249,12 @@ export async function openEnvelope(
 
       const chunkNonce = buildChunkNonce(noncePrefix, chunkIdx, isFinal);
       const chunkAad = buildChunkAad(headerHash, chunkIdx, isFinal, ptLen);
-      const ptRes = await aeadDecrypt(parsed.aead, payloadKey, chunkNonce, ciphertext, chunkAad);
+      let ptRes;
+      try {
+        ptRes = await aeadDecrypt(parsed.aead, payloadKey, chunkNonce, ciphertext, chunkAad);
+      } finally {
+        wipeBytes(chunkNonce);
+      }
 
       if (!ptRes.ok || ptRes.value.byteLength !== ptLen) {
         if (ptRes.ok) wipeBytes(ptRes.value);

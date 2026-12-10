@@ -102,26 +102,37 @@ export function triggerLocalDownload(
  * Read a local File into a fresh Uint8Array, falling back to FileReader when
  * Blob.prototype.arrayBuffer() fails (e.g. strict/offline WebKit environments).
  */
-export async function readFileAsBytes(file: File): Promise<Uint8Array> {
+export async function readFileAsBytes(file: File, maxBytes?: number): Promise<Uint8Array> {
+  if (maxBytes !== undefined && Number.isSafeInteger(maxBytes) && file.size > maxBytes) {
+    throw new Error(`File size (${file.size} bytes) exceeds limit (${maxBytes} bytes).`);
+  }
+  let bytes: Uint8Array | undefined;
   if (typeof file.arrayBuffer === "function") {
     try {
-      return new Uint8Array(await file.arrayBuffer());
+      bytes = new Uint8Array(await file.arrayBuffer());
     } catch {
       // Fall through to FileReader fallback.
     }
   }
-  return new Promise<Uint8Array>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(reader.error ?? new Error("File read failed"));
-    reader.onload = () => {
-      if (reader.result instanceof ArrayBuffer) {
-        resolve(new Uint8Array(reader.result));
-      } else {
-        reject(new Error("Unexpected FileReader result"));
-      }
-    };
-    reader.readAsArrayBuffer(file);
-  });
+  if (!bytes) {
+    bytes = await new Promise<Uint8Array>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () => reject(reader.error ?? new Error("File read failed"));
+      reader.onload = () => {
+        if (reader.result instanceof ArrayBuffer) {
+          resolve(new Uint8Array(reader.result));
+        } else {
+          reject(new Error("Unexpected FileReader result"));
+        }
+      };
+      reader.readAsArrayBuffer(file);
+    });
+  }
+  if (maxBytes !== undefined && Number.isSafeInteger(maxBytes) && bytes.byteLength > maxBytes) {
+    wipeBytes(bytes);
+    throw new Error(`Read file bytes (${bytes.byteLength}) exceed limit (${maxBytes} bytes).`);
+  }
+  return bytes;
 }
 
 /**
@@ -137,8 +148,13 @@ export async function copyTextWithFallback(text: string): Promise<boolean> {
       // Fall through to offscreen textarea fallback.
     }
   }
+  const previousFocus =
+    typeof document !== "undefined" && document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null;
+  let area: HTMLTextAreaElement | null = null;
   try {
-    const area = el("textarea", {
+    area = el("textarea", {
       class: "sr-only",
       readonly: true,
       "aria-hidden": "true",
@@ -148,12 +164,19 @@ export async function copyTextWithFallback(text: string): Promise<boolean> {
     document.body.appendChild(area);
     area.focus();
     area.select();
-    const ok = typeof document.execCommand === "function" ? document.execCommand("copy") : false;
-    area.value = "";
-    document.body.removeChild(area);
-    return ok;
+    return typeof document.execCommand === "function" ? document.execCommand("copy") : false;
   } catch {
     return false;
+  } finally {
+    if (area) {
+      area.value = "";
+      if (area.parentNode) {
+        area.parentNode.removeChild(area);
+      }
+    }
+    if (previousFocus && previousFocus.isConnected) {
+      previousFocus.focus({ preventScroll: true });
+    }
   }
 }
 

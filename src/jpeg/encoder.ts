@@ -94,8 +94,12 @@ class BoundedByteWriter {
   overflowed = false;
 
   constructor(initialCapacity: number, maxBytes: number) {
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
+      throw new RangeError("BoundedByteWriter maxBytes must be a positive safe integer.");
+    }
     this.maxBytes = maxBytes;
-    const cap = Math.min(Math.max(1024, initialCapacity), maxBytes);
+    const initCap = Number.isFinite(initialCapacity) ? Math.trunc(initialCapacity) : 1024;
+    const cap = Math.min(Math.max(1024, initCap), maxBytes);
     this.buf = new Uint8Array(cap);
   }
 
@@ -106,7 +110,7 @@ class BoundedByteWriter {
       return false;
     }
     if (needed <= this.buf.length) return true;
-    let newCap = this.buf.length * 2;
+    let newCap = Math.max(1024, this.buf.length * 2);
     while (newCap < needed) newCap *= 2;
     if (newCap > this.maxBytes) newCap = this.maxBytes;
     const next = new Uint8Array(newCap);
@@ -422,9 +426,19 @@ export function encodeDctToBaselineJpeg(
     );
   }
 
+  if (
+    options?.maxFileBytes !== undefined &&
+    (!Number.isSafeInteger(options.maxFileBytes) || options.maxFileBytes < 1)
+  ) {
+    return err(
+      "RESOURCE_LIMIT",
+      "INVALID_LIMITS",
+      "JPEG maxFileBytes must be a positive safe integer.",
+    );
+  }
   const effectiveMaxFileBytes =
     options?.maxFileBytes !== undefined
-      ? Math.min(APP_JPEG_LIMITS.maxFileBytes, Math.max(1, Math.trunc(options.maxFileBytes)))
+      ? Math.min(APP_JPEG_LIMITS.maxFileBytes, options.maxFileBytes)
       : APP_JPEG_LIMITS.maxFileBytes;
 
   const restartInterval = options?.restartInterval ?? 0;
@@ -457,16 +471,25 @@ export function encodeDctToBaselineJpeg(
         "JPEG DPI must be a finite number in [1..65535].",
       );
     }
-    jfifUnits = 1;
-    jfifXDensity = Math.round(options.dpi);
-    jfifYDensity = Math.round(options.dpi);
-  } else if (parsedExif?.xResolution !== undefined || parsedExif?.yResolution !== undefined) {
+  }
+  if (parsedExif?.xResolution !== undefined || parsedExif?.yResolution !== undefined) {
     const xRes = parsedExif.xResolution ?? parsedExif.yResolution ?? 72;
     const yRes = parsedExif.yResolution ?? parsedExif.xResolution ?? 72;
     const unit = parsedExif.resolutionUnit ?? 2;
     jfifUnits = unit === 3 ? 2 : unit === 2 ? 1 : 0;
     jfifXDensity = Math.max(1, Math.min(65_535, Math.round(xRes)));
     jfifYDensity = Math.max(1, Math.min(65_535, Math.round(yRes)));
+  } else if (options?.dpi !== undefined) {
+    if (parsedExif?.resolutionUnit === 3) {
+      jfifUnits = 2;
+      const cmDensity = Math.max(1, Math.min(65_535, Math.round(options.dpi / 2.54)));
+      jfifXDensity = cmDensity;
+      jfifYDensity = cmDensity;
+    } else {
+      jfifUnits = 1;
+      jfifXDensity = Math.round(options.dpi);
+      jfifYDensity = Math.round(options.dpi);
+    }
   }
 
   // Validate components, sampling factors, and 8-bit quantization tables.

@@ -6,6 +6,7 @@
 
 import { wipeBytes } from "../shared/index.js";
 import { createLocalPolicyManager, type LocalPolicyManager } from "../policy-store/index.js";
+import { dismissAllConfirmDialogs } from "./components/index.js";
 
 export type ViewId = "create" | "open" | "verify" | "ghostpay" | "help" | "about";
 export type ThemeMode = "dark" | "light";
@@ -35,6 +36,7 @@ export class AppSession {
   private readonly listeners = new Set<() => void>();
   private readonly clearCallbacks = new Set<() => void>();
   private readonly viewUnsubscribers = new Set<() => void>();
+  private readonly disposeWindowListeners: (() => void) | null = null;
 
   constructor(policyManager?: LocalPolicyManager) {
     this.policyManager = policyManager ?? createLocalPolicyManager();
@@ -45,16 +47,32 @@ export class AppSession {
           wipeBytes(buf);
         }
       };
-      window.addEventListener("pagehide", () => {
+      const onPageHide = (): void => {
         this.clearSession();
-      });
-      window.addEventListener("pageshow", (ev) => {
+      };
+      const onPageShow = (ev: PageTransitionEvent): void => {
         if (ev.persisted) {
           this.clearSession();
         }
-      });
+      };
+      window.addEventListener("pagehide", onPageHide);
+      window.addEventListener("pageshow", onPageShow);
       window.addEventListener("beforeunload", wipeVolatile);
+      this.disposeWindowListeners = (): void => {
+        window.removeEventListener("pagehide", onPageHide);
+        window.removeEventListener("pageshow", onPageShow);
+        window.removeEventListener("beforeunload", wipeVolatile);
+      };
     }
+  }
+
+  public dispose(): void {
+    this.clearSession();
+    if (this.disposeWindowListeners) {
+      this.disposeWindowListeners();
+    }
+    this.listeners.clear();
+    this.clearCallbacks.clear();
   }
 
   public getState(): Readonly<SessionState> {
@@ -172,6 +190,8 @@ export class AppSession {
    * persistent device-bound keys (use explicit Policy Manager wipe for those).
    */
   public clearSession(): void {
+    dismissAllConfirmDialogs();
+
     for (const timer of this.downloadTimers.values()) {
       clearTimeout(timer);
     }

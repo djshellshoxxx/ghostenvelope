@@ -768,10 +768,66 @@ interface ValidatedAncillaryChunk {
   readonly data: Uint8Array;
 }
 
-const FORBIDDEN_ANCILLARY_INJECT_CHUNKS = new Set<string>(["acTL", "fcTL", "fdAT", "tRNS"]);
+const ALLOWED_ANCILLARY_INJECT_CHUNKS = new Set<string>(["sRGB", "gAMA", "pHYs", "eXIf", "tEXt", "iTXt"]);
+const SINGLETON_ANCILLARY_CHUNKS = new Set<string>(["sRGB", "gAMA", "pHYs", "eXIf"]);
 
 function isAsciiLetterByte(code: number): boolean {
   return (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
+}
+
+function validateInjectedAncillaryPayload(type: string, data: Uint8Array): Result<void> {
+  if (type === "sRGB") {
+    if (data.length !== 1 || data[0]! > 3) {
+      return err("MALFORMED_CARRIER", "INVALID_ANCILLARY_CHUNK", "PNG sRGB chunk must be 1 byte (0..3)");
+    }
+    return ok(undefined);
+  }
+  if (type === "gAMA") {
+    if (data.length !== 4) {
+      return err("MALFORMED_CARRIER", "INVALID_ANCILLARY_CHUNK", "PNG gAMA chunk must be 4 bytes");
+    }
+    const g = readU32BE(data, 0);
+    if (g < 1 || g > 0x7fffffff) {
+      return err("MALFORMED_CARRIER", "INVALID_ANCILLARY_CHUNK", "PNG gAMA chunk value out of range");
+    }
+    return ok(undefined);
+  }
+  if (type === "pHYs") {
+    if (data.length !== 9 || (data[8] !== 0 && data[8] !== 1)) {
+      return err("MALFORMED_CARRIER", "INVALID_ANCILLARY_CHUNK", "PNG pHYs chunk must be 9 bytes with unit 0 or 1");
+    }
+    return ok(undefined);
+  }
+  if (type === "eXIf") {
+    if (data.length < 8 || data.length > 65_536) {
+      return err("MALFORMED_CARRIER", "INVALID_ANCILLARY_CHUNK", "PNG eXIf chunk length is out of bounds");
+    }
+    const isII = data[0] === 0x49 && data[1] === 0x49 && data[2] === 0x2a && data[3] === 0x00;
+    const isMM = data[0] === 0x4d && data[1] === 0x4d && data[2] === 0x00 && data[3] === 0x2a;
+    if (!isII && !isMM) {
+      return err("MALFORMED_CARRIER", "INVALID_ANCILLARY_CHUNK", "PNG eXIf chunk must contain raw TIFF header");
+    }
+    return ok(undefined);
+  }
+  if (type === "tEXt") {
+    const nul = data.indexOf(0);
+    if (nul < 1 || nul > 79) {
+      return err("MALFORMED_CARRIER", "INVALID_ANCILLARY_CHUNK", "PNG tEXt chunk keyword is malformed");
+    }
+    return ok(undefined);
+  }
+  if (type === "iTXt") {
+    const nul = data.indexOf(0);
+    if (nul < 1 || nul > 79 || nul + 2 >= data.length || data[nul + 1] !== 0) {
+      return err(
+        "MALFORMED_CARRIER",
+        "COMPRESSED_ITXT_FORBIDDEN",
+        "PNG iTXt ancillary injection only permits valid uncompressed UTF-8 iTXt chunks",
+      );
+    }
+    return ok(undefined);
+  }
+  return ok(undefined);
 }
 
 function validateEncodeOptions(options?: PngEncodeOptions): Result<{
@@ -815,6 +871,7 @@ function validateEncodeOptions(options?: PngEncodeOptions): Result<{
   }
 
   const validated: ValidatedAncillaryChunk[] = [];
+  const seenSingletons = new Set<string>();
   let ancillaryTotalBytes = 0;
 
   for (const chunk of options.ancillaryChunks) {
@@ -844,13 +901,23 @@ function validateEncodeOptions(options?: PngEncodeOptions): Result<{
       (t0 & 0x20) === 0 ||
       (t2 & 0x20) !== 0 ||
       CRITICAL_CHUNKS.has(chunk.type) ||
-      FORBIDDEN_ANCILLARY_INJECT_CHUNKS.has(chunk.type)
+      !ALLOWED_ANCILLARY_INJECT_CHUNKS.has(chunk.type)
     ) {
       return err(
         "MALFORMED_CARRIER",
         "INVALID_CHUNK_TYPE",
         "chunk type is not a valid injectable PNG ancillary chunk",
       );
+    }
+    if (SINGLETON_ANCILLARY_CHUNKS.has(chunk.type)) {
+      if (seenSingletons.has(chunk.type)) {
+        return err(
+          "MALFORMED_CARRIER",
+          "DUPLICATE_ANCILLARY_CHUNK",
+          "duplicate singleton ancillary PNG chunk is not permitted",
+        );
+      }
+      seenSingletons.add(chunk.type);
     }
     if (!isUint8Array(chunk.data)) {
       return err(
@@ -878,6 +945,8 @@ function validateEncodeOptions(options?: PngEncodeOptions): Result<{
         "ancillary chunk bytes exceed PNG file size limit",
       );
     }
+    const payloadCheck = validateInjectedAncillaryPayload(chunk.type, data);
+    if (!payloadCheck.ok) return payloadCheck;
     ancillaryTotalBytes += 12 + data.length;
     validated.push({ t0, t1, t2, t3, data });
   }

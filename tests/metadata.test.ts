@@ -729,7 +729,7 @@ describe("Metadata Inspector, Scrubber & Anti-Fabrication Guards (src/metadata/i
     { key: "EXIF:XResolution", category: "dimensions", sensitive: false, value: "300", rawValue: "300", container: "exif" },
     { key: "EXIF:PixelXDimension", category: "dimensions", sensitive: false, value: "4800", rawValue: "4800", container: "exif" },
     { key: "EXIF:PixelYDimension", category: "dimensions", sensitive: false, value: "3200", rawValue: "3200", container: "exif" },
-    { key: "EXIF:DateTime", category: "descriptive", sensitive: false, value: "2026:01:02 03:04:05", rawValue: "2026:01:02 03:04:05", container: "exif" },
+    { key: "EXIF:DateTime", category: "descriptive", sensitive: true, value: "2026:01:02 03:04:05", rawValue: "2026:01:02 03:04:05", container: "exif" },
     { key: "EXIF:GPSInfo", category: "location-sensitive", sensitive: true, value: "GPS IFD present (5 tags)", container: "exif" },
     { key: "EXIF:MakerNote", category: "identifier-sensitive", sensitive: true, value: "Binary MakerNote (512 bytes)", container: "exif" },
     { key: "EXIF:BodySerialNumber", category: "identifier-sensitive", sensitive: true, value: "SN-123456", rawValue: "SN-123456", container: "exif" },
@@ -832,8 +832,8 @@ describe("Metadata Inspector, Scrubber & Anti-Fabrication Guards (src/metadata/i
 
     expect(plan.value.warnings.length).toBeGreaterThanOrEqual(2);
     const diffByKey = new Map(plan.value.diff.map((d) => [d.key, d]));
-    // DateTime preserved in genuine-raw
-    expect(diffByKey.get("EXIF:DateTime")?.status).toBe("preserved");
+    // DateTime is sensitive (capture timestamp) and stripped unless explicitly confirmed
+    expect(diffByKey.get("EXIF:DateTime")?.status).toBe("removed");
     // Explicitly confirmed text field Artist preserved
     expect(diffByKey.get("EXIF:Artist")?.status).toBe("preserved");
     // Unconfirmed serial/MakerNote stripped, AND binary GPSInfo still never re-emitted
@@ -845,6 +845,28 @@ describe("Metadata Inspector, Scrubber & Anti-Fabrication Guards (src/metadata/i
     if (!reparsed.ok) return;
     expect(reparsed.value.hasGps).toBe(false);
     expect(reparsed.value.fields.some((f) => f.key === "EXIF:Artist" && f.value === "Alice Artist")).toBe(true);
+    expect(reparsed.value.fields.some((f) => f.key === "EXIF:DateTime")).toBe(false);
+
+    // Explicit DateTime confirmation preserves EXIF:DateTime in genuine-raw
+    const confirmedDatePlan = planMetadataExport(mixedSourceFields, {
+      mode: "preserve-genuine-raw",
+      targetFormat: "jpeg",
+      outputWidth: 1920,
+      outputHeight: 1280,
+      allowConfirmedSensitiveKeys: ["EXIF:Artist", "EXIF:DateTime"],
+    });
+    expect(confirmedDatePlan.ok).toBe(true);
+    if (!confirmedDatePlan.ok) return;
+    const confirmedDiff = new Map(confirmedDatePlan.value.diff.map((d) => [d.key, d]));
+    expect(confirmedDiff.get("EXIF:DateTime")?.status).toBe("preserved");
+    const reparsedWithDate = parseExifTiff(confirmedDatePlan.value.exifTiffBytes!);
+    expect(reparsedWithDate.ok).toBe(true);
+    if (!reparsedWithDate.ok) return;
+    expect(
+      reparsedWithDate.value.fields.some(
+        (f) => f.key === "EXIF:DateTime" && f.value === "2026:01:02 03:04:05",
+      ),
+    ).toBe(true);
   });
 
   it("marks EXIF and text metadata unsupported-by-format when exporting to BMP while preserving DIB density", () => {
@@ -958,7 +980,7 @@ describe("Metadata Inspector, Scrubber & Anti-Fabrication Guards (src/metadata/i
     const chunkTypes = (gimpPlan.value.pngAncillaryChunks ?? []).map((c) => c.type);
     expect(chunkTypes).toEqual(["sRGB", "gAMA", "pHYs", "tEXt", "iTXt", "tEXt"]);
     expect(gimpPlan.value.diff.some((d) => d.key === "PNG:tEXt:Software" && d.status === "synthetic-preset")).toBe(true);
-    expect(gimpPlan.value.diff.some((d) => d.key === "PNG:tEXt:Description" && d.status === "user-supplied")).toBe(true);
+    expect(gimpPlan.value.diff.some((d) => d.key === "PNG:iTXt:Description" && d.status === "user-supplied")).toBe(true);
     expect(gimpPlan.value.diff.some((d) => d.key === "EXIF:GPSInfo" && d.status === "removed")).toBe(true);
 
     // 2. Social profile triggers recompression fragility warning

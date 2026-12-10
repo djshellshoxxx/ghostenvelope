@@ -4,7 +4,7 @@
  * Zero DOM, network, or browser storage dependencies.
  */
 
-import { ARGON2_BOUNDS, encodeUtf8Strict } from "../shared/index.js";
+import { ARGON2_BOUNDS, encodeUtf8Strict, wipeBytes } from "../shared/index.js";
 
 const MAX_GET_RANDOM_VALUES_BYTES = 65_536;
 
@@ -176,11 +176,13 @@ export function estimatePasswordStrength(password: string): PasswordStrengthEsti
   }
 
   const encoded = encodeUtf8Strict(password);
+  const isValidUtf8 = encoded !== null;
   const utf8ByteLength = encoded ? encoded.byteLength : password.length * 3;
+  wipeBytes(encoded);
   const codePoints = Array.from(password);
   const codePointCount = codePoints.length;
   const meetsCreateMinimum =
-    encoded !== null &&
+    isValidUtf8 &&
     codePointCount >= ARGON2_BOUNDS.MIN_CREATE_PASSWORD_CODE_POINTS &&
     utf8ByteLength <= ARGON2_BOUNDS.MAX_PASSWORD_UTF8_BYTES;
 

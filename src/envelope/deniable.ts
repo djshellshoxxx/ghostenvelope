@@ -17,11 +17,11 @@ import {
   ARGON2_PRESETS,
   DEFAULT_CHUNK_SIZE_EXP,
   DEFAULT_MAX_PAYLOAD_BYTES,
-  EXPIRATION_DURATION_PRESETS_MS,
   GENV_MAGIC,
   GENV_V2_HEADER_BASE_BYTES,
   GENV_V2_HPKE_SLOT_BYTES,
   GENV_V2_LARGE_BUCKET_STEP_BYTES,
+  GENV_V2_MAX_ENVELOPE_BYTES,
   GENV_V2_MAX_HPKE_SLOTS_PER_COMPARTMENT,
   GENV_V2_MAX_SLOT_CAPACITY_BYTES,
   GENV_V2_MIN_INNER_HEADER_BYTES,
@@ -32,6 +32,7 @@ import {
   INNER_HEADER_V2_VERSION,
   KEY_COMMIT_BYTES,
   MAX_CHUNK_SIZE_EXP,
+  MAX_ENVELOPE_OVERHEAD_BYTES,
   MAX_EXPIRY_TIMESTAMP_MS,
   MAX_EXTRACTION_LIMIT,
   MIN_CHUNK_SIZE_EXP,
@@ -41,7 +42,7 @@ import {
   type AeadSuite,
   type Argon2Params,
   type Argon2Preset,
-  type ExpirationDurationPreset,
+  type GhostEnvelopeErrorCode,
   type PayloadKind,
   type Result,
   ok,
@@ -49,6 +50,7 @@ import {
   authFailed,
   isUint8Array,
   isSharedBuffer,
+  isPayloadKind,
   decodeUtf8Strict,
   encodeUtf8Strict,
   isValidEnvelopeFilename,
@@ -61,7 +63,7 @@ import {
   aeadNonceLength,
   constantTimeEqual,
   deriveArgon2id,
-  generateKeyPair,
+  generateRandomX25519PublicKey,
   hkdfSha256,
   hpkeOpenBase,
   hpkeSealBase,
@@ -73,12 +75,15 @@ import {
   validateArgon2Params,
   validatePasswordBytes,
 } from "../crypto/index.js";
-import type {
-  AuthenticatedEnvelopePolicy,
-  EnvelopePolicyHooks,
-  ExpirationPolicyConfig,
-  OpenedPolicySummary,
-} from "../policy/types.js";
+import {
+  evaluateEffectiveClock,
+  isTimestampExpired,
+  resolveExpirationPolicyConfig,
+  type AuthenticatedEnvelopePolicy,
+  type EnvelopePolicyHooks,
+  type ExpirationPolicyConfig,
+  type OpenedPolicySummary,
+} from "../policy/index.js";
 import { type ArchiveFileEntry, packArchive, unpackArchive } from "./archive.js";
 import {
   type EnvelopeOptions,
@@ -138,8 +143,6 @@ export const V2_CHUNK_AAD_DOMAIN = utf8Encoder.encode("GENV2-CHK\0");
 const SLOT_SECRET_PLAINTEXT_BYTES = 48; // stageKey (32 B) || deviceKeyId (16 B)
 const MAX_FILENAME_UTF8_BYTES = 255;
 const MAX_MIME_ASCII_BYTES = 127;
-const MIN_CUSTOM_DURATION_MS = 60_000; // 1 minute
-const MAX_CUSTOM_DURATION_MS = 3_650 * 86_400_000; // 3650 days
 const RANDOM_FILL_CHUNK_BYTES = 65_536;
 
 export interface DeniableCompartmentRequest {
@@ -240,12 +243,10 @@ function csprngShuffleInPlace<T>(items: T[]): void {
 
 /**
  * Generate a genuine random Curve25519 public key (`x25519.getPublicKey(randomBytes(32))`)
- * for dummy HPKE slots, immediately wiping the discarded ephemeral private key.
+ * for dummy HPKE slots without Bech32m key serialization, wiping the ephemeral scalar.
  */
 function generateDummyX25519Enc(): Uint8Array {
-  const kp = generateKeyPair();
-  wipeBytes(kp.privateKey);
-  return kp.publicKey;
+  return generateRandomX25519PublicKey();
 }
 
 /**
@@ -441,10 +442,10 @@ export function encodeInnerHeaderV2(params: {
   readonly payloadLength: number;
   readonly paddingLength: number;
 }): Result<Uint8Array> {
-  const kindId = PAYLOAD_KIND_ID[params.kind];
-  if (kindId === undefined) {
+  if (!isPayloadKind(params.kind)) {
     return err("UNSUPPORTED_VERSION", "UNSUPPORTED_PAYLOAD_KIND", "Unsupported envelope payload kind.");
   }
+  const kindId = PAYLOAD_KIND_ID[params.kind];
   if (!Number.isInteger(params.policyFlags) || params.policyFlags < 0 || params.policyFlags > 0xff) {
     return err("MALFORMED_ENVELOPE", "INVALID_POLICY_FLAGS", "Invalid policyFlags value.");
   }
@@ -515,50 +516,54 @@ export function encodeInnerHeaderV2(params: {
   }
   const nameBytes = encodeUtf8Strict(params.filename);
   const mimeBytes = encodeUtf8Strict(params.mimeType);
-  if (
-    nameBytes === null ||
-    nameBytes.byteLength > MAX_FILENAME_UTF8_BYTES ||
-    mimeBytes === null ||
-    mimeBytes.byteLength > MAX_MIME_ASCII_BYTES
-  ) {
-    return err("MALFORMED_PAYLOAD", "INVALID_INNER_METADATA", "Envelope inner metadata failed encoding validation.");
-  }
-  if (!Number.isSafeInteger(params.payloadLength) || params.payloadLength < 0) {
-    return err("MALFORMED_PAYLOAD", "INVALID_PAYLOAD_LENGTH", "Payload length must be a non-negative integer.");
-  }
-  if (
-    !Number.isInteger(params.paddingLength) ||
-    params.paddingLength < 0 ||
-    params.paddingLength > GENV_V2_MAX_SLOT_CAPACITY_BYTES - GENV_V2_MIN_INNER_HEADER_BYTES
-  ) {
-    return err("MALFORMED_ENVELOPE", "INVALID_PADDING_LENGTH", "Padding length is out of bounds.");
-  }
+  try {
+    if (
+      nameBytes === null ||
+      nameBytes.byteLength > MAX_FILENAME_UTF8_BYTES ||
+      mimeBytes === null ||
+      mimeBytes.byteLength > MAX_MIME_ASCII_BYTES
+    ) {
+      return err("MALFORMED_PAYLOAD", "INVALID_INNER_METADATA", "Envelope inner metadata failed encoding validation.");
+    }
+    if (!Number.isSafeInteger(params.payloadLength) || params.payloadLength < 0) {
+      return err("MALFORMED_PAYLOAD", "INVALID_PAYLOAD_LENGTH", "Payload length must be a non-negative integer.");
+    }
+    if (
+      !Number.isInteger(params.paddingLength) ||
+      params.paddingLength < 0 ||
+      params.paddingLength > GENV_V2_MAX_SLOT_CAPACITY_BYTES - GENV_V2_MIN_INNER_HEADER_BYTES
+    ) {
+      return err("MALFORMED_ENVELOPE", "INVALID_PADDING_LENGTH", "Padding length is out of bounds.");
+    }
 
-  const totalLen = GENV_V2_MIN_INNER_HEADER_BYTES + nameBytes.byteLength + mimeBytes.byteLength;
-  const out = new Uint8Array(totalLen);
-  let pos = 0;
-  out[pos++] = INNER_HEADER_V2_VERSION;
-  out[pos++] = kindId;
-  out[pos++] = params.policyFlags;
-  out.set(params.policyId, pos);
-  pos += 16;
-  writeU64BE(out, pos, BigInt(params.expiresAtMs));
-  pos += 8;
-  writeU32BE(out, pos, params.maxExtractions);
-  pos += 4;
-  writeU16BE(out, pos, nameBytes.byteLength);
-  pos += 2;
-  out.set(nameBytes, pos);
-  pos += nameBytes.byteLength;
-  writeU16BE(out, pos, mimeBytes.byteLength);
-  pos += 2;
-  out.set(mimeBytes, pos);
-  pos += mimeBytes.byteLength;
-  writeU64BE(out, pos, BigInt(params.payloadLength));
-  pos += 8;
-  writeU32BE(out, pos, params.paddingLength);
+    const totalLen = GENV_V2_MIN_INNER_HEADER_BYTES + nameBytes.byteLength + mimeBytes.byteLength;
+    const out = new Uint8Array(totalLen);
+    let pos = 0;
+    out[pos++] = INNER_HEADER_V2_VERSION;
+    out[pos++] = kindId;
+    out[pos++] = params.policyFlags;
+    out.set(params.policyId, pos);
+    pos += 16;
+    writeU64BE(out, pos, BigInt(params.expiresAtMs));
+    pos += 8;
+    writeU32BE(out, pos, params.maxExtractions);
+    pos += 4;
+    writeU16BE(out, pos, nameBytes.byteLength);
+    pos += 2;
+    out.set(nameBytes, pos);
+    pos += nameBytes.byteLength;
+    writeU16BE(out, pos, mimeBytes.byteLength);
+    pos += 2;
+    out.set(mimeBytes, pos);
+    pos += mimeBytes.byteLength;
+    writeU64BE(out, pos, BigInt(params.payloadLength));
+    pos += 8;
+    writeU32BE(out, pos, params.paddingLength);
 
-  return ok(out);
+    return ok(out);
+  } finally {
+    wipeBytes(nameBytes, mimeBytes);
+  }
 }
 
 /**
@@ -571,6 +576,24 @@ export function parseInnerStreamV2(
   slotDeviceKeyId16: Uint8Array,
   maxPayloadBytes: number,
 ): Result<ParsedInnerStreamV2> {
+  if (!isUint8Array(decryptedStream) || isSharedBuffer(decryptedStream)) {
+    return err(
+      "UNSUPPORTED_FORMAT",
+      "INVALID_INPUT_BUFFER",
+      "Decrypted inner stream must be a non-shared Uint8Array.",
+    );
+  }
+  if (
+    !isUint8Array(slotDeviceKeyId16) ||
+    isSharedBuffer(slotDeviceKeyId16) ||
+    slotDeviceKeyId16.byteLength !== 16
+  ) {
+    return err(
+      "MALFORMED_ENVELOPE",
+      "INVALID_DEVICE_KEY_ID",
+      "Slot deviceKeyId must be 16 non-shared bytes.",
+    );
+  }
   const end = decryptedStream.byteLength;
   if (end < GENV_V2_MIN_INNER_HEADER_BYTES) {
     return err("MALFORMED_ENVELOPE", "TRUNCATED_INNER_HEADER", "Decrypted inner header v2 is truncated.");
@@ -787,122 +810,9 @@ function resolveCompartmentPolicy(
   nowMs: number,
   avoidPolicyId?: Uint8Array,
 ): Result<ResolvedPolicy> {
-  if (config !== undefined && (config === null || typeof config !== "object")) {
-    return err("MALFORMED_PAYLOAD", "INVALID_POLICY_CONFIG", "Expiration policy configuration must be an object.");
-  }
-
-  const rawExpiresAt = config?.expiresAtMs;
-  const rawPreset = config?.durationPreset;
-  const rawCustom = config?.customDurationMs;
-  const rawMaxExt = config?.maxExtractions;
-  const rawDeviceBound = config?.isDeviceBound;
-  const rawSessionOnly = config?.expireOnSessionEnd;
-
-  if (rawDeviceBound !== undefined && typeof rawDeviceBound !== "boolean") {
-    return err("MALFORMED_PAYLOAD", "INVALID_POLICY_CONFIG", "isDeviceBound must be a boolean.");
-  }
-  if (rawSessionOnly !== undefined && typeof rawSessionOnly !== "boolean") {
-    return err("MALFORMED_PAYLOAD", "INVALID_POLICY_CONFIG", "expireOnSessionEnd must be a boolean.");
-  }
-  if (rawSessionOnly === true && rawDeviceBound === false) {
-    return err(
-      "MALFORMED_PAYLOAD",
-      "SESSION_ONLY_REQUIRES_DEVICE_BOUND",
-      "expireOnSessionEnd requires isDeviceBound to be enabled.",
-    );
-  }
-
-  const hasExplicitTimestamp = rawExpiresAt !== undefined && rawExpiresAt !== 0;
-  const timeSpecCount =
-    (hasExplicitTimestamp ? 1 : 0) +
-    (rawPreset !== undefined ? 1 : 0) +
-    (rawCustom !== undefined ? 1 : 0);
-  if (timeSpecCount > 1) {
-    return err(
-      "MALFORMED_PAYLOAD",
-      "CONFLICTING_EXPIRATION_CONFIG",
-      "Specify at most one of expiresAtMs, durationPreset, or customDurationMs.",
-    );
-  }
-
-  let expiresAtMs = 0;
-  if (rawExpiresAt !== undefined) {
-    if (
-      typeof rawExpiresAt !== "number" ||
-      !Number.isSafeInteger(rawExpiresAt) ||
-      rawExpiresAt < 0 ||
-      rawExpiresAt > MAX_EXPIRY_TIMESTAMP_MS
-    ) {
-      return err("MALFORMED_PAYLOAD", "INVALID_EXPIRES_AT_MS", "expiresAtMs must be a valid UTC timestamp.");
-    }
-    if (rawExpiresAt > 0) {
-      if (rawExpiresAt <= nowMs) {
-        return err(
-          "MALFORMED_PAYLOAD",
-          "EXPIRATION_IN_THE_PAST",
-          "UTC expiration timestamp must be strictly in the future.",
-        );
-      }
-      expiresAtMs = rawExpiresAt;
-    }
-  } else if (rawPreset !== undefined) {
-    if (
-      typeof rawPreset !== "string" ||
-      !Object.prototype.hasOwnProperty.call(EXPIRATION_DURATION_PRESETS_MS, rawPreset)
-    ) {
-      return err("MALFORMED_PAYLOAD", "INVALID_DURATION_PRESET", "Unknown expiration duration preset.");
-    }
-    const delta = EXPIRATION_DURATION_PRESETS_MS[rawPreset as ExpirationDurationPreset];
-    const target = nowMs + delta;
-    if (!Number.isSafeInteger(target) || target > MAX_EXPIRY_TIMESTAMP_MS) {
-      return err("MALFORMED_PAYLOAD", "INVALID_EXPIRES_AT_MS", "Computed expiration timestamp exceeds valid Date range.");
-    }
-    expiresAtMs = target;
-  } else if (rawCustom !== undefined) {
-    if (
-      typeof rawCustom !== "number" ||
-      !Number.isSafeInteger(rawCustom) ||
-      rawCustom < MIN_CUSTOM_DURATION_MS ||
-      rawCustom > MAX_CUSTOM_DURATION_MS
-    ) {
-      return err(
-        "MALFORMED_PAYLOAD",
-        "INVALID_CUSTOM_DURATION",
-        "Custom expiration duration must be between 1 minute and 3650 days.",
-      );
-    }
-    const target = nowMs + rawCustom;
-    if (!Number.isSafeInteger(target) || target > MAX_EXPIRY_TIMESTAMP_MS) {
-      return err("MALFORMED_PAYLOAD", "INVALID_EXPIRES_AT_MS", "Computed expiration timestamp exceeds valid Date range.");
-    }
-    expiresAtMs = target;
-  }
-
-  let maxExtractions = 0;
-  if (rawMaxExt !== undefined) {
-    if (
-      typeof rawMaxExt !== "number" ||
-      !Number.isInteger(rawMaxExt) ||
-      rawMaxExt < 0 ||
-      rawMaxExt > MAX_EXTRACTION_LIMIT
-    ) {
-      return err(
-        "MALFORMED_PAYLOAD",
-        "INVALID_MAX_EXTRACTIONS",
-        "maxExtractions must be an integer between 0 and 1,000,000.",
-      );
-    }
-    maxExtractions = rawMaxExt;
-  }
-
-  const expireOnSessionEnd = rawSessionOnly === true;
-  const isDeviceBound = expireOnSessionEnd || rawDeviceBound === true;
-
-  let policyFlags = 0;
-  if (expiresAtMs > 0) policyFlags |= POLICY_FLAGS.HAS_EXPIRES_AT_MS;
-  if (maxExtractions > 0) policyFlags |= POLICY_FLAGS.HAS_MAX_EXTRACTIONS;
-  if (isDeviceBound) policyFlags |= POLICY_FLAGS.IS_DEVICE_BOUND;
-  if (expireOnSessionEnd) policyFlags |= POLICY_FLAGS.EXPIRE_ON_SESSION_END;
+  const policyRes = resolveExpirationPolicyConfig(config, nowMs);
+  if (!policyRes.ok) return policyRes;
+  const resolved = policyRes.value;
 
   let policyId = randomNonZeroBytes(16);
   while (avoidPolicyId !== undefined && constantTimeEqual(policyId, avoidPolicyId)) {
@@ -910,26 +820,26 @@ function resolveCompartmentPolicy(
     policyId = randomNonZeroBytes(16);
   }
   const policyIdHex = bytesToHex(policyId);
-  const deviceKeyId = isDeviceBound ? new Uint8Array(policyId) : new Uint8Array(16);
-  const localDwk = isDeviceBound ? randomNonZeroBytes(32) : undefined;
+  const deviceKeyId = resolved.isDeviceBound ? new Uint8Array(policyId) : new Uint8Array(16);
+  const localDwk = resolved.isDeviceBound ? randomNonZeroBytes(32) : undefined;
 
   const authenticated: AuthenticatedEnvelopePolicy = {
-    policyFlags,
+    policyFlags: resolved.policyFlags,
     policyIdHex,
-    expiresAtMs,
-    maxExtractions,
-    isDeviceBound,
-    expireOnSessionEnd,
+    expiresAtMs: resolved.expiresAtMs,
+    maxExtractions: resolved.maxExtractions,
+    isDeviceBound: resolved.isDeviceBound,
+    expireOnSessionEnd: resolved.expireOnSessionEnd,
   };
 
   return ok({
-    policyFlags,
+    policyFlags: resolved.policyFlags,
     policyId,
     policyIdHex,
-    expiresAtMs,
-    maxExtractions,
-    isDeviceBound,
-    expireOnSessionEnd,
+    expiresAtMs: resolved.expiresAtMs,
+    maxExtractions: resolved.maxExtractions,
+    isDeviceBound: resolved.isDeviceBound,
+    expireOnSessionEnd: resolved.expireOnSessionEnd,
     deviceKeyId,
     localDwk,
     authenticated,
@@ -959,7 +869,7 @@ function prepareCompartment(
   if (comp === null || typeof comp !== "object") {
     return err("MALFORMED_ENVELOPE", "INVALID_COMPARTMENT_REQUEST", "Compartment request must be an object.");
   }
-  if (PAYLOAD_KIND_ID[comp.kind] === undefined) {
+  if (!isPayloadKind(comp.kind)) {
     return err("UNSUPPORTED_VERSION", "UNSUPPORTED_PAYLOAD_KIND", "Unsupported payload kind.");
   }
 
@@ -1258,6 +1168,17 @@ export async function sealDeniableEnvelope(
     const chunkCount = Math.ceil(slotCapacityBytes / chunkSizeBytes);
     const compartmentWireBytes = slotCapacityBytes + chunkCount * AEAD_TAG_BYTES;
     const totalOutBytes = pubEnd + 2 * KEY_COMMIT_BYTES + 2 * compartmentWireBytes;
+    const maxV2EnvelopeBytes = Math.min(
+      GENV_V2_MAX_ENVELOPE_BYTES,
+      maxPayloadBytes * 2 + MAX_ENVELOPE_OVERHEAD_BYTES,
+    );
+    if (totalOutBytes > maxV2EnvelopeBytes) {
+      return err(
+        "RESOURCE_LIMIT",
+        "ENVELOPE_FILE_SIZE_EXCEEDED",
+        "Envelope exceeds the maximum allowed GENV v2 file size ceiling.",
+      );
+    }
 
     // 50/50 CSPRNG compartment order flip.
     const primarySlot = (randomBytes(1)[0]! & 1) as 0 | 1;
@@ -1494,7 +1415,12 @@ export async function sealDeniableEnvelope(
             const chunkNonce = buildV2ChunkNonce(noncePrefix, c, chunkIdx, isFinal);
             const chunkAad = buildV2ChunkAad(headerHash, c, chunkIdx, isFinal, ptLen);
 
-            const ctRes = await aeadEncrypt(aead, payloadKey, chunkNonce, chunkPlaintext, chunkAad);
+            let ctRes;
+            try {
+              ctRes = await aeadEncrypt(aead, payloadKey, chunkNonce, chunkPlaintext, chunkAad);
+            } finally {
+              wipeBytes(chunkNonce);
+            }
             if (!ctRes.ok) return ctRes;
 
             out.set(ctRes.value, outPos);
@@ -1550,7 +1476,14 @@ export async function sealDeniableEnvelope(
       wipeBytes(stageKeys[0], stageKeys[1]);
     }
   } finally {
-    wipeBytes(primaryPrep.passwordUtf8, decoyPrep?.passwordUtf8);
+    wipeBytes(
+      primaryPrep.passwordUtf8,
+      primaryPrep.policy.policyId,
+      primaryPrep.policy.deviceKeyId,
+      decoyPrep?.passwordUtf8,
+      decoyPrep?.policy.policyId,
+      decoyPrep?.policy.deviceKeyId,
+    );
     if (primaryPrep.ownsPayloadBuffer) wipeBytes(primaryPrep.payloadBytes);
     if (decoyPrep?.ownsPayloadBuffer) wipeBytes(decoyPrep.payloadBytes);
     if (!sealSucceeded) {
@@ -1613,6 +1546,18 @@ export async function openDeniableEnvelope(
     return err("INVALID_KEY", "UNSUPPORTED_CREDENTIAL_TYPE", "Unsupported unlock credential type.");
   }
 
+  if (
+    policyHooks !== undefined &&
+    (policyHooks === null || typeof policyHooks !== "object")
+  ) {
+    return err("STORAGE_UNAVAILABLE", "POLICY_HOOK_FAILED", "Policy hooks must be an object.");
+  }
+  if (
+    options?.policyHooks !== undefined &&
+    (options.policyHooks === null || typeof options.policyHooks !== "object")
+  ) {
+    return err("STORAGE_UNAVAILABLE", "POLICY_HOOK_FAILED", "Policy hooks must be an object.");
+  }
   const hooks = policyHooks ?? options?.policyHooks;
 
   let matchedSecret48: Uint8Array | undefined;
@@ -1678,24 +1623,29 @@ export async function openDeniableEnvelope(
             wipeBytes(slotKek);
           }
         }
+
+        const match0 = unwrappedSecrets[0] !== undefined;
+        const match1 = unwrappedSecrets[1] !== undefined;
+        if (match0 === match1) {
+          // Either 0 matches OR ambiguous 2 matches -> fail closed uniformly.
+          return authFailed();
+        }
+        if (match0) {
+          matchedCompartment = 0;
+          matchedSecret48 = unwrappedSecrets[0];
+        } else {
+          matchedCompartment = 1;
+          matchedSecret48 = unwrappedSecrets[1];
+        }
       } finally {
         wipeBytes(outerKek, passwordUtf8);
         passwordUtf8 = undefined;
-      }
-
-      const match0 = unwrappedSecrets[0] !== undefined;
-      const match1 = unwrappedSecrets[1] !== undefined;
-      if (match0 === match1) {
-        // Either 0 matches OR ambiguous 2 matches -> fail closed uniformly.
-        wipeBytes(unwrappedSecrets[0], unwrappedSecrets[1]);
-        return authFailed();
-      }
-      if (match0) {
-        matchedCompartment = 0;
-        matchedSecret48 = unwrappedSecrets[0];
-      } else {
-        matchedCompartment = 1;
-        matchedSecret48 = unwrappedSecrets[1];
+        if (matchedSecret48 !== unwrappedSecrets[0]) {
+          wipeBytes(unwrappedSecrets[0]);
+        }
+        if (matchedSecret48 !== unwrappedSecrets[1]) {
+          wipeBytes(unwrappedSecrets[1]);
+        }
       }
     } else {
       const H = parsed.hpkeSlotsPerCompartment;
@@ -1707,48 +1657,56 @@ export async function openDeniableEnvelope(
       const compSecrets: [Uint8Array | undefined, Uint8Array | undefined] = [undefined, undefined];
       const compConflicts: [boolean, boolean] = [false, false];
 
-      for (let cNum = 0; cNum < 2; cNum++) {
-        const c = cNum as 0 | 1;
-        const comp = parsed.compartments[c];
-        const hpkeInfo = V2_HPKE_INFO[c];
-        const hpkeAad = buildV2HpkeWrapAad(parsed.headerBase, parsed.sharedArgon2, c);
+      try {
+        for (let cNum = 0; cNum < 2; cNum++) {
+          const c = cNum as 0 | 1;
+          const comp = parsed.compartments[c];
+          const hpkeInfo = V2_HPKE_INFO[c];
+          const hpkeAad = buildV2HpkeWrapAad(parsed.headerBase, parsed.sharedArgon2, c);
 
-        for (let j = 0; j < H; j++) {
-          const slot = comp.hpkeSlots[j]!;
-          const decRes = hpkeOpenBase(
-            slot.enc,
-            cred.privateKey,
-            hpkeInfo,
-            hpkeAad,
-            slot.wrappedSlotSecret,
-          );
-          if (decRes.ok && decRes.value.byteLength === SLOT_SECRET_PLAINTEXT_BYTES) {
-            if (compSecrets[c] === undefined) {
-              compSecrets[c] = decRes.value;
-            } else {
-              if (!constantTimeEqual(compSecrets[c]!, decRes.value)) {
-                compConflicts[c] = true;
+          for (let j = 0; j < H; j++) {
+            const slot = comp.hpkeSlots[j]!;
+            const decRes = hpkeOpenBase(
+              slot.enc,
+              cred.privateKey,
+              hpkeInfo,
+              hpkeAad,
+              slot.wrappedSlotSecret,
+            );
+            if (decRes.ok && decRes.value.byteLength === SLOT_SECRET_PLAINTEXT_BYTES) {
+              if (compSecrets[c] === undefined) {
+                compSecrets[c] = decRes.value;
+              } else {
+                if (!constantTimeEqual(compSecrets[c]!, decRes.value)) {
+                  compConflicts[c] = true;
+                }
+                wipeBytes(decRes.value);
               }
+            } else if (decRes.ok) {
               wipeBytes(decRes.value);
             }
-          } else if (decRes.ok) {
-            wipeBytes(decRes.value);
           }
         }
-      }
 
-      const match0 = compSecrets[0] !== undefined;
-      const match1 = compSecrets[1] !== undefined;
-      if (compConflicts[0] || compConflicts[1] || match0 === match1) {
-        wipeBytes(compSecrets[0], compSecrets[1]);
-        return authFailed();
-      }
-      if (match0) {
-        matchedCompartment = 0;
-        matchedSecret48 = compSecrets[0];
-      } else {
-        matchedCompartment = 1;
-        matchedSecret48 = compSecrets[1];
+        const match0 = compSecrets[0] !== undefined;
+        const match1 = compSecrets[1] !== undefined;
+        if (compConflicts[0] || compConflicts[1] || match0 === match1) {
+          return authFailed();
+        }
+        if (match0) {
+          matchedCompartment = 0;
+          matchedSecret48 = compSecrets[0];
+        } else {
+          matchedCompartment = 1;
+          matchedSecret48 = compSecrets[1];
+        }
+      } finally {
+        if (matchedSecret48 !== compSecrets[0]) {
+          wipeBytes(compSecrets[0]);
+        }
+        if (matchedSecret48 !== compSecrets[1]) {
+          wipeBytes(compSecrets[1]);
+        }
       }
     }
 
@@ -1764,14 +1722,14 @@ export async function openDeniableEnvelope(
     if (!isDeviceBound) {
       fk = new Uint8Array(stageKey);
     } else {
-      if (!hooks?.resolveDeviceKey) {
+      if (typeof hooks?.resolveDeviceKey !== "function") {
         return err(
           "ENVELOPE_EXPIRED",
           "DEVICE_KEY_MISSING_OR_DELETED",
           "This device-bound envelope cannot be unlocked because its local device key is missing or deleted.",
         );
       }
-      let lookup;
+      let lookup: unknown;
       try {
         lookup = await hooks.resolveDeviceKey(bytesToHex(deviceKeyId));
       } catch {
@@ -1781,17 +1739,48 @@ export async function openDeniableEnvelope(
           "Local device-key storage lookup failed.",
         );
       }
-      if (!lookup.ok) {
-        return err(lookup.code, lookup.reason, lookup.message);
+      if (lookup === null || typeof lookup !== "object") {
+        return err(
+          "STORAGE_UNAVAILABLE",
+          "POLICY_RECORD_CORRUPTED",
+          "Local device key record is invalid or corrupted.",
+        );
       }
-      if (isUint8Array(lookup.deviceKey) && !isSharedBuffer(lookup.deviceKey)) {
-        resolvedDeviceKey = lookup.deviceKey;
+      const typedLookup = lookup as {
+        readonly ok?: unknown;
+        readonly code?: unknown;
+        readonly reason?: unknown;
+        readonly message?: unknown;
+        readonly deviceKey?: unknown;
+      };
+      if (typedLookup.ok !== true) {
+        if (typedLookup.code === "STORAGE_UNAVAILABLE") {
+          return err(
+            "STORAGE_UNAVAILABLE",
+            typeof typedLookup.reason === "string" && typedLookup.reason.length > 0
+              ? typedLookup.reason
+              : "POLICY_HOOK_FAILED",
+            typeof typedLookup.message === "string" && typedLookup.message.length > 0
+              ? typedLookup.message
+              : "Local device-key storage lookup failed.",
+          );
+        }
+        // Before CMT-4 keyCommit is verified, collapse pre-authentication expiry/missing-key
+        // statuses into a uniform missing-key reason (CRYPTOGRAPHIC_SPEC.md §4.2).
+        return err(
+          "ENVELOPE_EXPIRED",
+          "DEVICE_KEY_MISSING_OR_DELETED",
+          "This device-bound envelope cannot be unlocked because its local device key is missing or deleted.",
+        );
+      }
+      if (isUint8Array(typedLookup.deviceKey) && !isSharedBuffer(typedLookup.deviceKey)) {
+        resolvedDeviceKey = typedLookup.deviceKey;
       }
       if (
-        !isUint8Array(lookup.deviceKey) ||
-        isSharedBuffer(lookup.deviceKey) ||
-        lookup.deviceKey.byteLength !== 32 ||
-        isAllZeroConstantTime(lookup.deviceKey)
+        !isUint8Array(typedLookup.deviceKey) ||
+        isSharedBuffer(typedLookup.deviceKey) ||
+        typedLookup.deviceKey.byteLength !== 32 ||
+        isAllZeroConstantTime(typedLookup.deviceKey)
       ) {
         return err(
           "STORAGE_UNAVAILABLE",
@@ -1799,7 +1788,7 @@ export async function openDeniableEnvelope(
           "Local device key record is invalid or corrupted.",
         );
       }
-      fk = deriveV2DeviceBoundFk(stageKey, lookup.deviceKey, headerHash, matchedCompartment);
+      fk = deriveV2DeviceBoundFk(stageKey, typedLookup.deviceKey, headerHash, matchedCompartment);
     }
 
     // Mandatory CMT-4 keyCommit[c] constant-time check for BOTH portable AND device-bound compartments.
@@ -1834,7 +1823,12 @@ export async function openDeniableEnvelope(
 
       const chunkNonce = buildV2ChunkNonce(noncePrefix, matchedCompartment, chunkIdx, isFinal);
       const chunkAad = buildV2ChunkAad(headerHash, matchedCompartment, chunkIdx, isFinal, ptLen);
-      const ptRes = await aeadDecrypt(parsed.aead, payloadKey, chunkNonce, ciphertext, chunkAad);
+      let ptRes;
+      try {
+        ptRes = await aeadDecrypt(parsed.aead, payloadKey, chunkNonce, ciphertext, chunkAad);
+      } finally {
+        wipeBytes(chunkNonce);
+      }
       if (!ptRes.ok || ptRes.value.byteLength !== ptLen) {
         if (ptRes.ok) wipeBytes(ptRes.value);
         return authFailed();
@@ -1863,8 +1857,15 @@ export async function openDeniableEnvelope(
 
     // Enforce expiration & extraction-count policy BEFORE returning plaintext!
     let policySummary: OpenedPolicySummary;
-    if (hooks?.claimPolicy) {
-      let claimRes;
+    if (hooks?.claimPolicy !== undefined) {
+      if (typeof hooks.claimPolicy !== "function") {
+        return err(
+          "STORAGE_UNAVAILABLE",
+          "POLICY_HOOK_FAILED",
+          "Local expiration policy claim hook is invalid.",
+        );
+      }
+      let claimRes: unknown;
       try {
         claimRes = await hooks.claimPolicy(inner.policy);
       } catch {
@@ -1874,14 +1875,66 @@ export async function openDeniableEnvelope(
           "Local expiration policy claim failed.",
         );
       }
-      if (!claimRes.ok) {
-        return err(claimRes.code, claimRes.reason, claimRes.message);
+      if (claimRes === null || typeof claimRes !== "object") {
+        return err(
+          "STORAGE_UNAVAILABLE",
+          "POLICY_HOOK_FAILED",
+          "Local expiration policy claim failed.",
+        );
       }
-      policySummary = claimRes.summary;
+      const typedClaim = claimRes as {
+        readonly ok?: unknown;
+        readonly code?: unknown;
+        readonly reason?: unknown;
+        readonly message?: unknown;
+        readonly summary?: unknown;
+      };
+      if (typedClaim.ok !== true) {
+        const validCodes: ReadonlySet<string> = new Set([
+          "ENVELOPE_EXPIRED",
+          "STORAGE_UNAVAILABLE",
+          "MALFORMED_ENVELOPE",
+          "INVALID_KEY",
+        ]);
+        const safeCode: GhostEnvelopeErrorCode =
+          typeof typedClaim.code === "string" && validCodes.has(typedClaim.code)
+            ? (typedClaim.code as GhostEnvelopeErrorCode)
+            : "STORAGE_UNAVAILABLE";
+        const safeReason =
+          typeof typedClaim.reason === "string" && typedClaim.reason.length > 0
+            ? typedClaim.reason
+            : "POLICY_HOOK_FAILED";
+        const safeMsg =
+          typeof typedClaim.message === "string" && typedClaim.message.length > 0
+            ? typedClaim.message
+            : "Local expiration policy denied access.";
+        return err(safeCode, safeReason, safeMsg);
+      }
+      if (typedClaim.summary === null || typeof typedClaim.summary !== "object") {
+        return err(
+          "STORAGE_UNAVAILABLE",
+          "POLICY_HOOK_FAILED",
+          "Local expiration policy claim returned an invalid summary.",
+        );
+      }
+      policySummary = typedClaim.summary as OpenedPolicySummary;
     } else {
       if (inner.policy.expiresAtMs > 0) {
-        const now = hooks?.nowMs ? hooks.nowMs() : Date.now();
-        if (typeof now !== "number" || !Number.isFinite(now) || now >= inner.policy.expiresAtMs) {
+        let rawNow: number;
+        try {
+          rawNow = typeof hooks?.nowMs === "function" ? hooks.nowMs() : Date.now();
+        } catch {
+          return err(
+            "STORAGE_UNAVAILABLE",
+            "POLICY_HOOK_FAILED",
+            "Local policy clock lookup failed.",
+          );
+        }
+        const clockRes = evaluateEffectiveClock(rawNow, 0);
+        if (!clockRes.ok) {
+          return clockRes;
+        }
+        if (isTimestampExpired(inner.policy.expiresAtMs, clockRes.value.effectiveNowMs)) {
           return err(
             "ENVELOPE_EXPIRED",
             "TIMESTAMP_EXPIRED",

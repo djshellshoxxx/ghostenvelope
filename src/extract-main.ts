@@ -39,7 +39,6 @@ function renderCompactPolicyPanel(session: AppSession): HTMLElement {
   const listWrap = el("div", { class: "stack" });
   const feedbackArea = el("div", {
     class: "stack",
-    role: "status",
     "aria-live": "polite",
   });
 
@@ -125,6 +124,7 @@ function renderCompactPolicyPanel(session: AppSession): HTMLElement {
         "Revoke",
       );
       revokeBtn.addEventListener("click", () => {
+        const gen = session.getState().sessionGeneration;
         void showConfirmDialog({
           title: "Revoke Local Policy?",
           message: "Mark this opaque policy ID revoked in this browser profile?",
@@ -137,7 +137,7 @@ function renderCompactPolicyPanel(session: AppSession): HTMLElement {
           confirmLabel: "Revoke Locally",
           danger: true,
         }).then((confirmed) => {
-          if (!confirmed) return;
+          if (!confirmed || session.getState().sessionGeneration !== gen) return;
           clearChildren(feedbackArea);
           const res = session.policyManager.revokePolicy(item.policyIdHex);
           if (!res.ok) {
@@ -166,6 +166,7 @@ function renderCompactPolicyPanel(session: AppSession): HTMLElement {
           "Delete Key",
         );
         deleteKeyBtn.addEventListener("click", () => {
+          const gen = session.getState().sessionGeneration;
           void showConfirmDialog({
             title: "Delete Retained Local Device Key?",
             message: "Permanently delete the local 32-byte device wrapping key for this policy ID?",
@@ -176,7 +177,7 @@ function renderCompactPolicyPanel(session: AppSession): HTMLElement {
             confirmLabel: "Delete Key",
             danger: true,
           }).then((confirmed) => {
-            if (!confirmed) return;
+            if (!confirmed || session.getState().sessionGeneration !== gen) return;
             clearChildren(feedbackArea);
             const res = session.policyManager.deleteDeviceKey(item.policyIdHex);
             if (!res.ok) {
@@ -218,6 +219,7 @@ function renderCompactPolicyPanel(session: AppSession): HTMLElement {
   };
 
   wipeAllBtn.addEventListener("click", () => {
+    const gen = session.getState().sessionGeneration;
     void showConfirmDialog({
       title: "Wipe All Local Policy & Keys?",
       message: "Delete ALL GhostEnvelope local extraction counters, revocation tombstones, and retained device keys in this browser profile?",
@@ -229,7 +231,7 @@ function renderCompactPolicyPanel(session: AppSession): HTMLElement {
       confirmLabel: "Wipe All Local Policy & Keys",
       danger: true,
     }).then((confirmed) => {
-      if (!confirmed) return;
+      if (!confirmed || session.getState().sessionGeneration !== gen) return;
       clearChildren(feedbackArea);
       session.policyManager.clearVolatileSession();
       const res = session.policyManager.wipeAllPersistentPolicies();
@@ -307,10 +309,11 @@ export function mountExtractorApp(): void {
   const statusRegion = el("div", { class: "sr-only", role: "status", "aria-live": "polite" });
   const mainEl = el("main", { id: "main-content", class: "main-content", tabindex: "-1" });
 
-  const themeBtn = el("button", { type: "button", class: "btn" }, "Light theme");
+  const themeBtn = el("button", { type: "button", class: "btn", "aria-pressed": "false" }, "Light theme");
   themeBtn.addEventListener("click", () => {
     session.toggleTheme();
     const t = session.getState().theme;
+    themeBtn.setAttribute("aria-pressed", t === "light" ? "true" : "false");
     themeBtn.textContent = t === "dark" ? "Light theme" : "Dark theme";
     statusRegion.textContent = `Switched to ${t} theme.`;
   });

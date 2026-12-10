@@ -1,3 +1,4 @@
+import { isUint8Array, wipeBytes } from "../shared/index.js";
 import {
   isSharedPngInput, pngDecodeFailure, resolvePngDecodeOptions,
   type PngDecodeOptions, type PngDecodeReason, type PngDecodeResult,
@@ -66,7 +67,7 @@ export async function validatePngDecodeInWorker(
   const started = performance.now();
   if (options.signal?.aborted) return pngDecodeFailure("DECODE_CANCELLED");
   // These preflight cases return before examining contents or allocating.
-  if (!(input instanceof Uint8Array) || input.byteLength > limits.maxFileBytes) {
+  if (!isUint8Array(input) || input.byteLength > limits.maxFileBytes) {
     const preflight = validatePngPreflight(input, limits);
     return preflight.ok ? pngDecodeFailure("DECODE_FAILED") : preflight;
   }
@@ -79,27 +80,34 @@ export async function validatePngDecodeInWorker(
   return new Promise<PngDecodeResult>((resolve) => {
     let worker: Worker | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let snapshot: Uint8Array<ArrayBuffer> | undefined;
     let settled = false;
     const finish = (result: PngDecodeResult): void => {
       if (settled) return;
       settled = true;
       if (timer !== undefined) clearTimeout(timer);
-      options.signal?.removeEventListener("abort", onAbort);
+      try { options.signal?.removeEventListener("abort", onAbort); } catch { /* Ignore */ }
       if (worker) {
         worker.onmessage = null;
         worker.onerror = null;
         worker.onmessageerror = null;
         try { worker.terminate(); } catch { /* Still release the local job. */ }
       }
+      wipeBytes(snapshot);
+      snapshot = undefined;
       active = false;
       resolve(result);
     };
     const onAbort = (): void => finish(pngDecodeFailure("DECODE_CANCELLED"));
     const expired = (): boolean => performance.now() - started >= maxDurationMs;
-    options.signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      options.signal?.addEventListener("abort", onAbort, { once: true });
+    } catch {
+      finish(pngDecodeFailure("DECODE_FAILED"));
+      return;
+    }
     if (options.signal?.aborted) { onAbort(); return; }
 
-    let snapshot: Uint8Array<ArrayBuffer>;
     try {
       // new Uint8Array also copies Node Buffer views; Buffer.slice() aliases.
       snapshot = new Uint8Array(input);
@@ -122,7 +130,9 @@ export async function validatePngDecodeInWorker(
       finish(boundedReply(event.data, limits, fileBytes));
     };
     worker.onerror = (event): void => {
-      event.preventDefault();
+      if (event && typeof event.preventDefault === "function") {
+        try { event.preventDefault(); } catch { /* Ignore */ }
+      }
       finish(pngDecodeFailure("DECODE_FAILED"));
     };
     worker.onmessageerror = (): void => finish(pngDecodeFailure("DECODE_FAILED"));

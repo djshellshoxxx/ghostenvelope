@@ -136,7 +136,7 @@ export function validateArgon2Params(params: Argon2Params): Result<Argon2Params>
     return err(
       "MALFORMED_ENVELOPE",
       "INVALID_ARGON2_PARALLELISM",
-      "Argon2id parallelism must be 1 in v1.",
+      "Argon2id parallelism must be 1.",
     );
   }
   if (memoryKiB > ARGON2_BOUNDS.MAX_MEMORY_KIB) {

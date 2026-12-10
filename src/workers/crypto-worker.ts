@@ -142,8 +142,13 @@ function handleRpcReplyMessage(
 ): void {
   const jobId = typeof msg.jobId === "string" ? msg.jobId : "";
   if (msg.kind === "cancel") {
-    if (jobId.length > 0) {
-      getScopeCancelledJobs(scope).add(jobId);
+    if (jobId.length > 0 && jobId.length <= 128) {
+      const set = getScopeCancelledJobs(scope);
+      if (set.size >= 64) {
+        const oldest = set.values().next().value;
+        if (oldest !== undefined) set.delete(oldest);
+      }
+      set.add(jobId);
       clearPendingRpcsForJob(scope, jobId, true);
     }
     return;
@@ -172,6 +177,14 @@ function isSafeNonNegInt(v: unknown): v is number {
   return typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 }
 
+function isAllZero32Bytes(bytes: Uint8Array): boolean {
+  let acc = 0;
+  for (let i = 0; i < bytes.byteLength; i++) {
+    acc |= bytes[i]!;
+  }
+  return acc === 0;
+}
+
 function sanitizeRpcDeviceKeyResult(
   raw: unknown,
   receivedRpcBuffers: Uint8Array[],
@@ -191,7 +204,12 @@ function sanitizeRpcDeviceKeyResult(
     readonly reason?: unknown;
   };
   if (r.ok === true) {
-    if (isUint8Array(r.deviceKey) && !isSharedBuffer(r.deviceKey) && r.deviceKey.byteLength === 32) {
+    if (
+      isUint8Array(r.deviceKey) &&
+      !isSharedBuffer(r.deviceKey) &&
+      r.deviceKey.byteLength === 32 &&
+      !isAllZero32Bytes(r.deviceKey)
+    ) {
       receivedRpcBuffers.push(r.deviceKey);
       return { ok: true, deviceKey: r.deviceKey };
     }
@@ -529,11 +547,19 @@ export async function handleCryptoWorkerMessage(
         const nowOverride =
           typeof data.nowMs === "number" && Number.isFinite(data.nowMs) ? data.nowMs : undefined;
 
-        if (typeof data.jobId === "string" && data.jobId.length > 0) {
+        if (typeof data.jobId === "string" && data.jobId.length > 0 && data.jobId.length <= 128) {
           const jobId = data.jobId;
           activeJobId = jobId;
           const rpcMap = getScopeRpcMap(scope);
           const cancelledJobs = getScopeCancelledJobs(scope);
+          if (cancelledJobs.has(jobId)) {
+            resultEvent = {
+              kind: "result",
+              op: "openEnvelope",
+              result: err("CANCELLED", "CANCELLED", "Operation cancelled."),
+            };
+            break;
+          }
 
           const awaitRpc = (
             expectedReplyKind: "lookup-device-key-reply" | "claim-policy-reply",

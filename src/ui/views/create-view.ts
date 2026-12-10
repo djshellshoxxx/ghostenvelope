@@ -3746,7 +3746,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
     const myPayloadGen = ++payloadReadGen;
     const myClearGen = clearGeneration;
     try {
-      const bytes = await readFileAsBytes(file);
+      const bytes = await readFileAsBytes(file, maxAllowed);
       if (myPayloadGen !== payloadReadGen || myClearGen !== clearGeneration || payloadMode !== "file") {
         wipeBytes(bytes);
         return;
@@ -3802,7 +3802,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
     const myDecoyGen = ++decoyReadGen;
     const myClearGen = clearGeneration;
     try {
-      const bytes = await readFileAsBytes(file);
+      const bytes = await readFileAsBytes(file, GENV_V2_MAX_SLOT_CAPACITY_BYTES);
       if (myDecoyGen !== decoyReadGen || myClearGen !== clearGeneration || !decoyEnabled || decoyPayloadMode !== "file") {
         wipeBytes(bytes);
         return;
@@ -3900,7 +3900,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
     const newlyLoaded: LoadedFile[] = [];
     try {
       for (const item of preparedMeta) {
-        const bytes = await readFileAsBytes(item.file);
+        const bytes = await readFileAsBytes(item.file, DEFAULT_MAX_PAYLOAD_BYTES);
         if (myPayloadGen !== payloadReadGen || myClearGen !== clearGeneration || payloadMode !== "archive") {
           wipeBytes(bytes);
           for (const loaded of newlyLoaded) wipeBytes(loaded.bytes);
@@ -3972,7 +3972,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
     try {
       let rawBytes: Uint8Array;
       try {
-        rawBytes = await readFileAsBytes(file);
+        rawBytes = await readFileAsBytes(file, MAX_ANY_CARRIER_FILE_BYTES);
       } catch {
         if (myCarrierGen !== carrierGen || myClearGen !== clearGeneration) return;
         carrierInspecting = false;
@@ -5367,6 +5367,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
     downloadBtn.addEventListener("click", () => {
       void (async () => {
         if (!verifiedOutput || verifiedOutput !== output) return;
+        const myClearGen = clearGeneration;
         const safeName = resolveDownloadName();
         const details: string[] = [
           `Filename: ${safeName}`,
@@ -5387,7 +5388,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
           cancelLabel: "Cancel",
         });
 
-        if (!confirmed || verifiedOutput !== output) return;
+        if (!confirmed || myClearGen !== clearGeneration || verifiedOutput !== output) return;
 
         const mime =
           output.kind === "carrier" ? formatToMime(output.format) : "application/octet-stream";

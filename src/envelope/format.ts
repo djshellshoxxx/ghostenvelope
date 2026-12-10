@@ -45,6 +45,7 @@ import {
   err,
   isUint8Array,
   isSharedBuffer,
+  isPayloadKind,
   decodeUtf8Strict,
   encodeUtf8Strict,
   isValidEnvelopeFilename,
@@ -385,49 +386,53 @@ export function encodeInnerHeader(params: {
   if (!isValidMimeAscii(params.mimeType)) {
     return err("MALFORMED_PAYLOAD", "INVALID_MIME_TYPE", "Envelope MIME type must be printable ASCII (<= 127 bytes).");
   }
-  const kindId = PAYLOAD_KIND_ID[params.kind];
-  if (kindId === undefined) {
+  if (!isPayloadKind(params.kind)) {
     return err("UNSUPPORTED_VERSION", "UNSUPPORTED_PAYLOAD_KIND", "Unsupported envelope payload kind.");
   }
+  const kindId = PAYLOAD_KIND_ID[params.kind];
   const nameBytes = encodeUtf8Strict(params.filename);
   const mimeBytes = encodeUtf8Strict(params.mimeType);
-  if (
-    nameBytes === null ||
-    nameBytes.byteLength > MAX_FILENAME_UTF8_BYTES ||
-    mimeBytes === null ||
-    mimeBytes.byteLength > MAX_MIME_ASCII_BYTES
-  ) {
-    return err("MALFORMED_PAYLOAD", "INVALID_INNER_METADATA", "Envelope inner metadata failed encoding validation.");
-  }
-  if (!Number.isInteger(params.payloadLength) || params.payloadLength < 0) {
-    return err("MALFORMED_PAYLOAD", "INVALID_PAYLOAD_LENGTH", "Payload length must be a non-negative integer.");
-  }
-  if (
-    !Number.isInteger(params.paddingLength) ||
-    params.paddingLength < 0 ||
-    params.paddingLength > MAX_PADDING_BYTES
-  ) {
-    return err("MALFORMED_ENVELOPE", "INVALID_PADDING_LENGTH", "Padding length is out of bounds.");
-  }
+  try {
+    if (
+      nameBytes === null ||
+      nameBytes.byteLength > MAX_FILENAME_UTF8_BYTES ||
+      mimeBytes === null ||
+      mimeBytes.byteLength > MAX_MIME_ASCII_BYTES
+    ) {
+      return err("MALFORMED_PAYLOAD", "INVALID_INNER_METADATA", "Envelope inner metadata failed encoding validation.");
+    }
+    if (!Number.isSafeInteger(params.payloadLength) || params.payloadLength < 0) {
+      return err("MALFORMED_PAYLOAD", "INVALID_PAYLOAD_LENGTH", "Payload length must be a non-negative integer.");
+    }
+    if (
+      !Number.isInteger(params.paddingLength) ||
+      params.paddingLength < 0 ||
+      params.paddingLength > MAX_PADDING_BYTES
+    ) {
+      return err("MALFORMED_ENVELOPE", "INVALID_PADDING_LENGTH", "Padding length is out of bounds.");
+    }
 
-  const totalLen = MIN_INNER_HEADER_BYTES + nameBytes.byteLength + mimeBytes.byteLength;
-  const out = new Uint8Array(totalLen);
-  let pos = 0;
-  out[pos++] = INNER_HEADER_VERSION;
-  out[pos++] = kindId;
-  writeU16BE(out, pos, nameBytes.byteLength);
-  pos += 2;
-  out.set(nameBytes, pos);
-  pos += nameBytes.byteLength;
-  writeU16BE(out, pos, mimeBytes.byteLength);
-  pos += 2;
-  out.set(mimeBytes, pos);
-  pos += mimeBytes.byteLength;
-  writeU64BE(out, pos, BigInt(params.payloadLength));
-  pos += 8;
-  writeU32BE(out, pos, params.paddingLength);
+    const totalLen = MIN_INNER_HEADER_BYTES + nameBytes.byteLength + mimeBytes.byteLength;
+    const out = new Uint8Array(totalLen);
+    let pos = 0;
+    out[pos++] = INNER_HEADER_VERSION;
+    out[pos++] = kindId;
+    writeU16BE(out, pos, nameBytes.byteLength);
+    pos += 2;
+    out.set(nameBytes, pos);
+    pos += nameBytes.byteLength;
+    writeU16BE(out, pos, mimeBytes.byteLength);
+    pos += 2;
+    out.set(mimeBytes, pos);
+    pos += mimeBytes.byteLength;
+    writeU64BE(out, pos, BigInt(params.payloadLength));
+    pos += 8;
+    writeU32BE(out, pos, params.paddingLength);
 
-  return ok(out);
+    return ok(out);
+  } finally {
+    wipeBytes(nameBytes, mimeBytes);
+  }
 }
 
 /**
@@ -472,13 +477,17 @@ export function parseOuterEnvelope(
     );
   }
 
-  if (end < GENV_HEADER_BASE_BYTES) {
+  if (end < 5) {
     return err("MALFORMED_ENVELOPE", "TRUNCATED_HEADER_BASE", "Envelope header base is truncated.", 0);
   }
 
   const version = bytes[4]!;
   if (version !== GENV_VERSION) {
     return err("UNSUPPORTED_VERSION", "UNSUPPORTED_ENVELOPE_VERSION", "Unsupported GhostEnvelope version.", 4);
+  }
+
+  if (end < GENV_HEADER_BASE_BYTES) {
+    return err("MALFORMED_ENVELOPE", "TRUNCATED_HEADER_BASE", "Envelope header base is truncated.", 0);
   }
 
   const aead = aeadIdToSuite(bytes[5]!);
@@ -1028,6 +1037,13 @@ export function parseInnerStream(
   outerPadded: boolean,
   maxPayloadBytes: number,
 ): Result<ParsedInnerStream> {
+  if (!isUint8Array(decryptedStream) || isSharedBuffer(decryptedStream)) {
+    return err(
+      "UNSUPPORTED_FORMAT",
+      "INVALID_INPUT_BUFFER",
+      "Decrypted inner stream must be a non-shared Uint8Array.",
+    );
+  }
   const end = decryptedStream.byteLength;
   if (end < MIN_INNER_HEADER_BYTES) {
     return err("MALFORMED_ENVELOPE", "TRUNCATED_INNER_HEADER", "Decrypted inner header is truncated.");

@@ -26,13 +26,18 @@ export const SLOT_TYPE = Object.freeze({
   RESERVED_PQ_XWING: 0x03,
 } as const);
 
-export const PAYLOAD_KIND_ID = Object.freeze({
-  file: 0x01,
-  note: 0x02,
-  archive: 0x03,
-  "ghostpay-payment-request": 0x04,
-  "ghostpay-receipt": 0x05,
-} as const);
+export const PAYLOAD_KIND_ID = Object.freeze(
+  Object.assign(
+    Object.create(null) as Record<never, never>,
+    {
+      file: 0x01,
+      note: 0x02,
+      archive: 0x03,
+      "ghostpay-payment-request": 0x04,
+      "ghostpay-receipt": 0x05,
+    } as const,
+  ),
+);
 
 export type PayloadKind = keyof typeof PAYLOAD_KIND_ID;
 export type AeadSuite = "xchacha20-poly1305" | "aes-256-gcm";
@@ -86,13 +91,19 @@ export const MAX_INNER_HEADER_BYTES = 512;
 export const MAX_INNER_OVERHEAD_BYTES = MAX_PADDING_BYTES + MAX_INNER_HEADER_BYTES;
 export const MAX_ENVELOPE_OVERHEAD_BYTES = 4 * 1024 * 1024; // 4 MiB framing/padding headroom
 
-export const PER_KIND_MAX_PAYLOAD_BYTES: Readonly<Record<PayloadKind, number>> = Object.freeze({
-  file: HARD_MAX_PAYLOAD_BYTES,
-  archive: HARD_MAX_PAYLOAD_BYTES,
-  note: 4 * 1024 * 1024, // 4 MiB
-  "ghostpay-payment-request": 24_576, // 24 KiB
-  "ghostpay-receipt": 65_536, // 64 KiB
-});
+export const PER_KIND_MAX_PAYLOAD_BYTES: Readonly<Record<PayloadKind, number>> = Object.freeze(
+  Object.assign(Object.create(null) as Record<never, never>, {
+    file: HARD_MAX_PAYLOAD_BYTES,
+    archive: HARD_MAX_PAYLOAD_BYTES,
+    note: 4 * 1024 * 1024, // 4 MiB
+    "ghostpay-payment-request": 24_576, // 24 KiB
+    "ghostpay-receipt": 65_536, // 64 KiB
+  }),
+);
+
+export function isPayloadKind(value: unknown): value is PayloadKind {
+  return typeof value === "string" && Object.hasOwn(PAYLOAD_KIND_ID, value);
+}
 
 export const PADDING_BUCKETS = Object.freeze([
   256,
