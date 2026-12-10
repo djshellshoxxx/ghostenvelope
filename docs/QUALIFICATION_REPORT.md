@@ -1,14 +1,14 @@
-# GhostEnvelope v1 Qualification & Security Evidence Report
+# GhostEnvelope v2 Qualification & Security Evidence Report
 
-**Application Version:** `1.0.0-alpha.1`  
-**Branch / PR:** `feat/ge-core-wave-a` -> `main` (base `de6e3a8` after Phase 2 `GE01` PR #5)  
-**Target Deployment:** GitHub Pages (`https://djshellshoxxx.github.io/ghostenvelope/`) + deterministic offline archive (`offline/ghostenvelope-offline.{tar.gz,zip}` + `offline/SHA256SUMS.txt`)
+**Application Version:** `2.0.0-alpha.1`  
+**Branch / Target:** `feat/ge-v2-final-hardening-audit` -> `main` (following PR #10 `2708f27` and commits `4619c01`, `3b1304f`, `e52e564`)  
+**Target Deployment:** GitHub Pages (`https://djshellshoxxx.github.io/ghostenvelope/`) + deterministic offline archive (`offline/ghostenvelope-offline.{tar.gz,zip}` + `offline/SHA256SUMS.txt` + inner `MANIFEST.sha256`)
 
 > [!IMPORTANT]
 > **Independent External Professional Security Audit Status (Release Blocker for High-Stakes Production Use):**  
-> All cryptographic, protocol, steganographic, worker, GhostPay, and UI code in this release passed internal independent agentic security/bug audits, RFC known-answer test vectors, clean-room differential verification, seeded fuzz campaigns (`14,200+` runs), and multi-browser Playwright E2E qualification. **GhostEnvelope has NOT yet undergone an independent external professional cryptographic security audit by a third-party security firm.** Until an external professional audit is completed and published, treat this release as an **independently un-audited pre-release (`1.0.0-alpha.1`)** and do not rely on it for high-stakes or life-safety secrets.
+> All cryptographic, protocol, steganographic, expiration-policy, metadata, worker, GhostPay, standalone extractor, and UI code in GhostEnvelope `2.0.0-alpha.1` passed internal AI-assisted security/bug/red-team/blue-team audits, RFC known-answer test vectors, clean-room differential verification, seeded fuzz campaigns (`78,500` runs across `12` fuzz test files; `82,000` seeded runs repo-wide), `16 Mpx` stress budgets (`8/8` stress tests), AST module boundary enforcement (`89` files), SHA-384 Subresource Integrity verification, and multi-browser Playwright qualification. **GhostEnvelope has NOT undergone an independent external professional cryptographic security audit by a third-party human security firm.** Until an external professional audit is completed and published, treat this release as an **independently un-audited pre-release (`2.0.0-alpha.1`)** and do not rely on it for high-stakes or life-safety secrets.
 >
-> Steganography **never** guarantees undetectability against statistical steganalysis, and no browser application can defend against a compromised operating system, malicious browser extensions, hardware keyloggers, or compromised hosting unless verified offline via signed/pinned checksums.
+> Steganography **never** guarantees undetectability against statistical steganalysis, offline expiration policies remain bounded to the local browser profile (`src/policy-store/`), and no browser application can defend against a compromised operating system, malicious browser extensions, hardware keyloggers, or compromised hosting unless verified offline via pinned checksums.
 
 ---
 
@@ -16,91 +16,52 @@
 
 | Invariant | Verification Mechanism | Status |
 | --- | --- | --- |
-| 100% client-side, zero backend, zero uploads, zero telemetry | `scripts/check-boundaries.mjs` (59 source files) + `scripts/check-dist.mjs` (13 dist-web artifacts) + Playwright network interception | **PASS** |
-| Zero persistent browser storage (`localStorage`, `sessionStorage`, `IndexedDB`, cookies, Service Workers, URL hash/query secrets) | Static AST/regex gate (`check:boundaries`, `check:dist`) + live browser storage/SW/cookie/URL audit in `scripts/e2e-app.mjs` | **PASS** |
-| Strict production CSP (`default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; worker-src 'self'; connect-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'`) | Fail-closed Vite build plugin (`vite.config.ts`) + parsed `<meta CSP>` verifier in `scripts/check-dist.mjs` (forbids `'unsafe-inline'`, `'unsafe-eval'`, `*`) | **PASS** |
-| Zero remote fonts, CDN scripts, WebSockets, or wallet hooks (`window.ethereum`) | `scripts/check-dist.mjs` + Playwright external-origin request trap (`0` external requests) | **PASS** |
-| Exact 4 pinned permissive production dependencies (`0` npm audit vulns at moderate+) | `package.json` + `scripts/check-licenses.mjs` (`@noble/hashes@2.5.0`, `@noble/ciphers@2.5.0`, `@noble/curves@2.5.0`, `pako@3.0.3` matched verbatim in `THIRD_PARTY_LICENSES.txt`) + `npm audit --audit-level=moderate` | **PASS** |
-| Pure-JS Tor Browser Safer compatibility (zero WebAssembly, zero Canvas `getImageData`) | `check:dist` forbids `getImageData` + Playwright Tor Safer context (`globalThis.WebAssembly = undefined`, `CanvasRenderingContext2D.getImageData` throws, `context.setOffline(true)`, `0` HTTP server hits) | **PASS** |
-| Offline operation after load & deterministic offline distribution | Same-origin `<link rel="modulepreload">` worker preloads + `scripts/build-offline.mjs` (`--format=gnu --mode=u=rwX,go=rX --sort=name --mtime=@0`, ZIP `create_system=3` + `0o100644`) verified byte-identical across repeated builds (`diff -u` exit `0`) + `sha256sum -c` + extracted standalone boot | **PASS** |
-| Fail-closed top-frame clickjacking guard | `src/main.ts` iframe detection + Playwright `<iframe src="/ghostenvelope/">` test asserting `"Embedded Frame Blocked"` | **PASS** |
+| 100% client-side, zero backend, zero uploads, zero telemetry | TypeScript AST gate [`scripts/check-boundaries.mjs`](../scripts/check-boundaries.mjs) (`89` source files) + `eslint` `no-restricted-globals` + [`scripts/check-dist.mjs`](../scripts/check-dist.mjs) (`17` dist-web artifacts) + Playwright external-request trap | **PASS** |
+| Zero persistent storage default & strictly isolated opt-in policy store | Standard portable modes execute zero storage writes; `localStorage` and `StorageEvent` restricted exclusively to `src/policy-store/` (`assets/policy-store-*.js` manualChunk) verified via AST boundary check + `check:dist`; `sessionStorage`, `IndexedDB`, `document.cookie`, Service Workers, and `navigator.locks` remain forbidden everywhere | **PASS** |
+| Strict production CSP + mandatory SHA-384 Subresource Integrity (SRI) | Fail-closed Vite build plugin ([`vite.config.ts`](../vite.config.ts)) + [`scripts/check-dist.mjs`](../scripts/check-dist.mjs) verifying `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; worker-src 'self'; connect-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'`, zero `'unsafe-inline'`/`'unsafe-eval'`/`*`, zero `.map` sourcemaps, and valid `integrity="sha384-..."` + `crossorigin="anonymous"` on all `<script>`, `<link rel="stylesheet">`, and worker `<link rel="modulepreload">` tags in `index.html` and `extract.html` + Playwright `securitypolicyviolation` listeners | **PASS** |
+| Transitive standalone extractor isolation (`extract.html`) | AST BFS reachability check confirming [`src/extract-main.ts`](../src/extract-main.ts) has zero transitive imports from `{create,help,about,verify,ghostpay}-view.ts` | **PASS** |
+| Exact-pinned supply chain, permissive licenses & SHA-pinned CI | `.nvmrc` (`22`), `npm ci --ignore-scripts`, exact-pinned `4` runtime packages (`@noble/hashes@2.5.0`, `@noble/ciphers@2.5.0`, `@noble/curves@2.5.0`, `pako@3.0.3`) & `8` exact-pinned `devDependencies` verified via [`scripts/check-licenses.mjs`](../scripts/check-licenses.mjs) (`THIRD_PARTY_LICENSES.txt` + lockfile `integrity` digests), and all GitHub Actions pinned to verified 40-char commit SHAs in `ci.yml`, `pages.yml`, and `release.yml` | **PASS** |
+| Pure-JS Tor Browser Safer & HTTP-only `.i2p` compatibility | `check:dist` forbids `getImageData`/`navigator.locks`/`randomUUID`; pure-JS `@noble/ciphers` AES-256-GCM fallback (`isSecureContext === false`, timing caveat disclosed); worker-realm Playwright Tor Safer shims (`WebAssembly = undefined`, `getImageData` throwing) & non-secure HTTP subpath `/i2p-subpath/ghostenvelope/` E2E (`0` HTTP errors, `0` external requests) | **PASS** (Simulated — real binaries marked `UNVERIFIED`) |
+| Fail-closed top-frame clickjacking guard & bfcache session wipe | `src/main.ts` & `src/extract-main.ts` iframe detection (`Embedded Frame Blocked`) + `pagehide`/`pageshow` persisted bfcache session wipe + reverse-proxy HTTP header guidance in [`SECURITY.md`](../SECURITY.md) | **PASS** |
+| Pure-Node deterministic offline distribution & inner `MANIFEST.sha256` | Pure-Node POSIX ustar `.tar.gz` & `.zip` builder ([`scripts/build-offline.mjs`](../scripts/build-offline.mjs), `mtime=0`, `uid=0`, `gid=0`) emitting 14-file `ghostenvelope-offline/MANIFEST.sha256`; verified byte-identical across 2 builds (`diff -u` exit `0`), `sha256sum -c SHA256SUMS.txt`, extracted `.tar.gz`/`.zip` `sha256sum -c MANIFEST.sha256`, and offline standalone boot | **PASS** |
 
 ---
 
-## 2. Automated Unit, KAT, Differential & Seeded Fuzz Test Ledger
+## 2. Automated Unit, KAT, Differential, Fuzz & Stress Ledger
 
-**Command:** `npm test` (`vitest run`)  
-**Result:** **20/20 test files passed — 387/387 tests passed** (`0` skipped, `0` failed).
-
-| Test Suite | Tests | Scope & Coverage |
-| --- | ---: | --- |
-| `tests/preflight.test.ts` | 74 | Preserved GE05-A bounded PNG preflight parser & hostile chunk bounds |
-| `tests/decode.test.ts` | 66 | Preserved GE05-B bounded IDAT inflate & native zlib differential agreement |
-| `tests/png-codec.test.ts` | 62 | Single-pass bounded RGBA8 decoder across all 15 PNG `(colorType, bitDepth)` × Adam7/non-interlaced, filters `0..4`, strict `tRNS`, metadata inspector, stripped RGB8/RGBA8 encoder |
-| `tests/workers.test.ts` | 26 | All 9 `GhostEnvelopeWorkerClient` ops, single-job domain slots (`JOB_BUSY`), cross-realm `SharedArrayBuffer` rejection, KDF-scaled timeouts, abort/crash/overdue reply wiping, offline worker startup fallback |
-| `tests/decode-worker.test.ts` | 24 | Preserved GE05-B worker lifecycle & cancellation |
-| `tests/stego.test.ts` | 20 | Exact opaque-pixel capacity, 1/2-bit LSB, upward partial sparse ChaCha20 Fisher-Yates, 64 KiB streaming `top6Hash`, `alpha===0` symmetry, incremental progress, encrypt-first gate, mandatory local round-trip verify |
-| `tests/ghostpay.test.ts` | 15 | `GhostPay@79389d42` `Invoice` v1/v2 (`bufferPolicy`), `gpr.json`, `#gpi=v1.` (`none`, `A256GCM`, `A256GCM-PW` locked zero-KDF + NFKC `scryptAsync` unlocked), `SignedReceipt` v1, low-s secp256k1, 4-state trust badges, S3-12 hygiene |
-| `tests/crypto-vectors.test.ts` | 14 | RFC 9106 §5.3 Argon2id KAT, RFC 9180 A.2.1 HPKE X25519 bit-for-bit KAT, XChaCha20-Poly1305 & AES-256-GCM differential parity across Web Crypto / `@noble` / OpenSSL, Argon2id DoS bounds |
-| `tests/fuzz.test.ts` | 12 | Preserved GE05-A structure-aware PNG preflight fuzzing |
-| `tests/envelope.test.ts` | 9 | `GENV` v1 round-trips, 1–16 recipients + combined password/HPKE, Invisible-Salamander CMT-4 `keyCommit` defense, uniform `AUTHENTICATION_FAILED`, size-bucket padding, `GEAR` v1 archive, clean-room `independent-envelope-decoder.ts` parity |
-| `tests/sanitize.test.ts` | 9 | Filename/MIME sanitization, NFC + Windows reserved names + path traversal + lone surrogate/BOM hygiene |
-| `tests/keys.test.ts` | 8 | Strict BIP-350 Bech32m (`gepub1`/`gesec1`), 128-bit fingerprints, 256-word CSPRNG passphrases, 103-byte `GEKB` v1 (`.gekey`) backup |
-| `tests/qr.test.ts` | 8 | Pure-TS ISO/IEC 18004 v1..v10 ECC-M Alphanumeric + Byte SVG QR encoder verified by independent Reed-Solomon decoder |
-| `tests/help.test.ts` | 8 | Frozen 26-topic Help contract, exact anchor IDs, 4 local SVG diagrams, offline interactive demos, explicit security/anonymity limitation text |
-| `tests/decode-bounds.test.ts` | 7 | Preserved GE05-B decompression bomb & tight memory ceiling enforcement |
-| `tests/stress.test.ts` | 7 | Large 8 MiB valid IDAT bounded-time stress tests |
-| `tests/envelope-fuzz.test.ts` | 5 | **6,000+ seeded runs** across `inspectEnvelope`, `openEnvelope`, `unpackArchive`, `importEncryptedKeyBackup` |
-| `tests/ghostpay-fuzz.test.ts` | 5 | **3,000 seeded runs** across `inspectGhostPayArtifact`, depth-8 JSON, base64url, receipts |
-| `tests/png-codec-fuzz.test.ts` | 4 | **2,500+ seeded runs** across `decodePngToRgba8`, `encodeRgba8ToPng`, `inspectPngMetadata` |
-| `tests/stego-fuzz.test.ts` | 4 | **2,700 seeded runs** across pixel bit-flips, header mutations, arbitrary dimensions/alpha |
+- **Command:** `npm test` (`vitest run`)
+- **Verified Suite Result:** **`36/36` test files passed — `584/584` tests passed** (`0` skipped, `0` failed; detailed breakdown in [`TEST_RESULTS.md`](TEST_RESULTS.md)).
+- **Core Coverage Highlights:**
+  - **Cryptographic Standards & KATs:** RFC 9106 §5.3 `Argon2id` KAT, RFC 9180 A.2.1 `HPKE` X25519 bit-for-bit KAT, `XChaCha20-Poly1305` (`0x01`) & `AES-256-GCM` (`0x02`) differential parity across Web Crypto, `@noble/ciphers`, and OpenSSL, CMT-4 `keyCommit` anti-Salamander binding, constant-count HPKE scan, and `Argon2id` `m * t <= 393216` DoS ceiling.
+  - **Wire Compatibility (`GENV` v1 & v2, `GEAR` v1, `GEKB` v1):** Dual-compartment deniable envelopes verified against independent clean-room decoders (`tests/independent-envelope-decoder.ts`, `tests/independent-v2-decoder.ts`).
+  - **Offline Expiration & Multi-Tab CAS (`src/policy/` + `src/policy-store/`):** All 8 expiration modes, monotonic high-watermark clock guard, 2-tab & 3-tab lease-settle CAS hardening (`BT-01`/`BT-01-R1`/`BT-01-R2`), corrupted-`__hwm` purge recovery, `QuotaExceededError` fail-closed DWK purge, and a `500`-trial seeded async-IPC CAS concurrency fuzzer.
+  - **Carriers, ImageOps & 35 Metadata Profiles:** Bounded PNG (`GES1`), BMP (`1/4/8/16/24/32`-bit `BI_RGB`/`BI_BITFIELDS`, `GES1`), JPEG (`SOF0`/`SOF1`/`SOF2` + streaming MCU transcode + `GEJ1` Y-AC DCT magnitude-LSB), duplicate `SOF2` component rejection, multi-`0xFF` padding, `TrailingAfterEOI` & `APP2/11/12/13` flags, 35-profile registry, EXIF/PNG metadata scrubber, and value/key anti-fabrication (`src/metadata/key-guard.ts`).
+  - **Phases 1–4 Regression Suites (`tests/audit-regressions.test.ts`):** `6` dedicated regression suites locking codec, GhostPay JSON/container bounds, Help demo bounds, metadata guard, worker lifecycle, and permutation fixes.
+  - **Seeded Fuzz Campaigns:** **`78,500` seeded `fast-check` runs across `12` dedicated fuzz files (`82,000` total seeded runs repo-wide including `decode.test.ts` and `sanitize.test.ts`)** covering all parser, wire, stego, policy, metadata, carrier, and worker IPC surfaces (`0` crashes, `0` hangs, `0` auth bypasses).
+  - **Stress & Resource Ceilings (`tests/stress.test.ts` & `tests/stress-v2.test.ts`):** **`8/8` stress tests passing**, including `50` consecutive `GENV` v2 round-trips (`0` errors, `-7.37 MiB` net heap delta), `4K` PNG/BMP & `2048×1536` JPEG, `16 Mpx (4000×4000)` PNG+BMP+JPEG+KeyedPerm (`14,329.2 ms`, `236.79 MiB` `peakHeapPlusABDelta`), `20` oversized DoS rejections (`<= 0.74 ms`, `RESOURCE_LIMIT`), worker crash respawns, and `QuotaExceededError` DWK destruction.
 
 ---
 
-## 3. Independent Internal Audit Findings & Remediation Ledger
+## 3. Audit Consolidation Ledger
 
-### A. Phase 1 Dual Specification & Cryptographic Design Review (PR #4, merged `07fd9df`)
-- **Reviewers:** Crypto & Stego Security Reviewer (`5fbc8898`) and Spec Consistency & Architecture Reviewer (`8dbc841d`).
-- **Findings:** 10 Blockers, 13 Highs, 13 Mediums, 8 Lows (including CMT-4 `keyCommit`, upward sparse ChaCha20 Fisher-Yates + `top6Hash`, pre-crypto framing pass, Argon2id `m*t <= 393216`, `APP_PNG_LIMITS` 48 MiB, Vite 7 CSP vs `modulePreload`/`assetsInlineLimit`, WCAG AA `5.13:1` accent contrast, frozen 26-topic Help table).
-- **Disposition:** **100% reconciled and frozen prior to writing application code.**
-
-### B. Wave A Independent Security & Bug Audit (`dbbfc4c6`, remediated at `e0089a9`)
-- **Scope:** `src/shared/**`, `src/crypto/**`, `src/envelope/**`, `src/png/{codec,metadata}.ts`, `src/ghostpay/**`.
-- **Findings:** **0 Critical, 0 High, 3 Medium, 5 Low.**
-  - `M-1`: Added `ignoreBOM: true` to strict UTF-8 decoder in `src/shared/sanitize.ts`.
-  - `M-2`: Replaced quadratic dot/space regex with linear two-pointer trimming and ran Windows reserved-name check after 200-byte truncation in `sanitizeFilename`.
-  - `M-3`: Enforced `isOwnBytes` (`isUint8Array && !isSharedBuffer`), zero-copy views, and `try/catch` around Web Crypto `subtle.encrypt` in `src/crypto/aead.ts`.
-  - `L-1`–`L-5`: Hardened GhostPay `A256GCM-PW` pre-NFKC length check, `scrypt` `maxmem: 134_234_112`, Web Crypto AES-GCM primary path, `wipeBytes` on intermediate/error paths, BigInt framing order, surrogate-pair preservation, `PLTE`-after-`tRNS` rejection, and receipt `version === 1` precedence.
-- **Disposition:** **All 8/8 findings fixed with regression tests.**
-
-### C. Phase 8 Independent Final Security & Bug Audit (`badcae9c`, remediated prior to PR merge)
-- **Scope:** `src/stego/**`, `src/workers/**`, `src/main.ts`, `src/ui/**`, `vite.config.ts`, `index.html`, `scripts/**`, `dist-web/`, `dist-offline/`.
-- **Findings:** **0 Critical, 4 High, 8 Medium, 5 Low.**
-  - `H-1`: Added `AppSession.trackViewUnsubscribe` + `disposeViews()` on `Clear Session` across all 4 stateful views, eliminating detached DOM & zombie listener leaks.
-  - `H-2`: Added `AppSession.releaseSecretBuffer` and updated all 4 views (including `create-view.ts` buffer tracking) to release replaced/wiped buffers immediately.
-  - `H-3`: Split `create-view.ts` shared `stateGeneration` into independent `clearGeneration`, `payloadReadGen`, and `carrierGen` counters with guaranteed `finally` reset of `carrierInspecting`.
-  - `H-4`: Isolated stale aborted async continuations across `open-view.ts`, `verify-view.ts`, and `ghostpay-view.ts` so superseded jobs never clobber active progress controllers, Cancel buttons, or busy flags.
-  - `M-1`: Converted `computeLsbInvariantTop6Hash` to 64 KiB streaming via incremental `createSha256Hasher()` (zero 64 MiB temporary allocation).
-  - `M-2`: Wiped temporary Blob copies immediately after `new Blob([copy])` and tracked download Blob URLs + timers in `AppSession` for immediate revocation on `Clear Session`.
-  - `M-3`: Gated `"Download Decrypted File"` in `open-view.ts` for GhostPay payloads until `inspectGhostPay` finishes and added `invalid-signature` danger confirmation + `GHOSTPAY_TRUST_DISCLOSURE`.
-  - `M-4`: Synced pinned-signer trust banners immediately on `input` edits in `ghostpay-view.ts`.
-  - `M-5`: Added `wipeOpenedEnvelope` in `ghostpay-view.ts` to wipe `archiveEntries[*].bytes` on all early exits and non-GhostPay rejections.
-  - `M-6`: Normalized `tar` (`--format=gnu --mode=u=rwX,go=rX`) and ZIP (`create_system=3`, `0o100644 << 16`) in `scripts/build-offline.mjs` for cross-OS/umask byte-reproducibility.
-  - `M-7`: Changed `.gekey` backup export in `create-view.ts` to retain encrypted output in tracked state and offer an explicit synchronous `"Download <file>.gekey"` button after Argon2id completes.
-  - `M-8`: Passed `{ maxPayloadBytes: HARD_MAX_PAYLOAD_BYTES }` to `openEnvelope` and `inspectEnvelope` in `src/workers/crypto-worker.ts` to align with the 128 MiB hard protocol limit.
-  - `L-1`–`L-5`: Wired incremental stage `onProgress` into `embedEnvelopeInPng`/`extractEnvelopeFromPng`/`stego-worker.ts`, added `.catch()` on `.gekey` file reads, made `vite.config.ts` CSP slot injection fail closed, tightened `check-dist.mjs`/`check-boundaries.mjs`/`check-licenses.mjs`, added reply-buffer wiping in `client.ts`/`crypto-worker.ts`, normalized `alpha===0` RGB symmetrically in `extractEnvelopeFromPng`, switched `#create-generated-privkey` to DOM property assignment + focus restore, separated `"Structurally Verified (GENV v1)"` vs `"Verified Local Round-Trip"` labels, and reset hidden advanced options on Beginner mode toggle in `ghostpay-view.ts`.
-- **Disposition:** **All 17/17 findings fixed and verified with regression tests and full E2E.**
+| Audit Stage | Scope | Outcome | Where Documented |
+| --- | --- | --- | --- |
+| **v1 Wave A & Phase 8** | Core v1 crypto/envelope/PNG + UI/workers (`e0089a9`, `bbb1768`) | `25/25` findings closed | [`SECURITY_FINDINGS.md`](SECURITY_FINDINGS.md) |
+| **v2 Phase 0 Spec Gate** | Spec consistency & threat model (`516ec46d`, PR #7 -> `1fee524`) | `16/16` findings resolved | [`SECURITY_FINDINGS.md`](SECURITY_FINDINGS.md) |
+| **v2 Phases 9–10 Audit** | Implementation security & bug audit (`d0792e7d`, PR #10) | `14/14` findings closed (`SEC-01..06`, `BUG-01..08`) | [`SECURITY_FINDINGS.md`](SECURITY_FINDINGS.md) |
+| **v2 Phase 16 Red-Team** | 7 adversarial surfaces + Surface 12 extension (`92aa7822`, `e52e564`) | `14/14` findings closed (`RT-01..14`) + addendum | [`RED_TEAM_REPORT.md`](RED_TEAM_REPORT.md) |
+| **v2 Phase 17 Blue-Team** | Defensive verification loop (`5d25b36e`, `3c3a221a`, `054599c0`) + Phases 1–6 controls | **PASS** (`BT-01`/`R1`/`R2`, `BT-03`, `BT-04` closed) + addendum | [`BLUE_TEAM_REPORT.md`](BLUE_TEAM_REPORT.md) |
+| **Final Hardening Wave (Phases 1–6)** | `4619c01` (code), `3b1304f` (supply-chain/AST/SRI/offline/CI SHAs), `e52e564` (fuzz/stress/3-browser E2E) | All checks & regression tests **PASS** | [`SECURITY_FINDINGS.md`](SECURITY_FINDINGS.md) |
 
 ---
 
-## 4. Real-Browser E2E, Tor Safer, Offline & Accessibility Qualification
+## 4. Multi-Browser Worker, E2E, CSP, SRI, WCAG & Offline Qualification
 
-Executed locally against production `dist-web/` served at `/ghostenvelope/` (`scripts/e2e-app.mjs`) and configured in `.github/workflows/ci.yml` across **Chromium, Firefox, and WebKit** (`E2E_BROWSERS=all`) alongside GE05-B `test:browser`:
+Executed via `npm run test:browser` (`12` PNG worker checks × 3 engines) and `E2E_BROWSERS=all npm run test:e2e` against built `dist-web/` across **Linux Playwright Chromium `159.0.8154.6`, Firefox `159.0`, and WebKit `27.2`** (explicitly NOT macOS/iOS Safari):
 
-1. **Standard `.genv` Password Round-Trip & XSS Inertness:** Created password-encrypted note containing `<script>` and `<svg onload>`, confirmed `GENV` magic and zero plaintext leakage, verified on `Verify`, confirmed wrong password returns uniform `"Authentication failed"`, decrypted exact original text on `Open` with `window.__xss === undefined`.
-2. **Tor Browser Safer + Full Offline Simulation:** `globalThis.WebAssembly = undefined`, `CanvasRenderingContext2D.getImageData` throwing, X25519 keypair generation + local SVG QR + HPKE encrypt + lossless PNG stego embed + mandatory local round-trip verification + `context.setOffline(true)` -> offline PNG extraction + offline HPKE decryption with **`0` HTTP server hits** and **`0` console/page errors**.
-3. **GhostPay Create -> Open -> Pin -> Bit-Exact Export:** Validated signed `ghostpay-request.gpr.json` (`Base Sepolia`, `Valid Self-Signature`, inert `<script>` in line item), sealed into `.genv`, decrypted under out-of-band pinned secp256k1 signer key (`Signature Matches Your Pinned Signer Key`), and confirmed exported file is **bit-for-bit identical** to input bytes.
-4. **Offline 26-Topic Help & Privacy Audit:** Network blocked, navigated via `?` context button with `location.hash === ""`, confirmed all 26 `section.help-section[id^="help-"]` topics and 4 local SVG diagrams, verified `About / Security`, ran `Clear Session`, verified `localStorage === 0`, `sessionStorage === 0`, `document.cookie === ""`, `IndexedDB === 0`, `ServiceWorker === 0`, empty URL query/hash, zero console password leakage.
-5. **Responsive Mobile (375×812) & WCAG 2.2 AA Landmarks:** Verified `<header>`, `<nav aria-label>`, `<main id="main-content">`, `<footer>`, `.skip-link`, and `<= 2px` horizontal overflow across **all 6 views** (`create`, `open`, `verify`, `ghostpay`, `help`, `about`).
-6. **Top-Frame Clickjacking Guard:** Confirmed `/iframe-test.html` embedding `/ghostenvelope/` displays `"Embedded Frame Blocked"`.
-7. **Deterministic Offline Distribution:** Verified repeated builds yield identical `SHA256SUMS.txt`, `sha256sum -c SHA256SUMS.txt` exits `0`, and extracted `ghostenvelope-offline.tar.gz` boots cleanly standalone with zero page errors.
+1. **Zero CSP Violations & Mandatory SRI Enforcement:** Attached live `securitypolicyviolation` listeners on every page/frame (`0` violations) and verified `integrity="sha384-..."` + `crossorigin="anonymous"` across `index.html` and `extract.html` scripts, stylesheets, and worker modulepreloads.
+2. **Confidential, Deniable & Cross-Browser Flows:** End-to-end `GENV` v1/v2 round-trips, dual-compartment decryption, XSS inertness (`window.__xss === undefined`), single-use + 2-tab CAS race + cross-tab revocation + session-only reload/bfcache wipe, and Chromium -> Firefox/WebKit PNG/BMP/JPEG interop via `extract.html`.
+3. **Worker-Realm Tor Safer & HTTP-Only `.i2p` Shims:** Validated Tor Safer (`WebAssembly = undefined`, `getImageData` blocked across both window & worker scopes) and Safest (`<noscript>`), plus non-secure `/i2p-subpath/ghostenvelope/` (`crypto.subtle`, `clipboard`, `locks`, `caches`, `randomUUID` removed).
+4. **GhostPay, Help & WCAG 2.2 AA:** Validated signed GhostPay `.gpr.json`, pinned signer bit-exact export, rejection of tampered `.gpr.json`, offline 26-topic Help, modal keyboard focus trapping (`Tab`, `Escape`, `Clear Session`), dropzone keyboard/a11y attributes, theme toggle `aria-pressed`, `<= 2px` mobile overflow across all `6` views, and iframe clickjacking block (`index.html` & `extract.html`).
+5. **Dual Deterministic Offline Boot:** Verified `sha256sum -c SHA256SUMS.txt`, extracted both `ghostenvelope-offline.tar.gz` and `ghostenvelope-offline.zip`, checked `sha256sum -c MANIFEST.sha256` (`14/14` files), and booted extracted standalone `index.html` & `extract.html` cleanly with zero errors.
+6. **Honest Environment Gaps:** Windows, macOS Safari, iOS/iPadOS, Android, real Tor Browser binaries, and live I2P routers remain explicitly marked `UNVERIFIED (Environment Unavailable)` in [`COMPATIBILITY_MATRIX.md`](COMPATIBILITY_MATRIX.md).
