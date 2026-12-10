@@ -1,12 +1,65 @@
 // Actual production-bundled Web Workers; synthetic input only, no remote calls.
 import assert from "node:assert/strict";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { deflateSync } from "node:zlib";
 import { build, preview } from "vite";
-import { chromium, firefox, webkit } from "playwright";
+
+function hasAllExecutables(pw, names) {
+  for (const name of names) {
+    try {
+      const p = pw[name]?.executablePath?.();
+      if (!p || !existsSync(p)) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function loadPlaywrightRuntime(requiredEngines) {
+  const localMod = await import("playwright");
+  const localPw = localMod.default ?? localMod;
+  if (hasAllExecutables(localPw, requiredEngines)) {
+    return localPw;
+  }
+
+  const roots = [
+    process.env.PLAYWRIGHT_BROWSERS_PATH,
+    "/opt/ms-playwright",
+    process.env.HOME ? join(process.env.HOME, ".cache", "ms-playwright") : null,
+  ].filter(Boolean);
+
+  for (const root of roots) {
+    const linksDir = join(root, ".links");
+    if (!existsSync(linksDir)) continue;
+    let linkFiles;
+    try {
+      linkFiles = readdirSync(linksDir);
+    } catch {
+      continue;
+    }
+    for (const lf of linkFiles) {
+      try {
+        const driverDir = readFileSync(join(linksDir, lf), "utf8").trim();
+        const entry = join(driverDir, "index.js");
+        if (!existsSync(entry)) continue;
+        const mod = await import(pathToFileURL(entry).href);
+        const candidatePw = mod.default ?? mod;
+        if (hasAllExecutables(candidatePw, requiredEngines)) {
+          return candidatePw;
+        }
+      } catch {
+        // Ignore broken link entries and continue scanning.
+      }
+    }
+  }
+
+  return localPw;
+}
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../tests/browser");
 const outDir = await mkdtemp(join(tmpdir(), "ghostenvelope-worker-"));
@@ -49,10 +102,17 @@ try {
   server = await preview({ root, configFile: false, logLevel: "error", build: { outDir },
     preview: { host: "127.0.0.1", port: 0, open: false } });
   const origin = server.resolvedUrls.local[0];
+  const { chromium, firefox, webkit } = await loadPlaywrightRuntime(["chromium", "firefox", "webkit"]);
   for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
     const browser = await engine.launch({ headless: true });
     try {
       const context = await browser.newContext();
+      await context.addInitScript(() => {
+        window.__cspViolations = [];
+        window.addEventListener("securitypolicyviolation", (e) => {
+          window.__cspViolations.push({ directive: e.violatedDirective, blockedURI: e.blockedURI });
+        });
+      });
       const externalRequests = [];
       await context.route("**/*", async (route) => {
         if (new URL(route.request().url()).origin !== new URL(origin).origin) {
@@ -104,8 +164,10 @@ try {
         return { ok: true };
       }, good);
       assert.equal(reuse.ok, true, `${name}: repeated worker cleanup/reuse`); checks++;
+      const cspViolations = await page.evaluate(() => window.__cspViolations || []);
+      assert.deepEqual(cspViolations, [], `${name}: zero CSP violations`); checks++;
       assert.deepEqual(externalRequests, [], `${name}: no external requests`); checks++;
-      console.log(`${name}: ${checks} worker checks passed (including 20 sequential reuse jobs)`);
+      console.log(`${name}: ${checks} worker checks passed (including 20 sequential reuse jobs & CSP audit)`);
     } finally { await browser.close(); }
   }
 } finally {

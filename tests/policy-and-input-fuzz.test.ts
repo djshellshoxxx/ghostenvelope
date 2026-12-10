@@ -552,3 +552,152 @@ describe("Seeded Fuzz Suite: Policy Parser, Clock Jumps, KDF Bounds & Password U
     }
   });
 });
+
+describe("Seeded Async-IPC CAS Concurrency Fuzzer (500 trials)", () => {
+  it("never exceeds maxExtractions or resurrects revoked/deleted DWKs across concurrent racing tabs (500 trials)", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({ min: 1, max: 3 }),
+        fc.integer({ min: 2, max: 4 }),
+        fc.array(fc.integer({ min: 0, max: 5 }), { minLength: 4, maxLength: 10 }),
+        fc.boolean(),
+        fc.option(fc.integer({ min: 0, max: 6 }), { nil: undefined }),
+        fc.boolean(),
+        async (maxExtractions, numTabs, tabOrder, isDeviceBound, chaosStep, useDeleteInsteadOfRevoke) => {
+          const backing = new Map<string, string>();
+          const tabSources = new Map<string, Set<(ev: { key: string | null; newValue: string | null; oldValue: string | null }) => void>>();
+
+          const makeTabStorage = (ownerTabId: string): StorageLike => ({
+            get length() {
+              return backing.size;
+            },
+            getItem(k: string) {
+              return backing.get(k) ?? null;
+            },
+            setItem(k: string, v: string) {
+              const oldVal = backing.get(k) ?? null;
+              backing.set(k, v);
+              for (const [otherTab, listeners] of tabSources.entries()) {
+                if (otherTab === ownerTabId) continue;
+                for (const fn of listeners) {
+                  fn({ key: k, newValue: v, oldValue: oldVal });
+                }
+              }
+            },
+            removeItem(k: string) {
+              const oldVal = backing.get(k) ?? null;
+              backing.delete(k);
+              for (const [otherTab, listeners] of tabSources.entries()) {
+                if (otherTab === ownerTabId) continue;
+                for (const fn of listeners) {
+                  fn({ key: k, newValue: null, oldValue: oldVal });
+                }
+              }
+            },
+            key(index: number) {
+              return [...backing.keys()][index] ?? null;
+            },
+          });
+
+          const tabs = Array.from({ length: numTabs }, (_, idx) => {
+            const tabId = `fuzz-tab-${idx}`;
+            const listeners = new Set<(ev: { key: string | null; newValue: string | null; oldValue: string | null }) => void>();
+            tabSources.set(tabId, listeners);
+            let yieldCounter = 0;
+            return new LocalPolicyManager({
+              tabId,
+              storage: makeTabStorage(tabId),
+              eventSource: {
+                addEventListener(_type, fn) {
+                  listeners.add(fn);
+                },
+                removeEventListener(_type, fn) {
+                  listeners.delete(fn);
+                },
+              },
+              settleWindowMs: 1,
+              nowMs: () => BASE_NOW,
+              sleep: async () => {
+                const ticks = ((tabOrder[(yieldCounter++) % tabOrder.length]!) % 3) + 1;
+                for (let t = 0; t < ticks; t++) {
+                  await Promise.resolve();
+                }
+              },
+            });
+          });
+
+          const policyIdHex = SAMPLE_POLICY_ID;
+          const dwk = new Uint8Array(32).fill(0x42);
+          const reg = tabs[0]!.registerSealedPolicy({
+            policyIdHex,
+            expiresAtMs: BASE_NOW + 300_000,
+            maxExtractions,
+            isDeviceBound,
+            expireOnSessionEnd: false,
+            ...(isDeviceBound ? { deviceKey: dwk } : {}),
+          });
+          expect(reg.ok).toBe(true);
+
+          const policy: AuthenticatedEnvelopePolicy = {
+            policyFlags:
+              POLICY_FLAGS.HAS_EXPIRES_AT_MS |
+              POLICY_FLAGS.HAS_MAX_EXTRACTIONS |
+              (isDeviceBound ? POLICY_FLAGS.IS_DEVICE_BOUND : 0),
+            policyIdHex,
+            expiresAtMs: BASE_NOW + 300_000,
+            maxExtractions,
+            isDeviceBound,
+            expireOnSessionEnd: false,
+          };
+
+          let revokedTriggered = false;
+          const racers: Array<Promise<boolean>> = [];
+          for (let i = 0; i < numTabs; i++) {
+            const mgr = tabs[i]!;
+            const delayBeforeStart = tabOrder[i % tabOrder.length]! % 3;
+            racers.push(
+              (async () => {
+                for (let d = 0; d < delayBeforeStart; d++) await Promise.resolve();
+                if (chaosStep !== undefined && i === chaosStep % numTabs && !revokedTriggered) {
+                  revokedTriggered = true;
+                  if (useDeleteInsteadOfRevoke) mgr.deleteDeviceKey(policyIdHex);
+                  else mgr.revokePolicy(policyIdHex);
+                }
+                const claim = await mgr.claimPolicy(policy);
+                return claim.ok;
+              })(),
+            );
+          }
+
+          const outcomes = await Promise.all(racers);
+          const wins = outcomes.filter(Boolean).length;
+          expect(wins).toBeLessThanOrEqual(maxExtractions);
+
+          const rawFinal = backing.get(policyStorageKey(policyIdHex));
+          if (rawFinal !== undefined) {
+            const parsed = parseStoredPolicyRecord(rawFinal, policyIdHex);
+            expect(parsed.ok).toBe(true);
+            if (parsed.ok) {
+              expect(parsed.value.usedCount).toBeLessThanOrEqual(maxExtractions);
+              if (revokedTriggered) {
+                expect(parsed.value.revoked).toBe(true);
+                expect(parsed.value.deviceKeyHex).toBeUndefined();
+              }
+              if (parsed.value.usedCount >= maxExtractions) {
+                expect(parsed.value.deviceKeyHex).toBeUndefined();
+              }
+            }
+          }
+
+          if (revokedTriggered || wins >= maxExtractions) {
+            const postClaim = await tabs[0]!.claimPolicy(policy);
+            expect(postClaim.ok).toBe(false);
+            const postKey = tabs[0]!.resolveDeviceKey(policyIdHex);
+            expect(postKey.ok).toBe(false);
+          }
+        },
+      ),
+      { seed: FUZZ_SEED + 5, numRuns: 500 },
+    );
+  });
+});

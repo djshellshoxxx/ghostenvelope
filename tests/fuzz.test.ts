@@ -10,9 +10,16 @@ const wellFormed = (r: PreflightResult): boolean =>
 const base = makePng(6, 5, 8, 6);
 
 describe("property: never throws, typed result", () => {
-  it("arbitrary bytes", () => fc.assert(fc.property(fc.uint8Array({ maxLength: 512 }), (b) => wellFormed(v(b))), { numRuns: 3000 }));
+  it("arbitrary bytes", () =>
+    fc.assert(fc.property(fc.uint8Array({ maxLength: 512 }), (b) => wellFormed(v(b))), {
+      seed: 20261001,
+      numRuns: 3000,
+    }));
   it("signature + arbitrary bytes", () =>
-    fc.assert(fc.property(fc.uint8Array({ maxLength: 512 }), (b) => wellFormed(v(cat(SIG, b)))), { numRuns: 3000 }));
+    fc.assert(fc.property(fc.uint8Array({ maxLength: 512 }), (b) => wellFormed(v(cat(SIG, b)))), {
+      seed: 20261002,
+      numRuns: 3000,
+    }));
   it("random IHDR fields with valid CRC", () =>
     fc.assert(
       fc.property(fc.nat(0xffffffff), fc.nat(0xffffffff), fc.nat(255), fc.nat(255), fc.nat(255), fc.nat(255), fc.nat(255), (w, h, d, c, a, b, i) => {
@@ -24,7 +31,7 @@ describe("property: never throws, typed result", () => {
         }
         return wellFormed(r);
       }),
-      { numRuns: 5000 },
+      { seed: 20261003, numRuns: 5000 },
     ));
   it("random chunk length / type / crc with valid framing around", () =>
     fc.assert(
@@ -32,7 +39,7 @@ describe("property: never throws, typed result", () => {
         const raw = Uint8Array.from([(len >>> 24) & 255, (len >>> 16) & 255, (len >>> 8) & 255, len & 255, ...type, ...data, (crcv >>> 24) & 255, (crcv >>> 16) & 255, (crcv >>> 8) & 255, crcv & 255]);
         return wellFormed(v(cat(SIG, ihdr(2, 2), raw, chunk("IEND"))));
       }),
-      { numRuns: 3000 },
+      { seed: 20261004, numRuns: 3000 },
     ));
   it("single-byte mutations of valid PNG", () =>
     fc.assert(
@@ -40,7 +47,7 @@ describe("property: never throws, typed result", () => {
         const m = base.slice(); m[i] = x;
         return wellFormed(v(m));
       }),
-      { numRuns: 4000 },
+      { seed: 20261005, numRuns: 4000 },
     ));
   it("any byte flip in CRC-covered area of valid PNG is rejected", () =>
     fc.assert(
@@ -49,7 +56,7 @@ describe("property: never throws, typed result", () => {
         // flips in a chunk's length field can still yield failure; every flip must fail or be benign ancillary-free => must fail
         return !v(m).ok;
       }),
-      { numRuns: 4000 },
+      { seed: 20261006, numRuns: 4000 },
     ));
   it("truncation, extension and arbitrary suffix replacement", () =>
     fc.assert(fc.property(fc.nat(base.length), fc.uint8Array({ maxLength: 32 }), (n, tail) => {
@@ -68,7 +75,10 @@ describe("property: never throws, typed result", () => {
     expect(v(restored).ok).toBe(true);
   });
   it("result deterministic", () =>
-    fc.assert(fc.property(fc.uint8Array({ maxLength: 300 }), (b) => JSON.stringify(v(b)) === JSON.stringify(v(b)))));
+    fc.assert(fc.property(fc.uint8Array({ maxLength: 300 }), (b) => JSON.stringify(v(b)) === JSON.stringify(v(b))), {
+      seed: 20261007,
+      numRuns: 1000,
+    }));
 });
 
 describe("structure-aware fuzz", () => {
@@ -88,7 +98,7 @@ describe("structure-aware fuzz", () => {
           if (!il) expect(r.info.rawDecodedBytes).toBe(h * (1 + Math.ceil((w * { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 }[ct] * d) / 8)));
         }
       }),
-      { numRuns: 3000 },
+      { seed: 20261008, numRuns: 3000 },
     ));
   it("mutated chunk bodies with RECOMPUTED CRC never throw and respect limits", () =>
     fc.assert(
@@ -100,7 +110,7 @@ describe("structure-aware fuzz", () => {
         if (r.ok) expect(r.info.estimatedDecodedBytes).toBeLessThanOrEqual(128 * 1024 * 1024);
         return wellFormed(r);
       }),
-      { numRuns: 4000 },
+      { seed: 20261009, numRuns: 4000 },
     ));
   it("arbitrary limit overrides: valid ones never throw, result consistent", () =>
     fc.assert(
@@ -109,6 +119,6 @@ describe("structure-aware fuzz", () => {
         if (r.ok) { expect(r.info.pixelCount).toBeLessThanOrEqual(maxPixels); expect(r.info.estimatedDecodedBytes).toBeLessThanOrEqual(maxDecodedBytes); }
         return wellFormed(r);
       }),
-      { numRuns: 2000 },
+      { seed: 20261010, numRuns: 2000 },
     ));
 });

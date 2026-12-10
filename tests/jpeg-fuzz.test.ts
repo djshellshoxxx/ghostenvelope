@@ -86,7 +86,7 @@ function concatBytes(...parts: readonly Uint8Array[]): Uint8Array {
   return out;
 }
 
-describe("JPEG codec & GEJ1 steganography seeded fuzz suite (3,600 runs)", () => {
+describe("JPEG codec & GEJ1 steganography seeded fuzz suite (8,200 runs)", () => {
   let keyPair: KeyPair;
   let validEnvelope: Uint8Array;
   let baseJpeg: Uint8Array;
@@ -121,7 +121,7 @@ describe("JPEG codec & GEJ1 steganography seeded fuzz suite (3,600 runs)", () =>
     embeddedMode1Jpeg = e1.value.outputJpeg;
   });
 
-  it("1. arbitrary SOI-prefixed byte streams never throw in decoder or extractor (500 runs)", () => {
+  it("1. arbitrary SOI-prefixed byte streams never throw in decoder or extractor (1,200 runs)", () => {
     fc.assert(
       fc.property(fc.uint8Array({ minLength: 0, maxLength: 512 }), (tail) => {
         const buf = new Uint8Array(2 + tail.length);
@@ -131,11 +131,11 @@ describe("JPEG codec & GEJ1 steganography seeded fuzz suite (3,600 runs)", () =>
         assertWellFormedResult(decodeJpegDct(buf));
         assertWellFormedResult(extractEnvelopeFromJpeg(buf));
       }),
-      { seed: 20260101, numRuns: 500 },
+      { seed: 20260101, numRuns: 1_200 },
     );
   });
 
-  it("2. structured mutated JPEG marker/DHT/SOF/DRI/SOS streams fail closed without throwing (600 runs)", () => {
+  it("2. structured mutated JPEG marker/DHT/SOF/DRI/SOS streams fail closed without throwing (1,200 runs)", () => {
     const markerArb = fc.constantFrom(
       0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc9, 0xda, 0xdb, 0xdd, 0xe0, 0xe1, 0xee, 0xfe, 0xd0, 0xd9,
     );
@@ -163,11 +163,11 @@ describe("JPEG codec & GEJ1 steganography seeded fuzz suite (3,600 runs)", () =>
           assertWellFormedResult(inspectJpegCarrier(buf));
         },
       ),
-      { seed: 20260102, numRuns: 600 },
+      { seed: 20260102, numRuns: 1_200 },
     );
   });
 
-  it("3. mutated progressive SOF2 spectral/successive scans never hang or throw (600 runs)", () => {
+  it("3. mutated progressive SOF2 spectral/successive scans never hang or throw (1,200 runs)", () => {
     const q1 = new Uint8Array(65);
     q1.fill(2);
     q1[0] = 0;
@@ -226,11 +226,11 @@ describe("JPEG codec & GEJ1 steganography seeded fuzz suite (3,600 runs)", () =>
           }
         },
       ),
-      { seed: 20260103, numRuns: 600 },
+      { seed: 20260103, numRuns: 1_200 },
     );
   });
 
-  it("4. canonical Huffman builder & Kraft validator fuzz invariants (500 runs)", () => {
+  it("4. canonical Huffman builder & Kraft validator fuzz invariants (1,000 runs)", () => {
     fc.assert(
       fc.property(
         fc.array(fc.tuple(fc.integer({ min: 0, max: 255 }), fc.integer({ min: 1, max: 100_000 })), {
@@ -269,11 +269,11 @@ describe("JPEG codec & GEJ1 steganography seeded fuzz suite (3,600 runs)", () =>
           assertWellFormedResult(decRand);
         },
       ),
-      { seed: 20260104, numRuns: 500 },
+      { seed: 20260104, numRuns: 1_000 },
     );
   });
 
-  it("5. byte-level mutations & truncations of embedded GEJ1 JPEGs never throw and never silently forge envelopes (600 runs)", () => {
+  it("5. byte-level mutations & truncations of embedded GEJ1 JPEGs never throw and never silently forge envelopes (1,200 runs)", () => {
     fc.assert(
       fc.property(
         fc.boolean(),
@@ -302,11 +302,11 @@ describe("JPEG codec & GEJ1 steganography seeded fuzz suite (3,600 runs)", () =>
           }
         },
       ),
-      { seed: 20260105, numRuns: 600 },
+      { seed: 20260105, numRuns: 1_200 },
     );
   });
 
-  it("6. DCT-level single/multi coefficient bit-flips on embedded GEJ1 JPEGs fail closed at GEJ1 or AEAD (500 runs)", async () => {
+  it("6. DCT-level single/multi coefficient bit-flips on embedded GEJ1 JPEGs fail closed at GEJ1 or AEAD (700 runs)", async () => {
     const dct0Res = decodeJpegDct(embeddedMode0Jpeg);
     const dct1Res = decodeJpegDct(embeddedMode1Jpeg);
     if (!dct0Res.ok || !dct1Res.ok) throw new Error("Failed to decode embedded fixtures");
@@ -374,11 +374,11 @@ describe("JPEG codec & GEJ1 steganography seeded fuzz suite (3,600 runs)", () =>
           }
         },
       ),
-      { seed: 20260106, numRuns: 500 },
+      { seed: 20260106, numRuns: 700 },
     );
   });
 
-  it("7. random dimensions, quality 50..100, subsampling, and DRI round-trip bit-identically in DCT domain (300 runs)", () => {
+  it("7. random dimensions, quality 50..100, subsampling, and DRI round-trip bit-identically in DCT domain (500 runs)", () => {
     fc.assert(
       fc.property(
         fc.integer({ min: 1, max: 48 }),
@@ -410,7 +410,49 @@ describe("JPEG codec & GEJ1 steganography seeded fuzz suite (3,600 runs)", () =>
           }
         },
       ),
-      { seed: 20260107, numRuns: 300 },
+      { seed: 20260107, numRuns: 500 },
+    );
+  });
+
+  it("8. multi-0xFF stuffing, APP2/11/12/13/ExtendedXMP metadata segments, trailing EOI, and maxDurationMs bounds never throw (1,200 runs)", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 1, max: 6 }),
+        fc.constantFrom(0xe2, 0xeb, 0xec, 0xed, 0xe1),
+        fc.uint8Array({ minLength: 0, maxLength: 64 }),
+        fc.uint8Array({ minLength: 0, maxLength: 32 }),
+        fc.oneof(
+          fc.constant(undefined),
+          fc.constant(0),
+          fc.constant(-5),
+          fc.constant(Number.NaN),
+          fc.constant(100),
+        ),
+        (ffCount, appMarker, appPayload, trailingAfterEoi, maxDurationMs) => {
+          const stuffing = new Uint8Array(ffCount);
+          stuffing.fill(0xff);
+          const appSeg = makeSegment(appMarker, appPayload);
+          const baseWithoutSoi = baseJpeg.subarray(2);
+          const crafted = concatBytes(
+            new Uint8Array([0xff, 0xd8]),
+            stuffing,
+            appSeg,
+            baseWithoutSoi,
+            trailingAfterEoi,
+          );
+          const decOpts = maxDurationMs === undefined ? undefined : { maxDurationMs };
+          const dctRes = decodeJpegDct(crafted, decOpts);
+          assertWellFormedResult(dctRes);
+          const rgbaRes = decodeJpegToRgba8(crafted, decOpts);
+          assertWellFormedResult(rgbaRes);
+          const inspRes = inspectJpegCarrier(crafted);
+          assertWellFormedResult(inspRes);
+          if (inspRes.ok && trailingAfterEoi.length > 0) {
+            expect(inspRes.value.metadataFields.some((f) => f.key === "JPEG:TrailingAfterEOI")).toBe(true);
+          }
+        },
+      ),
+      { seed: 20260108, numRuns: 1_200 },
     );
   });
 });
