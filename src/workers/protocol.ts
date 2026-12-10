@@ -252,17 +252,20 @@ export type StegoWorkerRequest =
   | {
       readonly op: "inspectCarrier";
       readonly carrierBytes: Uint8Array;
+      readonly maxDurationMs?: number;
     }
   | {
       readonly op: "embedCarrier";
       readonly sourceBytes: Uint8Array;
       readonly envelopeBytes: Uint8Array;
       readonly options: CarrierExportOptions;
+      readonly maxDurationMs?: number;
     }
   | {
       readonly op: "extractCarrier";
       readonly carrierBytes: Uint8Array;
       readonly placementKey?: string;
+      readonly maxDurationMs?: number;
     };
 
 export type StegoWorkerOp = StegoWorkerRequest["op"];
@@ -517,7 +520,9 @@ export function sanitizeWorkerError(err: unknown): GhostEnvelopeError {
     return { ...FALLBACK_WORKER_ERROR };
   }
 
-  const message = STATIC_REASON_MESSAGES[reason] ?? STATIC_CODE_MESSAGES[safeCode];
+  const message = Object.hasOwn(STATIC_REASON_MESSAGES, reason)
+    ? STATIC_REASON_MESSAGES[reason]!
+    : STATIC_CODE_MESSAGES[safeCode];
 
   const offset = candidate.offset;
   if (

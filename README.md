@@ -44,7 +44,7 @@ GhostEnvelope is an independent, open-source Circuit Drift Labs project that exe
 - **Strict anti-fabrication guard:** GhostEnvelope **never fabricates cryptographic provenance** (`C2PA`, Content Credentials, digital signatures) or hardware/camera attestations, rejects spoofed provenance/identity metadata keys, and clearly distinguishes synthetic preset fields from genuine preserved source fields.
 
 ### 6. Standalone Extractor (`extract.html`)
-- Ships a dedicated, lightweight standalone extractor ([`extract.html`](extract.html) / [`src/extract-main.ts`](src/extract-main.ts)) with the same strict `<meta>` CSP (`default-src 'none'; connect-src 'none'; worker-src 'self'`), fail-closed top-frame clickjacking guard, full `GENV` v1/v2 & PNG/BMP/JPEG extraction/decryption support, and a compact Local Policy & Key Revocation panel — without bundling Create-workflow UI code. Included in both GitHub Pages and the deterministic offline archive.
+- Ships a dedicated, lightweight standalone extractor ([`extract.html`](extract.html) / [`src/extract-main.ts`](src/extract-main.ts)) with the same strict `<meta>` CSP (`default-src 'none'; connect-src 'none'; worker-src 'self'`), SHA-384 Subresource Integrity (`integrity="sha384-..."` + `crossorigin="anonymous"`), fail-closed top-frame clickjacking guard, full `GENV` v1/v2 & PNG/BMP/JPEG extraction/decryption support, and a compact Local Policy & Key Revocation panel — verified via TypeScript AST BFS isolation not to bundle Create/Help/About/Verify/GhostPay UI views. Included in both GitHub Pages and the deterministic offline archive.
 
 ### 7. Strict Data-Only GhostPay Interoperability
 - Validates and inspects `ghostpay-request.gpr.json` (`#gpi=v1.`, `Invoice` v1/v2), `A256GCM-PW` passphrase-locked requests, and `SignedReceipt` v1 with local `secp256k1` low-s self-signature verification, optional out-of-band pinned signer comparison, mandatory trust-boundary disclosure, and bit-exact unmodified export. **Zero wallet access, zero transaction signing, and zero RPC calls.**
@@ -53,7 +53,7 @@ GhostEnvelope is an independent, open-source Circuit Drift Labs project that exe
 - **Tor Browser Standard & Safer:** Zero WebAssembly, zero Canvas `getImageData()`, zero remote assets, pure-JS `@noble/*` + `pako`, and generous non-JIT worker KDF timeouts.
 - **Tor Browser Safest (JavaScript disabled):** Client-side cryptography cannot execute without JavaScript (zero backend fallback). Both `index.html` and `extract.html` render accessible `<noscript>` guidance explaining how to run the verified offline archive over loopback `127.0.0.1` without lowering global Tor settings.
 - **I2P plain-HTTP static hosting (`http://*.i2p/`):** Relative asset paths (`./`), zero `navigator.locks` or `crypto.randomUUID` dependencies, and transparent pure-JS `@noble/ciphers/aes.js` fallback when `crypto.subtle` is absent on non-secure HTTP origins. *Timing caveat:* pure-JS AES-256-GCM is not hardware constant-time on HTTP-only origins; select `XChaCha20-Poly1305` when constant-time pure-JS AEAD is preferred.
-- **Honest environment coverage:** Automated CI qualifies Linux Playwright Chromium, Firefox, and WebKit plus simulated Tor Safer/Safest and simulated HTTP-only I2P. Real Windows, macOS/iOS Safari, Android devices, real Tor Browser binaries, and live I2P routers are explicitly tracked as `UNVERIFIED (Environment Unavailable)` in [`docs/COMPATIBILITY_MATRIX.md`](docs/COMPATIBILITY_MATRIX.md).
+- **Honest environment coverage:** Automated qualification verifies Linux Playwright Chromium (`159.0.8154.6`), Firefox (`159.0`), and Linux WebKit (`27.2`, explicitly NOT macOS/iOS Safari), including window + worker-realm Tor Safer shims and simulated HTTP-only I2P. Real Windows, macOS/iOS Safari, Android devices, real Tor Browser binaries, and live I2P routers remain explicitly tracked as `UNVERIFIED (Environment Unavailable)` in [`docs/COMPATIBILITY_MATRIX.md`](docs/COMPATIBILITY_MATRIX.md).
 
 ---
 
@@ -61,13 +61,15 @@ GhostEnvelope is an independent, open-source Circuit Drift Labs project that exe
 
 For stronger protection against compromised static hosting or unexpected online updates:
 
-1. Download `ghostenvelope-offline.tar.gz` (or `.zip`) and `SHA256SUMS.txt` from the GitHub Pages `/offline/` path or a verified release channel.
-2. Verify checksums locally before extracting:
+1. Download `ghostenvelope-offline.tar.gz` (or `.zip`), `SHA256SUMS.txt`, and `OFFLINE_README.txt` from the GitHub Pages `/offline/` path or a verified release channel (`release.yml`).
+2. Verify archive checksums locally, extract, and verify the inner 14-file `MANIFEST.sha256`:
    ```sh
    sha256sum -c SHA256SUMS.txt
    tar -xzf ghostenvelope-offline.tar.gz
+   (cd ghostenvelope-offline && sha256sum -c MANIFEST.sha256)
    cd ghostenvelope-offline
    ```
+   *(Or extract `ghostenvelope-offline.zip` and verify `(cd ghostenvelope-offline && sha256sum -c MANIFEST.sha256)`.)*
 3. Serve strictly on loopback (browsers block ES module workers over raw `file://`):
    ```sh
    python3 -m http.server 8080 --bind 127.0.0.1
@@ -116,22 +118,25 @@ For stronger protection against compromised static hosting or unexpected online 
 
 ---
 
-## Development & Qualification Commands
+## Development, Supply Chain & Qualification Commands
+
+Requires Node.js `22` ([`.nvmrc`](.nvmrc)). Current `2.0.0-alpha.1` qualification covers `36/36` test files (`584/584` tests), `78,500` seeded fuzz runs across `12` fuzz files (`82,000` seeded runs repo-wide), `8/8` stress tests (up to `16 Mpx`), AST module boundary enforcement (`89` source files), strict CSP + SHA-384 SRI verification (`17` `dist-web` artifacts), SHA-pinned GitHub Actions workflows ([`ci.yml`](.github/workflows/ci.yml), [`pages.yml`](.github/workflows/pages.yml), [`release.yml`](.github/workflows/release.yml)), and 3-browser Playwright worker & E2E verification (`Chromium`, `Firefox`, Linux `WebKit`).
 
 ```sh
 npm ci --ignore-scripts
 npm run typecheck
-npm run lint
-npm run check:boundaries
-npm run check:licenses
-npm test                  # Full unit, KAT, differential, policy, carrier, metadata, help & fuzz suites
+npm run lint              # ESLint + no-restricted-globals across src/, tests/, scripts/, vite.config.ts
+npm run check:boundaries  # TypeScript AST isolation + transitive extract-main.ts check (89 source files)
+npm run check:licenses    # Exact-pin check (4 runtime + 8 dev), lockfile integrity & THIRD_PARTY_LICENSES.txt
+npm test                  # 36/36 files (584/584 tests): unit, KAT, differential, regressions, fuzz & stress
 npm run build             # Library ESM build -> dist/
-npm run build:offline     # Multi-page static web app (index.html + extract.html) -> dist-web/ + deterministic archives -> dist-offline/
-npm run check:dist        # Verify strict CSP, isolated assets/policy-store-*.js chunk, zero remote assets, zero forbidden symbols
-npm run test:browser      # GE05-B multi-browser PNG worker suite
-npm run test:e2e          # Multi-browser Playwright E2E (v1/v2 deniable, expiration, PNG/BMP/JPEG, extract.html, Tor Safer/Safest, I2P HTTP, GhostPay, Help, mobile, iframe guard)
+npm run build:offline     # Multi-page web app -> dist-web/ + pure-Node deterministic bundles -> dist-offline/
+npm run check:dist        # Verify strict CSP, SHA-384 SRI, isolated policy-store chunk, zero sourcemaps/remote assets
+npm run test:browser      # GE05-B 3-browser PNG worker suite (12 checks x 3 engines)
+npm run test:e2e          # Multi-browser Playwright E2E (CSP, SRI, Tor Safer/Safest, I2P HTTP, GhostPay, WCAG, offline)
 ```
 
-## Licensing
+## Licensing & Supply Chain
 
-Runtime dependencies are restricted to exactly four pinned, permissive-licensed packages (`@noble/hashes@2.5.0`, `@noble/ciphers@2.5.0`, `@noble/curves@2.5.0`, `pako@3.0.3` — `MIT` and `MIT AND Zlib`); full third-party notices are bundled in [`THIRD_PARTY_LICENSES.txt`](THIRD_PARTY_LICENSES.txt) and verified by `npm run check:licenses`.
+Runtime dependencies are restricted to exactly four exact-pinned, permissive-licensed packages (`@noble/hashes@2.5.0`, `@noble/ciphers@2.5.0`, `@noble/curves@2.5.0`, `pako@3.0.3` — `MIT` and `MIT AND Zlib`), all `8` development dependencies are exact-pinned in [`package.json`](package.json) and [`package-lock.json`](package-lock.json), and full third-party notices are bundled in [`THIRD_PARTY_LICENSES.txt`](THIRD_PARTY_LICENSES.txt) and verified by `npm run check:licenses`.
+

@@ -20,6 +20,7 @@ import {
   type MetadataField,
   type MetadataHandlingMode,
 } from "../src/metadata/index.js";
+import { containsForbiddenMetadataValue } from "../src/metadata/key-guard.js";
 import type { Result } from "../src/shared/index.js";
 import { cat, chunk, makePng } from "./fixtures.js";
 
@@ -376,6 +377,89 @@ describe("Metadata, EXIF, PNG-meta, Validator & Filename seeded fuzzing (3,000 r
         },
       ),
       { seed: 20262005, numRuns: 600 },
+    );
+  });
+
+  it("key-guard blocks Unicode combining diacritics, zero-width chars, C2PA/JUMBF, and smuggled XMP/C2PA values (800 runs)", () => {
+    const disguisedRoots = ["C2PA", "JUMBF", "GPSLatitude", "BodySerialNumber", "MakerNote", "DigitalSignature", "CameraOwnerName"];
+    const spoofChars = ["\u0301", "\u200b", "\u200d", "\ufeff", "-", "_", ".", ":"];
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 0, max: disguisedRoots.length - 1 }),
+        fc.integer({ min: 0, max: spoofChars.length - 1 }),
+        fc.integer({ min: 1, max: 6 }),
+        fc.constantFrom(
+          "<?xpacket begin='\ufeff'?>",
+          "<x:xmpmeta xmlns:x='adobe:ns:meta/'>",
+          "urn:c2pa:manifest:sha256",
+          "xmlns:c2pa='http://c2pa.org/'",
+          "c2pa.assertions.actions",
+          "harmless image description",
+        ),
+        (rootIdx, chIdx, splitPos, val) => {
+          const root = disguisedRoots[rootIdx]!;
+          const ch = spoofChars[chIdx]!;
+          const at = Math.max(1, Math.min(root.length - 1, splitPos));
+          const obfuscated = `${root.slice(0, at)}${ch}${root.slice(at)}`;
+          expect(isForbiddenFabricationKey(obfuscated)).toBe(true);
+          const customRes = validateCustomMetadataFields([{ key: obfuscated, value: "safe" }]);
+          expect(customRes.ok).toBe(false);
+
+          const hasBadVal = val !== "harmless image description";
+          expect(containsForbiddenMetadataValue(val)).toBe(hasBadVal);
+          const valRes = validateCustomMetadataEntry({ key: "Description", value: val });
+          expect(valRes.ok).toBe(!hasBadVal);
+        },
+      ),
+      { seed: 20262006, numRuns: 800 },
+    );
+  });
+
+  it("planMetadataExport enforces ResolutionUnit 1/2/3, preservedOrientation bounds, EXIF:DateTime confirmation, and pHYs metrics (800 runs)", () => {
+    fc.assert(
+      fc.property(
+        fc.constantFrom<MetadataHandlingMode>("strip-all", "preserve-safe", "preserve-genuine-raw", "profile-and-user"),
+        fc.constantFrom<MetadataCarrierFormat>("png", "jpeg", "bmp"),
+        fc.constantFrom(undefined, 0, 1, 2, 3, 6, 8, 9, Number.NaN),
+        fc.constantFrom(undefined, 72, 96, 300),
+        fc.boolean(),
+        (mode, targetFormat, preservedOrientation, dpi, confirmDateTime) => {
+          const srcFields: MetadataField[] = [
+            { key: "EXIF:Make", category: "camera", sensitive: false, value: "Nikon", rawValue: "Nikon", container: "exif" },
+            { key: "EXIF:DateTime", category: "identifier-sensitive", sensitive: true, value: "2026:01:02 03:04:05", rawValue: "2026:01:02 03:04:05", container: "exif" },
+            { key: "EXIF:ResolutionUnit", category: "dimensions", sensitive: false, value: "3", rawValue: "3", container: "exif" },
+            { key: "EXIF:XResolution", category: "dimensions", sensitive: false, value: "118", rawValue: "118", container: "exif" },
+            { key: "EXIF:YResolution", category: "dimensions", sensitive: false, value: "118", rawValue: "118", container: "exif" },
+            { key: "PNG:iTXt:Description", category: "descriptive", sensitive: false, value: "café", rawValue: "café", container: "png-itxt" },
+          ];
+          const res = planMetadataExport(srcFields, {
+            mode,
+            profileId: mode === "profile-and-user" ? "cam-nikon" : undefined,
+            targetFormat,
+            outputWidth: 320,
+            outputHeight: 240,
+            dpi,
+            preservedOrientation,
+            allowConfirmedSensitiveKeys: confirmDateTime ? ["EXIF:DateTime"] : undefined,
+          });
+          assertWellFormedResult(res);
+          const validOri =
+            preservedOrientation === undefined ||
+            (Number.isInteger(preservedOrientation) && preservedOrientation >= 1 && preservedOrientation <= 8);
+          expect(res.ok).toBe(validOri);
+          if (res.ok) {
+            const keptDate = res.value.outputFields.some((f) => f.key === "EXIF:DateTime");
+            const shouldKeepDate = mode === "preserve-genuine-raw" && confirmDateTime && targetFormat !== "bmp";
+            expect(keptDate).toBe(shouldKeepDate);
+            if (targetFormat === "png" && res.value.pngAncillaryChunks) {
+              for (const ch of res.value.pngAncillaryChunks) {
+                expect(ch.type.length).toBe(4);
+              }
+            }
+          }
+        },
+      ),
+      { seed: 20262007, numRuns: 800 },
     );
   });
 });

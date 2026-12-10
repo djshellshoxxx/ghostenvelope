@@ -1,3 +1,4 @@
+import { isUint8Array } from "../shared/index.js";
 import { isSharedPngInput, pngDecodeFailure, validatePngDecode, type PngDecodeResult } from "./decode.js";
 import type { PngLimits } from "./preflight.js";
 
@@ -21,7 +22,13 @@ scope.onmessage = ({ data }): void => {
     result = pngDecodeFailure("DECODE_FAILED");
   } finally {
     // This is the worker-owned transferred copy, never the caller's buffer.
-    if (data?.bytes instanceof Uint8Array && !isSharedPngInput(data.bytes)) data.bytes.fill(0);
+    if (data && isUint8Array(data.bytes) && !isSharedPngInput(data.bytes)) {
+      try {
+        data.bytes.fill(0);
+      } catch {
+        // Ignore already-detached/read-only views.
+      }
+    }
   }
   scope.postMessage(result);
 };

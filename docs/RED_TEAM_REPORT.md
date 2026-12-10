@@ -128,3 +128,16 @@ Adversarial analysis identified **1 `HIGH`**, **7 `MEDIUM`**, **5 `LOW`**, and *
 
 - **Verified Defeated Attacks:** AEAD downgrade/switching, Invisible-Salamander `keyCommit` bypass, chunk truncation/reordering/nonce reuse, partial plaintext release before auth/claim, dummy HPKE `enc` distinguishing, slot-index timing oracles, `QuotaExceededError` DWK retention bypass, prototype pollution in flat JSON policy parser, PNG/BMP/JPEG/EXIF OOB/cyclic-IFD/Kraft/zip-bomb exploits, GPS/MakerNote/serial leakage in `strip-all`/`preserve-safe`, DOM XSS, auto-downloads, and network escape.
 - **Expected Inherent Offline Limitations (NOT Bugs):** Offline OS clock/storage/profile rollback on password-portable files; post-deletion offline password-verification oracle on `wrappedSlotSecret`; endpoint forensics on creator device; statistical steganalysis detectability & recompression fragility; JS RAM/clipboard lifetime; HTTP-only `.i2p` pure-JS AES timing caveat; compromised extensions/OS/hosting; and unverified unavailable OS/device environments (`docs/COMPATIBILITY_MATRIX.md`).
+
+---
+
+## 4. Final Hardening Audit Verification Addendum (`4619c01`, `3b1304f`, `e52e564`)
+
+Subsequent to PR #10 (`2708f27`), branch `feat/ge-v2-final-hardening-audit` (`2.0.0-alpha.1`) expanded adversarial red-team surface coverage prior to final release:
+
+- **Surface 12 — Worker IPC & Fallback Boundary (`tests/workers-fuzz.test.ts`):** `1,700` seeded runs (`20261201`–`20261203`) exercising worker protocol frame validation, malformed/untrusted message handling, crash recovery, and offline worker fallback bounds.
+- **500-Trial Seeded Async-IPC CAS Concurrency Fuzzer (`tests/policy-and-input-fuzz.test.ts`, seed `FUZZ_SEED + 5`):** Exhaustively interleaves concurrent multi-tab claims, deletions, revocations, and `__hwm` updates across `5,500` policy/input fuzz runs without exceeding `maxExtractions` or resurrecting tombstones.
+- **Expanded Parser, Metadata & Value-Level Anti-Fabrication Fuzzing:** Raised JPEG codec/DCT stego fuzzing to `8,200` runs (`20260101`–`20260108`), metadata/EXIF/PNG/key-guard fuzzing to `4,600` runs (`20262001`–`20262007`, covering [`src/metadata/key-guard.ts`](../src/metadata/key-guard.ts)), and deterministic seeding in `fuzz.test.ts` (`33,000` runs) and `sanitize.test.ts` (`1,000` runs) -> **`78,500` runs across 12 dedicated fuzz files (`82,000` total seeded runs repo-wide)**.
+- **Regression & Live Browser Adversarial Suites:** Added `tests/audit-regressions.test.ts` (`6` hardening suites covering duplicate `SOF2` component scans, multi-`0xFF` padding, decode timeout bounds, `TrailingAfterEOI`, `APP2/11/12/13` detection, GhostPay container limits, and `key-guard`), and upgraded `scripts/e2e-app.mjs` across Chromium, Firefox, and WebKit to actively fail on any `securitypolicyviolation`, missing/mismatched SHA-384 SRI attribute, accepted tampered GhostPay `.gpr.json`, or broken worker-realm Tor Safer / I2P shim.
+- **Non-External-Audit Reiteration:** As before, these internal AI-assisted red-team checks and automated harnesses do **not** replace an independent external third-party human cryptographic security audit.
+

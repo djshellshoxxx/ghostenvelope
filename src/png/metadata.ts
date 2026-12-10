@@ -93,6 +93,7 @@ function extractTextPreview(bytes: Uint8Array, dataStart: number, byteLength: nu
 export function inspectPngMetadata(
   input: Uint8Array,
   limits?: Partial<PngLimits>,
+  options?: { readonly skipCrc?: boolean },
 ): Result<PngMetadataReport> {
   const effectiveLimits = resolveAppLimits(limits);
 
@@ -107,7 +108,7 @@ export function inspectPngMetadata(
   const bytes =
     raw instanceof Uint8Array ? raw : new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
 
-  const preflight = validatePngPreflight(bytes, effectiveLimits);
+  const preflight = validatePngPreflight(bytes, effectiveLimits, options);
   if (!preflight.ok) {
     return err(
       preflight.error.code,

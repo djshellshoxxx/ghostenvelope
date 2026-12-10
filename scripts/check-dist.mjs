@@ -1,4 +1,5 @@
-import { readdirSync, readFileSync, statSync, existsSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 
 const ROOT = resolve(process.cwd());
@@ -72,6 +73,32 @@ for (const entry of REQUIRED_HTML_ENTRYPOINTS) {
   }
 }
 
+function sha384SriForFile(relAssetPath) {
+  const cleanRel = relAssetPath.replace(/^\.\//, "");
+  const fullPath = resolve(DIST, cleanRel);
+  if (!fullPath.startsWith(DIST) || !existsSync(fullPath)) {
+    return null;
+  }
+  const bytes = readFileSync(fullPath);
+  return `sha384-${createHash("sha384").update(bytes).digest("base64")}`;
+}
+
+function verifyTagSri(relHtml, tag, assetPath) {
+  const intMatch = tag.match(/\bintegrity\s*=\s*["'](sha384-[A-Za-z0-9+/=]+)["']/i);
+  if (!intMatch) {
+    errors.push(`${relHtml}: asset "${assetPath}" is missing sha384 SRI integrity attribute`);
+    return;
+  }
+  const expected = sha384SriForFile(assetPath);
+  if (!expected) {
+    errors.push(`${relHtml}: referenced asset "${assetPath}" missing from dist-web/`);
+    return;
+  }
+  if (intMatch[1] !== expected) {
+    errors.push(`${relHtml}: SRI mismatch for "${assetPath}" (${intMatch[1]} !== ${expected})`);
+  }
+}
+
 function validateHtmlArtifact(rel, html) {
   const cspMatch = html.match(/<meta\s+http-equiv="Content-Security-Policy"\s+content="([^"]+)"/i);
   if (!cspMatch) {
@@ -97,6 +124,49 @@ function validateHtmlArtifact(rel, html) {
   if (activeExternal) {
     errors.push(`${rel} references external or protocol-relative active asset: ${activeExternal.join(", ")}`);
   }
+
+  let scriptCount = 0;
+  let stylesheetCount = 0;
+  const workerPreloads = [];
+
+  for (const m of html.matchAll(/<script\b[^>]*>/gi)) {
+    const tag = m[0];
+    const srcMatch = tag.match(/\bsrc\s*=\s*["']([^"']+)["']/i);
+    if (!srcMatch) continue;
+    scriptCount++;
+    verifyTagSri(rel, tag, srcMatch[1]);
+  }
+
+  for (const m of html.matchAll(/<link\b[^>]*>/gi)) {
+    const tag = m[0];
+    const relMatch = tag.match(/\brel\s*=\s*["']([^"']+)["']/i);
+    const hrefMatch = tag.match(/\bhref\s*=\s*["']([^"']+)["']/i);
+    if (!relMatch || !hrefMatch) continue;
+    const relType = relMatch[1].toLowerCase();
+    if (relType === "stylesheet") {
+      stylesheetCount++;
+      verifyTagSri(rel, tag, hrefMatch[1]);
+    } else if (relType === "modulepreload") {
+      workerPreloads.push(hrefMatch[1]);
+      verifyTagSri(rel, tag, hrefMatch[1]);
+    }
+  }
+
+  if (scriptCount === 0) {
+    errors.push(`${rel}: expected at least 1 external script tag`);
+  }
+  if (stylesheetCount === 0) {
+    errors.push(`${rel}: expected at least 1 stylesheet link tag`);
+  }
+  if (
+    workerPreloads.length !== 2 ||
+    !workerPreloads.some((p) => /crypto-worker-[A-Za-z0-9_-]+\.js$/.test(p)) ||
+    !workerPreloads.some((p) => /stego-worker-[A-Za-z0-9_-]+\.js$/.test(p))
+  ) {
+    errors.push(
+      `${rel}: expected 2 worker modulepreloads (crypto-worker & stego-worker), got: ${workerPreloads.join(", ") || "none"}`,
+    );
+  }
 }
 
 const files = walk(DIST);
@@ -105,6 +175,10 @@ let htmlFileCount = 0;
 
 for (const file of files) {
   const rel = relative(DIST, file).replace(/\\/g, "/");
+  if (rel.endsWith(".map")) {
+    errors.push(`${rel}: sourcemap files are forbidden in production dist-web/`);
+    continue;
+  }
   if (!/\.(js|mjs|css|html|svg)$/.test(rel)) continue;
   const content = readFileSync(file, "utf8");
 
@@ -133,14 +207,19 @@ for (const file of files) {
   }
 
   if (rel.endsWith(".css")) {
-    if (/@import\s+url\s*\(\s*["']?(?:https?:)?\/\//i.test(content) || /url\s*\(\s*["']?(?:https?:)?\/\//i.test(content)) {
+    if (
+      /@import\s+url\s*\(\s*["']?(?:https?:)?\/\//i.test(content) ||
+      /url\s*\(\s*["']?(?:https?:)?\/\//i.test(content)
+    ) {
       errors.push(`${rel}: references remote or protocol-relative CSS resource`);
     }
   }
 }
 
 if (policyStoreChunkCount === 0) {
-  errors.push("dist-web/assets/policy-store-*.js chunk missing (src/policy-store/ must be isolated via manualChunks)");
+  errors.push(
+    "dist-web/assets/policy-store-*.js chunk missing (src/policy-store/ must be isolated via manualChunks)",
+  );
 }
 
 if (errors.length > 0) {
@@ -150,5 +229,5 @@ if (errors.length > 0) {
 }
 
 console.log(
-  `Static dist-web verification PASSED (${files.length} artifacts checked, ${htmlFileCount} HTML entrypoints CSP-verified, ${policyStoreChunkCount} isolated policy-store chunk, zero remote runtime assets).`,
+  `Static dist-web verification PASSED (${files.length} artifacts checked, ${htmlFileCount} HTML entrypoints CSP+SRI-verified, ${policyStoreChunkCount} isolated policy-store chunk, zero sourcemaps, zero remote runtime assets).`,
 );

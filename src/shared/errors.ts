@@ -55,11 +55,29 @@ const arrayBufferByteLengthGetter = Object.getOwnPropertyDescriptor(
   ArrayBuffer.prototype,
   "byteLength",
 )?.get;
-
-const typedArrayTagGetter = Object.getOwnPropertyDescriptor(
-  Object.getPrototypeOf(Uint8Array.prototype),
-  Symbol.toStringTag,
+const arrayBufferDetachedGetter = Object.getOwnPropertyDescriptor(
+  ArrayBuffer.prototype,
+  "detached",
 )?.get;
+
+const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype) as object | null;
+const typedArrayTagGetter = typedArrayPrototype
+  ? Object.getOwnPropertyDescriptor(typedArrayPrototype, Symbol.toStringTag)?.get
+  : undefined;
+const typedArrayBufferGetter = typedArrayPrototype
+  ? Object.getOwnPropertyDescriptor(typedArrayPrototype, "buffer")?.get
+  : undefined;
+
+function getUint8ArrayBackingBuffer(input: Uint8Array): ArrayBufferLike | undefined {
+  if (!typedArrayBufferGetter) {
+    return input.buffer;
+  }
+  try {
+    return typedArrayBufferGetter.call(input) as ArrayBufferLike;
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * Cross-realm safe Uint8Array brand check. Callers refusing SharedArrayBuffer
@@ -75,11 +93,37 @@ export function isUint8Array(value: unknown): value is Uint8Array {
 }
 
 /**
- * Cross-realm safe SharedArrayBuffer check using intrinsic ArrayBuffer getter.
+ * Returns `true` when `input` wraps a detached `ArrayBuffer` (or invalid backing buffer).
+ */
+export function isDetachedBuffer(input: Uint8Array): boolean {
+  if (!isUint8Array(input)) {
+    return true;
+  }
+  const backing = getUint8ArrayBackingBuffer(input);
+  if (!backing) {
+    return true;
+  }
+  if (!arrayBufferDetachedGetter || !arrayBufferByteLengthGetter) {
+    return false;
+  }
+  try {
+    arrayBufferByteLengthGetter.call(backing);
+    return Boolean(arrayBufferDetachedGetter.call(backing));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Cross-realm safe SharedArrayBuffer check using intrinsic TypedArray & ArrayBuffer getters.
  */
 export function isSharedBuffer(input: Uint8Array): boolean {
+  const backing = getUint8ArrayBackingBuffer(input);
+  if (!backing || !arrayBufferByteLengthGetter) {
+    return true;
+  }
   try {
-    arrayBufferByteLengthGetter!.call(input.buffer);
+    arrayBufferByteLengthGetter.call(backing);
     return false;
   } catch {
     return true;
@@ -89,11 +133,16 @@ export function isSharedBuffer(input: Uint8Array): boolean {
 /**
  * Best-effort buffer zeroization. JavaScript runtimes and garbage collection
  * do not guarantee physical RAM erasure, but zeroing reduces residual exposure.
+ * Skips SharedArrayBuffer and detached views and never aborts wiping later buffers.
  */
 export function wipeBytes(...buffers: Array<Uint8Array | undefined | null>): void {
   for (const buf of buffers) {
-    if (buf && isUint8Array(buf) && !isSharedBuffer(buf)) {
-      buf.fill(0);
+    if (buf && isUint8Array(buf) && !isSharedBuffer(buf) && !isDetachedBuffer(buf)) {
+      try {
+        buf.fill(0);
+      } catch {
+        // Ignore unexpected post-transfer detached/read-only views so subsequent wipes proceed.
+      }
     }
   }
 }

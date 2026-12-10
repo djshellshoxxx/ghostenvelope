@@ -36,4 +36,11 @@
 - [x] Phase 15 I2P HTTP-only non-secure-context simulated qualification complete across all 3 engines (`/i2p-subpath/ghostenvelope/`, `crypto.subtle`/`clipboard`/`locks`/`caches`/`randomUUID` removed; live I2P router honestly marked `UNVERIFIED`)
 - [x] Phase 16 Independent Red-Team Audit complete (`92aa7822`: 0 Critical, 1 High, 7 Medium, 5 Low, 1 Info — 14/14 remediated & documented in [`RED_TEAM_REPORT.md`](RED_TEAM_REPORT.md))
 - [x] Phase 17 Independent Blue-Team Audit & Remediation Loop complete (`5d25b36e` + `3c3a221a` + `054599c0` Final Sign-Off: **PASS**, 0 release-blocking findings remaining; AI-assisted review explicitly distinguished from external human certification in [`BLUE_TEAM_REPORT.md`](BLUE_TEAM_REPORT.md))
-- [ ] Phase 18 CI checks green across Chromium/Firefox/WebKit on PR #10, PR #10 merged to `main`, and live GitHub Pages (`index.html`, `extract.html`, `offline/SHA256SUMS.txt`) verified *(executing immediately upon PR #10 push)*
+- [x] Phase 18 PR #10 merged to `main` (`2708f27`) with all CI checks passing
+
+## Phase 19 — Final `2.0.0-alpha.1` Hardening Audit, Supply-Chain Lock & Final Release (`feat/ge-v2-final-hardening-audit`)
+- [x] Phases 1–4 comprehensive code audit & hardening across crypto, envelopes, policy-store, workers, carriers/codecs, `src/metadata/key-guard.ts`, GhostPay, standalone extractor, and WCAG 2.2 AA (`4619c01`)
+- [x] Phase 5 supply-chain & build hardening (`2.0.0-alpha.1`, `.nvmrc` Node `22`, exact-pinned runtime + dev dependencies, ESLint `no-restricted-globals`, TypeScript AST boundary check over `89` files + transitive `extract-main.ts` isolation, SHA-384 SRI on `<script>`/`<link>`/worker modulepreloads, pure-Node `.tar.gz`/`.zip` offline packager + 14-file `MANIFEST.sha256`, SHA-pinned `ci.yml`/`pages.yml`/`release.yml`, `3b1304f`)
+- [x] Phase 6 expanded fuzzing (`78,500` runs across `12` fuzz files incl. `tests/workers-fuzz.test.ts` & `500`-trial async CAS fuzzer; `82,000` seeded runs repo-wide), `6` `audit-regressions` suites, `8/8` stress tests incl. `16 Mpx` Test #8, `test:browser` (`12 × 3`), and 3-browser CSP/SRI/WCAG/worker-shim E2E (`e52e564`; `36/36` files, `584/584` tests PASS)
+- [ ] Phase 7 doc sync, post-doc verification gate, PR -> `main` CI green, merge, and live GitHub Pages (`index.html`, `extract.html`, live SHA-384 SRI digests, `offline/SHA256SUMS.txt`) verified *(executing in current release wave)*
+

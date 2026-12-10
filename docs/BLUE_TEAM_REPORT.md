@@ -75,3 +75,16 @@ All 14 remediations were independently verified closed (`SEC-01` mid-Argon2id ca
 4. **Steganography Limits:** PNG (`GES1`), BMP (`GES1`), and JPEG (`GEJ1`) steganography are NOT forensically undetectable against statistical steganalysis and do NOT survive lossy recompression, resizing, or social-media transcoding.
 5. **Qualification Environment Gaps:** Real Windows/macOS/iOS/Android devices, real Safari, real Tor Browser binaries, and live I2P routers remain honestly marked `UNVERIFIED (Environment Unavailable)` in [`docs/COMPATIBILITY_MATRIX.md`](COMPATIBILITY_MATRIX.md).
 6. **External Audit Blocker:** Independent third-party human cryptographic certification remains an explicit prerequisite before high-stakes / life-safety use.
+
+---
+
+## 4. Final Hardening Audit Addendum (Phases 1–6: `4619c01`, `3b1304f`, `e52e564`)
+
+Following PR #10 merge (`2708f27`), branch `feat/ge-v2-final-hardening-audit` (`2.0.0-alpha.1`) added structural defensive and supply-chain controls verified across CI and 3-browser Playwright runs:
+
+- **Compiler-AST Module & Global Boundary Gate (`scripts/check-boundaries.mjs`):** Replaced lexer-only scanning with TypeScript `ts.createSourceFile` AST traversal across all `89` modules under `src/`, checking static/dynamic/type/`new Worker(...)` specifiers, dot/bracket property accesses, and transitive BFS isolation confirming `src/extract-main.ts` never pulls in `{create,help,about,verify,ghostpay}-view.ts`. Paired with `eslint.config.mjs` `no-restricted-globals` banning `fetch`, `XMLHttpRequest`, `WebSocket`, `EventSource`, `BroadcastChannel`, `SharedWorker`, `indexedDB`, and `sessionStorage` across `src/**/*.ts`.
+- **Mandatory SHA-384 Subresource Integrity (`vite.config.ts` & `scripts/check-dist.mjs`):** Build-time injection + verification of `integrity="sha384-..."` and `crossorigin="anonymous"` on all `<script>`, `<link rel="stylesheet">`, and worker `<link rel="modulepreload">` tags across both `index.html` and `extract.html`, plus zero-sourcemap enforcement.
+- **Exact Supply-Chain Pinning & Action SHA Pinning (`package.json`, `scripts/check-licenses.mjs`, `.nvmrc`, `.github/workflows/{ci,pages,release}.yml`):** Exact-pinned all `4` production dependencies and all `8` devDependencies (`npm ci --ignore-scripts` + lockfile `integrity` enforcement + Node `22` `.nvmrc`), and pinned all GitHub Actions in `ci.yml`, `pages.yml`, and `release.yml` to verified 40-char commit SHAs.
+- **Pure-Node Deterministic Offline Packager (`scripts/build-offline.mjs`):** Replaced OS `tar`/Python helpers with pure-Node POSIX ustar `.tar.gz` and `.zip` builders plus an inner 14-file `ghostenvelope-offline/MANIFEST.sha256`, verified byte-identical across consecutive builds (`diff -u` exit `0`) and boot-tested in Playwright after extracting both `.tar.gz` and `.zip`.
+- **AI-Assisted Engineering Boundary:** All Phase 1–7 defensive verifications remain internal AI-assisted reviews and automated harnesses; GhostEnvelope has **NOT** yet undergone an independent external third-party human cryptographic firm audit.
+

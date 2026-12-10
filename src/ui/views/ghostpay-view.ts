@@ -243,7 +243,7 @@ async function readFileBounded(
     return err("RESOURCE_LIMIT", reason, message);
   }
   try {
-    const bytes = await readFileAsBytes(file);
+    const bytes = await readFileAsBytes(file, maxBytes);
     if (bytes.byteLength > maxBytes) {
       wipeBytes(bytes);
       return err("RESOURCE_LIMIT", reason, message);
@@ -2123,6 +2123,7 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
       `Download ${outFilename}`,
     );
     downloadBtn.addEventListener("click", () => {
+      const myGen = clearGeneration;
       void (async () => {
         const confirmed = await showConfirmDialog({
           title: "Confirm Local Envelope Download",
@@ -2135,7 +2136,7 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
           ],
           confirmLabel: `Download ${outFilename}`,
         });
-        if (confirmed && createOutputGenvBytes === envelopeBytes) {
+        if (confirmed && myGen === clearGeneration && createOutputGenvBytes === envelopeBytes) {
           triggerLocalDownload(envelopeBytes, outFilename, "application/octet-stream", session);
         }
       })();
@@ -2197,6 +2198,7 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
       `Download ${outFilename}`,
     );
     downloadBtn.addEventListener("click", () => {
+      const myGen = clearGeneration;
       void (async () => {
         const confirmed = await showConfirmDialog({
           title: "Confirm Local Concealed PNG Download",
@@ -2209,7 +2211,7 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
           ],
           confirmLabel: `Download ${outFilename}`,
         });
-        if (confirmed && createOutputPngResult === embedResult) {
+        if (confirmed && myGen === clearGeneration && createOutputPngResult === embedResult) {
           triggerLocalDownload(embedResult.outputPng, outFilename, "image/png", session);
         }
       })();
@@ -3049,6 +3051,7 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
 
     exportBtn.addEventListener("click", () => {
       if (!checkOpenEnvelopeNotExpired(opened)) return;
+      const myGen = clearGeneration;
       void (async () => {
         const badgeLabel = GHOSTPAY_TRUST_BADGES[inspection.trustStatus].label;
         const confirmed = await showConfirmDialog({
@@ -3068,7 +3071,14 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
           cancelLabel: "Cancel",
           danger: isInvalidSig,
         });
-        if (!confirmed || openInspection !== inspection || openOpenedEnvelope !== opened) return;
+        if (
+          !confirmed ||
+          myGen !== clearGeneration ||
+          openInspection !== inspection ||
+          openOpenedEnvelope !== opened
+        ) {
+          return;
+        }
         if (!checkOpenEnvelopeNotExpired(opened)) return;
         triggerLocalDownload(
           inspection.rawCanonicalBytes,

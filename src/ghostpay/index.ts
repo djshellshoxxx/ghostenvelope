@@ -54,6 +54,9 @@ export async function inspectGhostPayArtifact(
   bytes: Uint8Array,
   opts?: GhostPayInspectOptions,
 ): Promise<Result<GhostPayInspection>> {
+  if (opts?.signal?.aborted) {
+    return err("CANCELLED", "GHOSTPAY_UNLOCK_CANCELLED", "GhostPay inspection was cancelled.");
+  }
   if (!isUint8Array(bytes) || isSharedBuffer(bytes)) {
     return err("GHOSTPAY_VALIDATION_FAILED", "INVALID_BUFFER", "GhostPay artifact must be a non-shared Uint8Array.");
   }

@@ -16,7 +16,6 @@ import {
   MAX_CHUNK_SIZE_EXP,
   MAX_RECIPIENT_SLOTS,
   MIN_CHUNK_SIZE_EXP,
-  PAYLOAD_KIND_ID,
   PER_KIND_MAX_PAYLOAD_BYTES,
   SLOT_HPKE_BODY_BYTES,
   SLOT_PW_BODY_BYTES,
@@ -29,6 +28,7 @@ import {
   err,
   isUint8Array,
   isSharedBuffer,
+  isPayloadKind,
   decodeUtf8Strict,
   wipeBytes,
 } from "../shared/index.js";
@@ -98,7 +98,7 @@ export async function sealEnvelope(
     return err("MALFORMED_ENVELOPE", "INVALID_SEAL_REQUEST", "Seal request must be an object.");
   }
 
-  if (PAYLOAD_KIND_ID[req.kind] === undefined) {
+  if (!isPayloadKind(req.kind)) {
     return err("UNSUPPORTED_VERSION", "UNSUPPORTED_PAYLOAD_KIND", "Unsupported payload kind.");
   }
 
@@ -257,49 +257,50 @@ export async function sealEnvelope(
     const unpaddedTotal = innerHeaderLen + payloadBytes.byteLength;
     const paddingLength = padded ? computePaddingLength(unpaddedTotal) : 0;
 
-    let innerHeader: Uint8Array;
-    if (paddingLength === 0) {
-      innerHeader = probeHeaderRes.value;
-    } else {
-      wipeBytes(probeHeaderRes.value);
-      const innerHeaderRes = encodeInnerHeader({
-        kind: req.kind,
-        filename,
-        mimeType,
-        payloadLength: payloadBytes.byteLength,
-        paddingLength,
-      });
-      if (!innerHeaderRes.ok) {
-        if (ownsPayloadBuffer) wipeBytes(payloadBytes);
-        return innerHeaderRes;
-      }
-      innerHeader = innerHeaderRes.value;
-    }
-    const totalInnerBytes = unpaddedTotal + paddingLength;
-    const chunkCount = Math.ceil(totalInnerBytes / chunkSizeBytes);
-
-    // Build 28-byte Header Base.
-    const headerBase = new Uint8Array(GENV_HEADER_BASE_BYTES);
-    headerBase[0] = GENV_MAGIC[0];
-    headerBase[1] = GENV_MAGIC[1];
-    headerBase[2] = GENV_MAGIC[2];
-    headerBase[3] = GENV_MAGIC[3];
-    headerBase[4] = GENV_VERSION;
-    headerBase[5] = aeadId;
-    headerBase[6] = padded ? 0x01 : 0x00;
-    headerBase[7] = chunkSizeExp;
-    headerBase.set(randomBytes(16), 8);
-    headerBase[24] = preparedRecipients.length;
-    headerBase[25] = 0x00;
-    headerBase[26] = 0x00;
-    headerBase[27] = 0x00;
-
-    const fk = randomBytes(32);
+    let innerHeader: Uint8Array | undefined;
+    let fk: Uint8Array | undefined;
     let payloadKey: Uint8Array | undefined;
     let noncePrefix: Uint8Array | undefined;
     let chunkBuf: Uint8Array | undefined;
 
     try {
+      if (paddingLength === 0) {
+        innerHeader = probeHeaderRes.value;
+      } else {
+        wipeBytes(probeHeaderRes.value);
+        const innerHeaderRes = encodeInnerHeader({
+          kind: req.kind,
+          filename,
+          mimeType,
+          payloadLength: payloadBytes.byteLength,
+          paddingLength,
+        });
+        if (!innerHeaderRes.ok) {
+          return innerHeaderRes;
+        }
+        innerHeader = innerHeaderRes.value;
+      }
+      const totalInnerBytes = unpaddedTotal + paddingLength;
+      const chunkCount = Math.ceil(totalInnerBytes / chunkSizeBytes);
+
+      // Build 28-byte Header Base.
+      const headerBase = new Uint8Array(GENV_HEADER_BASE_BYTES);
+      headerBase[0] = GENV_MAGIC[0];
+      headerBase[1] = GENV_MAGIC[1];
+      headerBase[2] = GENV_MAGIC[2];
+      headerBase[3] = GENV_MAGIC[3];
+      headerBase[4] = GENV_VERSION;
+      headerBase[5] = aeadId;
+      headerBase[6] = padded ? 0x01 : 0x00;
+      headerBase[7] = chunkSizeExp;
+      headerBase.set(randomBytes(16), 8);
+      headerBase[24] = preparedRecipients.length;
+      headerBase[25] = 0x00;
+      headerBase[26] = 0x00;
+      headerBase[27] = 0x00;
+
+      fk = randomBytes(32);
+
       const slotBuffers: Uint8Array[] = [];
       let totalSlotBytes = 0;
 
@@ -422,7 +423,12 @@ export async function sealEnvelope(
         const chunkNonce = buildChunkNonce(noncePrefix, chunkIdx, isFinal);
         const chunkAad = buildChunkAad(headerHash, chunkIdx, isFinal, ptLen);
 
-        const ctRes = await aeadEncrypt(aead, payloadKey, chunkNonce, chunkPlaintext, chunkAad);
+        let ctRes;
+        try {
+          ctRes = await aeadEncrypt(aead, payloadKey, chunkNonce, chunkPlaintext, chunkAad);
+        } finally {
+          wipeBytes(chunkNonce);
+        }
         if (!ctRes.ok) return ctRes;
 
         out[outPos] = isFinal ? 0x01 : 0x00;

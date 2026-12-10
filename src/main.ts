@@ -80,10 +80,11 @@ export function mountApp(): void {
   const navButtons = new Map<ViewId, HTMLButtonElement>();
   const mainEl = el("main", { id: "main-content", class: "main-content", tabindex: "-1" });
 
-  const themeBtn = el("button", { type: "button", class: "btn" }, "Light theme");
+  const themeBtn = el("button", { type: "button", class: "btn", "aria-pressed": "false" }, "Light theme");
   themeBtn.addEventListener("click", () => {
     session.toggleTheme();
     const t = session.getState().theme;
+    themeBtn.setAttribute("aria-pressed", t === "light" ? "true" : "false");
     themeBtn.textContent = t === "dark" ? "Light theme" : "Dark theme";
     statusRegion.textContent = `Switched to ${t} theme.`;
   });

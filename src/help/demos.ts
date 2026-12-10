@@ -56,6 +56,9 @@ export interface FingerprintDemoResult {
   readonly explanation: string;
 }
 
+export const MAX_TAMPER_DEMO_CHARS = 4_096;
+export const MAX_FINGERPRINT_DEMO_CHARS = 256;
+
 const utf8Encoder = new TextEncoder();
 const FINGERPRINT_FORMAT_RE = /^[0-9A-F]{4}(?:-[0-9A-F]{4}){7}$/;
 
@@ -124,7 +127,12 @@ export function calculateCarrierCapacityDemo(
  * invalidates integrity verification and prevents plaintext release.
  */
 export function simulateBitFlipDemo(message: string, flipByteIndex: number): TamperDemoResult {
-  const safeText = typeof message === "string" ? message : "";
+  const safeText =
+    typeof message === "string"
+      ? message.length > MAX_TAMPER_DEMO_CHARS
+        ? message.slice(0, MAX_TAMPER_DEMO_CHARS)
+        : message
+      : "";
   const originalBytes = utf8Encoder.encode(safeText);
   const origCrc = crc32(originalBytes).toString(16).padStart(8, "0").toUpperCase();
 
@@ -176,8 +184,18 @@ export function simulateBitFlipDemo(message: string, flipByteIndex: number): Tam
  * character-by-character verification.
  */
 export function simulateFingerprintComparisonDemo(fpA: string, fpB: string): FingerprintDemoResult {
-  const normalizedA = typeof fpA === "string" ? fpA.trim().toUpperCase() : "";
-  const normalizedB = typeof fpB === "string" ? fpB.trim().toUpperCase() : "";
+  const normalizedA =
+    typeof fpA === "string"
+      ? (fpA.length > MAX_FINGERPRINT_DEMO_CHARS ? fpA.slice(0, MAX_FINGERPRINT_DEMO_CHARS) : fpA)
+          .trim()
+          .toUpperCase()
+      : "";
+  const normalizedB =
+    typeof fpB === "string"
+      ? (fpB.length > MAX_FINGERPRINT_DEMO_CHARS ? fpB.slice(0, MAX_FINGERPRINT_DEMO_CHARS) : fpB)
+          .trim()
+          .toUpperCase()
+      : "";
   const isValidFormatA = FINGERPRINT_FORMAT_RE.test(normalizedA);
   const isValidFormatB = FINGERPRINT_FORMAT_RE.test(normalizedB);
 

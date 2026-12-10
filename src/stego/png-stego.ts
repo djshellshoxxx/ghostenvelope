@@ -121,18 +121,22 @@ export function inspectPngCarrier(
     return err("CANCELLED", "INSPECT_CANCELLED", "PNG carrier inspection cancelled.");
   }
 
-  const metaRes = inspectPngMetadata(pngBytes, options?.limits);
-  if (!metaRes.ok) {
-    return metaRes;
-  }
-
   const decodeRes = decodePngToRgba8(pngBytes, options);
   if (!decodeRes.ok) {
     return decodeRes;
   }
 
-  const { info, rgba } = decodeRes.value;
+  const { info, rgba, ancillaryChunkTypes } = decodeRes.value;
   try {
+    let ancillaryChunks: readonly AncillaryChunkInfo[] = [];
+    if (ancillaryChunkTypes.length > 0) {
+      const metaRes = inspectPngMetadata(pngBytes, options?.limits, { skipCrc: true });
+      if (!metaRes.ok) {
+        return metaRes;
+      }
+      ancillaryChunks = metaRes.value.ancillaryChunks;
+    }
+
     const eligiblePixels = countEligibleOpaquePixels(rgba);
     const capacity1BitBytes = calculateStegoCapacityBytes(eligiblePixels, 1);
     const capacity2BitBytes = calculateStegoCapacityBytes(eligiblePixels, 2);
@@ -148,7 +152,7 @@ export function inspectPngCarrier(
       capacity1BitBytes,
       capacity2BitBytes,
       hasStandardStegoHeader,
-      ancillaryChunks: metaRes.value.ancillaryChunks,
+      ancillaryChunks,
     });
   } finally {
     wipeBytes(rgba);
@@ -313,6 +317,27 @@ function embedIntoOwnedRgba8ToPng(
   });
 }
 
+export function embedEnvelopeInOwnedRgba8ToPng(
+  width: number,
+  height: number,
+  ownedRgba: Uint8Array,
+  envelopeBytes: Uint8Array,
+  embedOpts?: StegoEmbedOptions,
+  codecOpts?: PngCodecOptions,
+  onProgress?: StegoProgressCallback,
+): Result<StegoEmbedResult> {
+  return runEmbedRgba8ToPng(
+    width,
+    height,
+    ownedRgba,
+    envelopeBytes,
+    true,
+    embedOpts,
+    codecOpts,
+    onProgress,
+  );
+}
+
 /**
  * Embed a structurally valid encrypted `GENV` v1 or v2 envelope directly into
  * pre-decoded / pre-transformed non-premultiplied RGBA8 pixels, emit a canonical
@@ -329,90 +354,120 @@ export function embedEnvelopeInRgba8ToPng(
   codecOpts?: PngCodecOptions,
   onProgress?: StegoProgressCallback,
 ): Result<StegoEmbedResult> {
-  // Encrypt-first invariant: reject any non-Uint8Array, shared, or non-GENV input.
-  const envRes = validateGes1Envelope(envelopeBytes);
-  if (!envRes.ok) return envRes;
-  const envelope = envRes.value;
-
-  if (embedOpts !== undefined && (embedOpts === null || typeof embedOpts !== "object")) {
-    return err("MALFORMED_CARRIER", "INVALID_STEGO_OPTIONS", "Steganography options must be an object.");
-  }
-  const lsbRes = validateGes1LsbDepth(embedOpts?.lsbDepth);
-  if (!lsbRes.ok) return lsbRes;
-  const lsbDepth = lsbRes.value;
-
-  const placementCheck = validateGes1PlacementOptions(
-    embedOpts?.placement,
-    embedOpts?.placementKey,
-  );
-  if (!placementCheck.ok) return placementCheck;
-  const { placement, placementKey } = placementCheck.value;
-
-  if (codecOpts?.signal?.aborted) {
-    return err("CANCELLED", "EMBED_CANCELLED", "PNG steganographic embedding cancelled.");
-  }
-
-  if (!isUint8Array(rgba)) {
-    return err("UNSUPPORTED_FORMAT", "NOT_BYTES", "RGBA buffer is not a Uint8Array.");
-  }
-  if (isSharedBuffer(rgba)) {
-    return err("UNSUPPORTED_FORMAT", "SHARED_INPUT", "SharedArrayBuffer input is not supported.");
-  }
-  if (!Number.isSafeInteger(width) || width < 1 || !Number.isSafeInteger(height) || height < 1) {
-    return err(
-      "MALFORMED_CARRIER",
-      "INVALID_DIMENSIONS",
-      "PNG dimensions must be positive safe integers.",
-    );
-  }
-  const maxWidth = codecOpts?.limits?.maxWidth ?? APP_PNG_LIMITS.maxWidth;
-  const maxHeight = codecOpts?.limits?.maxHeight ?? APP_PNG_LIMITS.maxHeight;
-  const maxPixels = codecOpts?.limits?.maxPixels ?? APP_PNG_LIMITS.maxPixels;
-  if (width > maxWidth || height > maxHeight) {
-    return err("RESOURCE_LIMIT", "DIMENSION_TOO_LARGE", "Image dimension exceeds PNG limit.");
-  }
-  if (BigInt(width) * BigInt(height) > BigInt(maxPixels)) {
-    return err("RESOURCE_LIMIT", "TOO_MANY_PIXELS", "Pixel count exceeds PNG limit.");
-  }
-  if (rgba.length !== width * height * 4) {
-    return err(
-      "MALFORMED_CARRIER",
-      "INVALID_PIXEL_BUFFER",
-      "RGBA buffer length does not match image dimensions.",
-    );
-  }
-
-  const rawRgba: ArrayBufferView = rgba;
-  const pixels =
-    rawRgba instanceof Uint8Array
-      ? rawRgba
-      : new Uint8Array(rawRgba.buffer, rawRgba.byteOffset, rawRgba.byteLength);
-
-  // Check capacity before allocating working copy.
-  const eligiblePixels = countEligibleOpaquePixels(pixels);
-  const capacityMaxBytes = calculateStegoCapacityBytes(eligiblePixels, lsbDepth);
-  if (envelope.length > capacityMaxBytes) {
-    return err(
-      "CAPACITY_EXCEEDED",
-      "CAPACITY_EXCEEDED",
-      "Envelope exceeds PNG carrier steganographic capacity.",
-    );
-  }
-
-  const workRgba = pixels.slice();
-  return embedIntoOwnedRgba8ToPng(
+  return runEmbedRgba8ToPng(
     width,
     height,
-    workRgba,
-    envelope,
-    lsbDepth,
-    placement,
-    placementKey,
-    resolvePngEncodeOptions(embedOpts),
-    [],
+    rgba,
+    envelopeBytes,
+    false,
+    embedOpts,
     codecOpts,
     onProgress,
   );
+}
+
+function runEmbedRgba8ToPng(
+  width: number,
+  height: number,
+  rgba: Uint8Array,
+  envelopeBytes: Uint8Array,
+  takeOwnership: boolean,
+  embedOpts?: StegoEmbedOptions,
+  codecOpts?: PngCodecOptions,
+  onProgress?: StegoProgressCallback,
+): Result<StegoEmbedResult> {
+  let validatedOwnBuffer = false;
+  try {
+    // Encrypt-first invariant: reject any non-Uint8Array, shared, or non-GENV input.
+    const envRes = validateGes1Envelope(envelopeBytes);
+    if (!envRes.ok) return envRes;
+    const envelope = envRes.value;
+
+    if (embedOpts !== undefined && (embedOpts === null || typeof embedOpts !== "object")) {
+      return err("MALFORMED_CARRIER", "INVALID_STEGO_OPTIONS", "Steganography options must be an object.");
+    }
+    const lsbRes = validateGes1LsbDepth(embedOpts?.lsbDepth);
+    if (!lsbRes.ok) return lsbRes;
+    const lsbDepth = lsbRes.value;
+
+    const placementCheck = validateGes1PlacementOptions(
+      embedOpts?.placement,
+      embedOpts?.placementKey,
+    );
+    if (!placementCheck.ok) return placementCheck;
+    const { placement, placementKey } = placementCheck.value;
+
+    if (codecOpts?.signal?.aborted) {
+      return err("CANCELLED", "EMBED_CANCELLED", "PNG steganographic embedding cancelled.");
+    }
+
+    if (!isUint8Array(rgba)) {
+      return err("UNSUPPORTED_FORMAT", "NOT_BYTES", "RGBA buffer is not a Uint8Array.");
+    }
+    if (isSharedBuffer(rgba)) {
+      return err("UNSUPPORTED_FORMAT", "SHARED_INPUT", "SharedArrayBuffer input is not supported.");
+    }
+    if (!Number.isSafeInteger(width) || width < 1 || !Number.isSafeInteger(height) || height < 1) {
+      return err(
+        "MALFORMED_CARRIER",
+        "INVALID_DIMENSIONS",
+        "PNG dimensions must be positive safe integers.",
+      );
+    }
+    const maxWidth = codecOpts?.limits?.maxWidth ?? APP_PNG_LIMITS.maxWidth;
+    const maxHeight = codecOpts?.limits?.maxHeight ?? APP_PNG_LIMITS.maxHeight;
+    const maxPixels = codecOpts?.limits?.maxPixels ?? APP_PNG_LIMITS.maxPixels;
+    if (width > maxWidth || height > maxHeight) {
+      return err("RESOURCE_LIMIT", "DIMENSION_TOO_LARGE", "Image dimension exceeds PNG limit.");
+    }
+    if (BigInt(width) * BigInt(height) > BigInt(maxPixels)) {
+      return err("RESOURCE_LIMIT", "TOO_MANY_PIXELS", "Pixel count exceeds PNG limit.");
+    }
+    if (rgba.length !== width * height * 4) {
+      return err(
+        "MALFORMED_CARRIER",
+        "INVALID_PIXEL_BUFFER",
+        "RGBA buffer length does not match image dimensions.",
+      );
+    }
+
+    const rawRgba: ArrayBufferView = rgba;
+    const pixels =
+      rawRgba instanceof Uint8Array
+        ? rawRgba
+        : new Uint8Array(rawRgba.buffer, rawRgba.byteOffset, rawRgba.byteLength);
+
+    // Check capacity before allocating working copy (or modifying owned buffer).
+    const eligiblePixels = countEligibleOpaquePixels(pixels);
+    const capacityMaxBytes = calculateStegoCapacityBytes(eligiblePixels, lsbDepth);
+    if (envelope.length > capacityMaxBytes) {
+      return err(
+        "CAPACITY_EXCEEDED",
+        "CAPACITY_EXCEEDED",
+        "Envelope exceeds PNG carrier steganographic capacity.",
+      );
+    }
+
+    const workRgba = takeOwnership ? pixels : pixels.slice();
+    validatedOwnBuffer = true;
+    return embedIntoOwnedRgba8ToPng(
+      width,
+      height,
+      workRgba,
+      envelope,
+      lsbDepth,
+      placement,
+      placementKey,
+      resolvePngEncodeOptions(embedOpts),
+      [],
+      codecOpts,
+      onProgress,
+    );
+  } finally {
+    if (takeOwnership && !validatedOwnBuffer && isUint8Array(rgba) && !isSharedBuffer(rgba)) {
+      wipeBytes(rgba);
+    }
+  }
 }
 
 /**

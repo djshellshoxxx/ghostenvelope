@@ -272,7 +272,8 @@ export function handleStegoWorkerMessage(
       case "inspectCarrier": {
         op = "inspectCarrier";
         emitProgress(10, "decoding");
-        const res = inspectCarrier(data.carrierBytes);
+        const codecOpts = resolveWorkerCodecOptions(data.maxDurationMs);
+        const res = inspectCarrier(data.carrierBytes, { maxDurationMs: codecOpts.maxDurationMs });
         if (res.ok) {
           emitProgress(100, "decoding");
           resultEvent = { kind: "result", op: "inspectCarrier", result: res };
@@ -288,10 +289,18 @@ export function handleStegoWorkerMessage(
 
       case "embedCarrier": {
         op = "embedCarrier";
+        const rawDuration =
+          data.maxDurationMs ??
+          (data.options && typeof data.options === "object" ? data.options.maxDurationMs : undefined);
+        const codecOpts = resolveWorkerCodecOptions(rawDuration);
+        const embedOptions =
+          data.options && typeof data.options === "object"
+            ? { ...data.options, maxDurationMs: codecOpts.maxDurationMs }
+            : data.options;
         const res = embedEnvelopeInCarrier(
           data.sourceBytes,
           data.envelopeBytes,
-          data.options,
+          embedOptions,
           emitCarrierProgress,
         );
         if (res.ok) {
@@ -326,9 +335,13 @@ export function handleStegoWorkerMessage(
 
       case "extractCarrier": {
         op = "extractCarrier";
+        const codecOpts = resolveWorkerCodecOptions(data.maxDurationMs);
         const res = extractEnvelopeFromCarrier(
           data.carrierBytes,
-          data.placementKey !== undefined ? { placementKey: data.placementKey } : undefined,
+          {
+            ...(data.placementKey !== undefined ? { placementKey: data.placementKey } : {}),
+            maxDurationMs: codecOpts.maxDurationMs,
+          },
           emitCarrierProgress,
         );
         if (res.ok) {

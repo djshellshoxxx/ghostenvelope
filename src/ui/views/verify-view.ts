@@ -879,6 +879,7 @@ export function renderVerifyView(session: AppSession): HTMLElement {
         "Revoke",
       );
       revokeBtn.addEventListener("click", () => {
+        const gen = session.getState().sessionGeneration;
         void showConfirmDialog({
           title: "Revoke Local Policy?",
           message: "Mark this opaque policy ID revoked in this browser profile?",
@@ -891,7 +892,7 @@ export function renderVerifyView(session: AppSession): HTMLElement {
           confirmLabel: "Revoke",
           danger: true,
         }).then((confirmed) => {
-          if (!confirmed) return;
+          if (!confirmed || session.getState().sessionGeneration !== gen) return;
           clearChildren(policyActionStatus);
           const res = session.policyManager.revokePolicy(item.policyIdHex);
           if (!res.ok) {
@@ -920,6 +921,7 @@ export function renderVerifyView(session: AppSession): HTMLElement {
           "Delete Key",
         );
         deleteKeyBtn.addEventListener("click", () => {
+          const gen = session.getState().sessionGeneration;
           void showConfirmDialog({
             title: "Delete Retained Local Device Key?",
             message: "Permanently delete the retained 32-byte local device key for this policy ID?",
@@ -933,7 +935,7 @@ export function renderVerifyView(session: AppSession): HTMLElement {
             confirmLabel: "Delete Key",
             danger: true,
           }).then((confirmed) => {
-            if (!confirmed) return;
+            if (!confirmed || session.getState().sessionGeneration !== gen) return;
             clearChildren(policyActionStatus);
             const res = session.policyManager.deleteDeviceKey(item.policyIdHex);
             if (!res.ok) {
@@ -977,6 +979,7 @@ export function renderVerifyView(session: AppSession): HTMLElement {
   };
 
   wipeAllPoliciesBtn.addEventListener("click", () => {
+    const gen = session.getState().sessionGeneration;
     void showConfirmDialog({
       title: "Wipe All Local Policy & Keys?",
       message: "Delete ALL GhostEnvelope local extraction counters, revocation tombstones, and retained device keys in this browser profile?",
@@ -988,7 +991,7 @@ export function renderVerifyView(session: AppSession): HTMLElement {
       confirmLabel: "Wipe All Local Policy & Keys",
       danger: true,
     }).then((confirmed) => {
-      if (!confirmed) return;
+      if (!confirmed || session.getState().sessionGeneration !== gen) return;
       clearChildren(policyActionStatus);
       session.policyManager.clearVolatileSession();
       const res = session.policyManager.wipeAllPersistentPolicies();
@@ -1291,7 +1294,7 @@ export function renderVerifyView(session: AppSession): HTMLElement {
 
     let bytes: Uint8Array;
     try {
-      bytes = await readFileAsBytes(file);
+      bytes = await readFileAsBytes(file, MAX_INPUT_FILE_BYTES);
     } catch {
       if (seq !== jobSeq) return;
       inspectResultArea.appendChild(
@@ -1812,6 +1815,7 @@ export function renderVerifyView(session: AppSession): HTMLElement {
     }
 
     const seq = ++jobSeq;
+    const myGen = session.getState().sessionGeneration;
     const currentCarrier = carrierBytes;
     const currentEnv = envelopeBytes;
     const isKnownV2 =
@@ -1832,8 +1836,8 @@ export function renderVerifyView(session: AppSession): HTMLElement {
           } finally {
             verifyConfirmOpen = false;
           }
-          if (!confirmed || seq !== jobSeq) {
-            if (seq === jobSeq) {
+          if (!confirmed || seq !== jobSeq || myGen !== session.getState().sessionGeneration) {
+            if (seq === jobSeq && myGen === session.getState().sessionGeneration) {
               runVerifyBtn.disabled = false;
             }
             return;

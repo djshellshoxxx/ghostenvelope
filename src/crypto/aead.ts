@@ -17,6 +17,7 @@ import {
   ok,
   err,
   authFailed,
+  isDetachedBuffer,
   isUint8Array,
   isSharedBuffer,
 } from "../shared/index.js";
@@ -28,7 +29,7 @@ const CHACHA20_BLOCK_BYTES = 64;
 const MAX_U32_PLUS_ONE = 0x1_0000_0000;
 
 function isOwnBytes(value: unknown): value is Uint8Array {
-  return isUint8Array(value) && !isSharedBuffer(value);
+  return isUint8Array(value) && !isSharedBuffer(value) && !isDetachedBuffer(value);
 }
 
 /**
@@ -60,7 +61,11 @@ export function xchachaEncrypt(
   if (!isOwnBytes(plaintext) || (aad !== undefined && !isOwnBytes(aad))) {
     return err("MALFORMED_ENVELOPE", "INVALID_AEAD_INPUT", "AEAD plaintext and AAD must be non-shared Uint8Array.");
   }
-  return ok(xchacha20poly1305(key, nonce, aad).encrypt(plaintext));
+  try {
+    return ok(xchacha20poly1305(key, nonce, aad).encrypt(plaintext));
+  } catch {
+    return err("MALFORMED_ENVELOPE", "AEAD_ENCRYPT_FAILED", "XChaCha20-Poly1305 encryption failed.");
+  }
 }
 
 /** Decrypt ciphertext (including 16-byte Poly1305 tag) with XChaCha20-Poly1305. */
@@ -105,7 +110,11 @@ export function chacha20Poly1305Encrypt(
   if (!isOwnBytes(plaintext) || (aad !== undefined && !isOwnBytes(aad))) {
     return err("MALFORMED_ENVELOPE", "INVALID_AEAD_INPUT", "AEAD plaintext and AAD must be non-shared Uint8Array.");
   }
-  return ok(chacha20poly1305(key, nonce, aad).encrypt(plaintext));
+  try {
+    return ok(chacha20poly1305(key, nonce, aad).encrypt(plaintext));
+  } catch {
+    return err("MALFORMED_ENVELOPE", "AEAD_ENCRYPT_FAILED", "ChaCha20-Poly1305 encryption failed.");
+  }
 }
 
 /** Decrypt ciphertext (including 16-byte tag) with IETF ChaCha20-Poly1305 (RFC 8439). */
@@ -183,7 +192,11 @@ export function aes256GcmEncryptNoble(
   if (!isOwnBytes(plaintext) || (aad !== undefined && !isOwnBytes(aad))) {
     return err("MALFORMED_ENVELOPE", "INVALID_AEAD_INPUT", "AEAD plaintext and AAD must be non-shared Uint8Array.");
   }
-  return ok(nobleAesGcm(key, nonce, aad).encrypt(plaintext));
+  try {
+    return ok(nobleAesGcm(key, nonce, aad).encrypt(plaintext));
+  } catch {
+    return err("MALFORMED_ENVELOPE", "AEAD_ENCRYPT_FAILED", "AES-256-GCM encryption failed.");
+  }
 }
 
 /** Pure-JS AES-256-GCM decryption via @noble/ciphers (fallback & differential testing). */

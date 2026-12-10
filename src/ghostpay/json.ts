@@ -22,6 +22,8 @@ import {
 } from "../shared/index.js";
 
 export const MAX_JSON_DEPTH = 8;
+export const MAX_JSON_INPUT_CHARS = 131_072;
+export const MAX_JSON_CONTAINER_ENTRIES = 2_048;
 
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonArray = JsonValue[];
@@ -29,6 +31,7 @@ export type JsonObject = { [key: string]: JsonValue };
 export type JsonValue = JsonPrimitive | JsonArray | JsonObject;
 
 const SAFE_UINT_RE = /^(?:0|[1-9][0-9]{0,15})$/;
+const KEY_CONTROL_RE = /[\u0000-\u001f\u007f]/;
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const fatalUtf8NoBomDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
@@ -78,6 +81,7 @@ class StrictJsonParser {
   private readonly src: string;
   private readonly maxDepth: number;
   private pos = 0;
+  private entryCount = 0;
 
   constructor(src: string, maxDepth: number) {
     this.src = src;
@@ -287,6 +291,13 @@ class StrictJsonParser {
       return arr;
     }
     while (this.pos < this.src.length) {
+      if (++this.entryCount > MAX_JSON_CONTAINER_ENTRIES) {
+        throw new StrictJsonError(
+          "TOO_MANY_JSON_ENTRIES",
+          "JSON container entry count exceeds maximum allowed.",
+          this.pos,
+        );
+      }
       arr.push(this.parseValue(depth));
       this.skipWhitespace();
       if (this.pos >= this.src.length) {
@@ -318,12 +329,22 @@ class StrictJsonParser {
       return obj;
     }
     while (this.pos < this.src.length) {
+      if (++this.entryCount > MAX_JSON_CONTAINER_ENTRIES) {
+        throw new StrictJsonError(
+          "TOO_MANY_JSON_ENTRIES",
+          "JSON container entry count exceeds maximum allowed.",
+          this.pos,
+        );
+      }
       this.skipWhitespace();
       if (this.pos >= this.src.length || this.src.charCodeAt(this.pos) !== 0x22) {
         throw new StrictJsonError("EXPECTED_KEY", "Expected string key in JSON object.", this.pos);
       }
       const keyOffset = this.pos;
       const key = this.parseString();
+      if (KEY_CONTROL_RE.test(key)) {
+        throw new StrictJsonError("FORBIDDEN_CONTROL_KEY", "Control characters are not allowed in JSON object keys.", keyOffset);
+      }
       if (FORBIDDEN_KEYS.has(key)) {
         throw new StrictJsonError("FORBIDDEN_KEY", "Forbidden prototype-related key in JSON object.", keyOffset);
       }
@@ -364,6 +385,13 @@ export function parseStrictJson(input: string, maxDepth = MAX_JSON_DEPTH): Resul
   if (typeof input !== "string") {
     return err("GHOSTPAY_VALIDATION_FAILED", "INVALID_JSON_INPUT", "JSON input must be a string.");
   }
+  if (input.length > MAX_JSON_INPUT_CHARS) {
+    return err(
+      "RESOURCE_LIMIT",
+      "JSON_TOO_LARGE",
+      "JSON input exceeds maximum allowed character length.",
+    );
+  }
   if (hasLoneSurrogate(input)) {
     return err("GHOSTPAY_VALIDATION_FAILED", "LONE_SURROGATE", "JSON input contains an unpaired UTF-16 surrogate.");
   }
@@ -372,7 +400,9 @@ export function parseStrictJson(input: string, maxDepth = MAX_JSON_DEPTH): Resul
     return ok(parser.parse());
   } catch (caught) {
     if (caught instanceof StrictJsonError) {
-      return err("GHOSTPAY_VALIDATION_FAILED", caught.reason, caught.message, caught.offset);
+      const code =
+        caught.reason === "TOO_MANY_JSON_ENTRIES" ? "RESOURCE_LIMIT" : "GHOSTPAY_VALIDATION_FAILED";
+      return err(code, caught.reason, caught.message, caught.offset);
     }
     return err("GHOSTPAY_VALIDATION_FAILED", "INVALID_JSON", "Failed to parse strict JSON.");
   }

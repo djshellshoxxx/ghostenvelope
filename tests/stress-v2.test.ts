@@ -378,6 +378,7 @@ describe("Phase 12: GhostEnvelope v2 Stress & Resource Budget Suite", () => {
       expect(errorCount).toBe(0);
       expect(counts.png + counts.bmp + counts.jpeg).toBe(50);
       expect(netHeapDelta).toBeLessThan(64 * MIB);
+      expect(netTotalDelta).toBeLessThan(96 * MIB);
     },
     120_000,
   );
@@ -570,26 +571,32 @@ describe("Phase 12: GhostEnvelope v2 Stress & Resource Budget Suite", () => {
   it(
     "3. rejects oversized inputs (49 MiB PNG, 66 MiB BMP, 25 MiB JPEG, 133 MiB .genv, m=131072/t=6 KDF bomb) in < 50 ms with RESOURCE_LIMIT and < 8 MiB heap delta",
     async () => {
-      // Helper measuring parser execution time and heap delta excluding fixture allocation
+      // Helper measuring parser execution time and heap + arrayBuffers delta excluding fixture allocation
       const measureReject = async (
         label: string,
         fn: () => Promise<{ ok: boolean; error?: { code: string; reason: string } }> | { ok: boolean; error?: { code: string; reason: string } },
       ) => {
-        const heapBefore = process.memoryUsage().heapUsed;
+        const startMem = process.memoryUsage();
+        const heapBefore = startMem.heapUsed;
+        const totalBefore = startMem.heapUsed + startMem.arrayBuffers;
         const t0 = performance.now();
         const res = await fn();
         const elapsedMs = performance.now() - t0;
-        const heapDelta = process.memoryUsage().heapUsed - heapBefore;
+        const endMem = process.memoryUsage();
+        const heapDelta = endMem.heapUsed - heapBefore;
+        const totalDelta = (endMem.heapUsed + endMem.arrayBuffers) - totalBefore;
 
         console.log(
           `[stress-v2] oversized reject [${label}]: elapsed=${elapsedMs.toFixed(2)} ms, ` +
-            `code=${res.error?.code ?? "OK"}, reason=${res.error?.reason ?? "NONE"}, heapDelta=${toMiB(heapDelta)}`,
+            `code=${res.error?.code ?? "OK"}, reason=${res.error?.reason ?? "NONE"}, ` +
+            `heapDelta=${toMiB(heapDelta)}, heapPlusABDelta=${toMiB(totalDelta)}`,
         );
 
         expect(res.ok).toBe(false);
         expect(res.error?.code).toBe("RESOURCE_LIMIT");
         expect(elapsedMs).toBeLessThan(50);
         expect(heapDelta).toBeLessThan(8 * MIB);
+        expect(totalDelta).toBeLessThan(8 * MIB);
       };
 
       // 3a. 49 MiB PNG (exceeds APP_PNG_LIMITS.maxFileBytes = 48 MiB)
@@ -1224,5 +1231,116 @@ describe("Phase 12: GhostEnvelope v2 Stress & Resource Budget Suite", () => {
       );
     },
     30_000,
+  );
+
+  it(
+    "8. processes 16 Mpx (4000x4000) PNG, BMP, JPEG carriers & keyed permutation within < 384 MiB combined heapUsed+arrayBuffers delta",
+    async () => {
+      const { createKeyedPermutation } = await import("../src/stego/permutation.js");
+      const { decodeCarrierToRgba8 } = await import("../src/carriers/index.js");
+
+      // Fast textured 4000x4000 (16,000,000 px) buffer outside measurement window
+      const w = 4000;
+      const h = 4000;
+      const rgba16 = new Uint8Array(w * h * 4);
+      for (let py = 0; py < h; py++) {
+        const row = py * w * 4;
+        const py3 = (py * 3) & 0xff;
+        for (let px = 0; px < w; px++) {
+          const i = row + px * 4;
+          const v = (((px >> 2) * 37) ^ ((py >> 2) * 53)) & 0x7f;
+          rgba16[i] = (v + (px & 0x3f)) & 0xff;
+          rgba16[i + 1] = ((v * 2) + py3) & 0xff;
+          rgba16[i + 2] = ((v * 3) + ((px + py) & 0x3f)) & 0xff;
+          rgba16[i + 3] = 255;
+        }
+      }
+
+      tryGc();
+      const memBefore = process.memoryUsage();
+      const totalBefore = memBefore.heapUsed + memBefore.arrayBuffers;
+      let peakTotal = totalBefore;
+      const samplePeak = (): void => {
+        const m = process.memoryUsage();
+        const cur = m.heapUsed + m.arrayBuffers;
+        if (cur > peakTotal) peakTotal = cur;
+      };
+
+      const t0 = performance.now();
+      const permRes = createKeyedPermutation({
+        width: w,
+        height: h,
+        eligiblePixels: w * h,
+        rgba: rgba16,
+        eligibleIndices: null,
+        placementKey: "16mpx-stress-perm-key",
+      });
+      expect(permRes.ok).toBe(true);
+      if (permRes.ok) {
+        for (let i = 0; i < 4096; i++) {
+          const idx = permRes.value.nextPixelIndex();
+          expect(idx).toBeGreaterThanOrEqual(0);
+          expect(idx).toBeLessThan(w * h);
+        }
+        permRes.value.wipe();
+      }
+      samplePeak();
+
+      const sealed = await sealDeniableEnvelope({
+        primary: {
+          kind: "note",
+          payload: enc.encode("16 Mpx boundary stress payload"),
+          filename: "16mpx.txt",
+          mimeType: "text/plain",
+          password: "16mpx-stress-password-2026",
+        },
+        aead: "aes-256-gcm",
+        kdfPreset: "mobile-tor",
+      });
+      expect(sealed.ok).toBe(true);
+      if (!sealed.ok) throw new Error(sealed.error.message);
+
+      // 16 Mpx PNG round-trip
+      const png16 = encodeRgba8ToPng(w, h, rgba16, { compressionLevel: 3 });
+      expect(png16.ok).toBe(true);
+      if (!png16.ok) throw new Error(png16.error.message);
+      samplePeak();
+      const decPng16 = decodeCarrierToRgba8(png16.value);
+      expect(decPng16.ok).toBe(true);
+      samplePeak();
+
+      // 16 Mpx BMP round-trip
+      const bmp16 = encodeRgba8ToBmp(w, h, rgba16);
+      expect(bmp16.ok).toBe(true);
+      if (!bmp16.ok) throw new Error(bmp16.error.message);
+      samplePeak();
+      const decBmp16 = decodeBmpToRgba8(bmp16.value);
+      expect(decBmp16.ok).toBe(true);
+      samplePeak();
+
+      // 16 Mpx JPEG embed + extract round-trip
+      const jpg16 = encodeRgba8ToJpeg(w, h, rgba16, { quality: 88, subsampling: "4:2:0" });
+      expect(jpg16.ok).toBe(true);
+      if (!jpg16.ok) throw new Error(jpg16.error.message);
+      samplePeak();
+      const embJpg16 = embedEnvelopeInCarrier(jpg16.value, sealed.value.bytes, { format: "jpeg" });
+      expect(embJpg16.ok).toBe(true);
+      if (!embJpg16.ok) throw new Error(embJpg16.error.message);
+      samplePeak();
+      const extJpg16 = extractEnvelopeFromCarrier(embJpg16.value.outputBytes);
+      expect(extJpg16.ok).toBe(true);
+      if (extJpg16.ok) {
+        expect(extJpg16.value.envelopeBytes).toEqual(sealed.value.bytes);
+      }
+      samplePeak();
+
+      const elapsedMs = performance.now() - t0;
+      const peakTotalDelta = peakTotal - totalBefore;
+      console.log(
+        `[stress-v2] 16 Mpx (4000x4000) PNG+BMP+JPEG+KeyedPerm: elapsed=${elapsedMs.toFixed(1)} ms, peakHeapPlusABDelta=${toMiB(peakTotalDelta)}`,
+      );
+      expect(peakTotalDelta).toBeLessThan(384 * MIB);
+    },
+    120_000,
   );
 });

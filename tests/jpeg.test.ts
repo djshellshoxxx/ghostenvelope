@@ -1256,19 +1256,26 @@ describe("JPEG tables, DCT, codec, and GEJ1 steganography", () => {
       const q1 = new Uint8Array(65);
       q1.fill(1);
       q1[0] = 0; // Pq=0, Tq=0
-      const minDht = new Uint8Array(1 + 16 + 1);
-      minDht[0] = 0x00;
-      minDht[1] = 1; // 1-bit code 0 -> symbol 0
-      minDht[17] = 0;
+      const minDcDht = new Uint8Array(1 + 16 + 1);
+      minDcDht[0] = 0x00; // Tc=0 (DC), Th=0
+      minDcDht[1] = 1; // 1-bit code 0 -> symbol 0
+      minDcDht[17] = 0;
+      const minAcDht = new Uint8Array(1 + 16 + 1);
+      minAcDht[0] = 0x10; // Tc=1 (AC), Th=0
+      minAcDht[1] = 1; // 1-bit code 0 -> symbol 0 (EOB)
+      minAcDht[17] = 0;
       const bombParts: Uint8Array[] = [
         new Uint8Array([0xff, 0xd8]),
         makeSegment(0xdb, q1),
         makeSegment(0xc2, new Uint8Array([8, 0, 8, 0, 8, 1, 1, 0x11, 0])), // 8x8 1-block SOF2
-        makeSegment(0xc4, minDht),
+        makeSegment(0xc4, minDcDht),
+        makeSegment(0xc4, minAcDht),
+        makeSegment(0xda, new Uint8Array([1, 1, 0x00, 0, 0, 0x00])), // Scan 1: DC band 0..0
+        new Uint8Array([0x7f]),
       ];
-      // Push 33 valid 1-block DC first scans (1 bit "0" padded to 0x7F)!
-      for (let i = 0; i < 33; i++) {
-        bombParts.push(makeSegment(0xda, new Uint8Array([1, 1, 0x00, 0, 0, 0x00])));
+      // Push 32 more disjoint single-coefficient AC scans (total 33 scans -> exceeds 32 scan limit!)
+      for (let k = 1; k <= 32; k++) {
+        bombParts.push(makeSegment(0xda, new Uint8Array([1, 1, 0x00, k, k, 0x00])));
         bombParts.push(new Uint8Array([0x7f]));
       }
       bombParts.push(new Uint8Array([0xff, 0xd9]));

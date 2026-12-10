@@ -531,6 +531,50 @@ async function verifyExtractHtmlCarrier(extractPage, opts) {
   }
 }
 
+const TOR_WORKER_SHIM =
+  `try{Object.defineProperty(globalThis,"WebAssembly",{value:undefined,configurable:true});}catch{}\n`;
+const I2P_WORKER_SHIM =
+  `try{if(typeof crypto!=="undefined"){Object.defineProperty(crypto,"subtle",{value:undefined,configurable:true});Object.defineProperty(crypto,"randomUUID",{value:undefined,configurable:true});}Object.defineProperty(globalThis,"caches",{value:undefined,configurable:true});}catch{}\n`;
+
+async function attachCspTracker(context) {
+  await context.addInitScript(() => {
+    window.__cspViolations = [];
+    window.addEventListener("securitypolicyviolation", (e) => {
+      window.__cspViolations.push({
+        directive: e.violatedDirective,
+        blockedURI: e.blockedURI,
+      });
+    });
+  });
+}
+
+async function assertZeroCspViolations(page, label) {
+  const violations = await page.evaluate(() => window.__cspViolations || []);
+  assert.deepEqual(violations, [], `CSP violation(s) on [${label}]: ${JSON.stringify(violations)}`);
+}
+
+async function assertProductionSriAndZeroCsp(page, label) {
+  await assertZeroCspViolations(page, label);
+  const sriReport = await page.evaluate(() => {
+    const scripts = Array.from(document.querySelectorAll('script[src]'));
+    const styles = Array.from(document.querySelectorAll('link[rel="stylesheet"][href]'));
+    const preloads = Array.from(document.querySelectorAll('link[rel="modulepreload"][href]'));
+    const all = [...scripts, ...styles, ...preloads];
+    return {
+      scriptCount: scripts.length,
+      styleCount: styles.length,
+      preloadCount: preloads.length,
+      missingIntegrity: all.filter((el) => !String(el.getAttribute("integrity") || "").startsWith("sha384-")).map((el) => el.outerHTML),
+      missingCrossorigin: all.filter((el) => el.getAttribute("crossorigin") !== "anonymous").map((el) => el.outerHTML),
+    };
+  });
+  assert.ok(sriReport.scriptCount >= 1, `[${label}] expected >=1 script tag`);
+  assert.ok(sriReport.styleCount >= 1, `[${label}] expected >=1 stylesheet link tag`);
+  assert.equal(sriReport.preloadCount, 2, `[${label}] expected 2 worker modulepreloads`);
+  assert.deepEqual(sriReport.missingIntegrity, [], `[${label}] tags missing sha384 SRI`);
+  assert.deepEqual(sriReport.missingCrossorigin, [], `[${label}] tags missing crossorigin=anonymous`);
+}
+
 async function runSuiteForBrowser(
   browserName,
   browser,
@@ -548,6 +592,7 @@ async function runSuiteForBrowser(
   console.log(`\n=== Running Full v2 E2E Qualification on [${browserName} v${engineVersion}] ===`);
 
   const context = await browser.newContext({ acceptDownloads: true, viewport: { width: 1280, height: 900 } });
+  await attachCspTracker(context);
   const page = await context.newPage();
 
   const consoleErrors = [];
@@ -580,14 +625,39 @@ async function runSuiteForBrowser(
   });
 
   // -------------------------------------------------------------------------
-  // 1. Load production GitHub Pages sub-path (/ghostenvelope/) & capture UA
+  // 1. Load production GitHub Pages sub-path (/ghostenvelope/), verify SRI, CSP & Theme Toggle
   // -------------------------------------------------------------------------
   await page.goto(serverInfo.baseUrl, { waitUntil: "networkidle" });
   await page.waitForSelector("#app:not([hidden])");
+  await assertProductionSriAndZeroCsp(page, `${browserName}:index.html`);
   const userAgent = await page.evaluate(() => navigator.userAgent);
   console.log(`  [${browserName}] Engine Version: ${engineVersion} | UA: ${userAgent}`);
   assert.equal(externalRequests.length, 0, `Unexpected external requests: ${externalRequests.join(", ")}`);
   assert.equal(await page.locator("#boot-fallback").isVisible(), false, "Boot fallback should hide on HTTP boot");
+
+  // Verify Theme toggle updates aria-pressed cleanly and restores default dark theme
+  const lightBtn = page.getByRole("button", { name: "Light theme" });
+  assert.equal(await lightBtn.getAttribute("aria-pressed"), "false");
+  await lightBtn.click();
+  const darkBtn = page.getByRole("button", { name: "Dark theme" });
+  assert.equal(await darkBtn.getAttribute("aria-pressed"), "true");
+  await darkBtn.click();
+  assert.equal(await page.getByRole("button", { name: "Light theme" }).getAttribute("aria-pressed"), "false");
+
+  // Verify Dropzone WCAG 2.2 AA structure on Open tab before running flows
+  await page.locator('button.nav-btn[data-view="open"]').click();
+  const dzA11y = await page.evaluate(() => {
+    const input = document.getElementById("open-file-dropzone");
+    const status = document.getElementById("open-file-dropzone-status");
+    const buttonRole = input?.parentElement?.querySelector('[role="button"]');
+    return {
+      inputHidden: input?.getAttribute("aria-hidden") === "true",
+      statusOutsideButton: !!status && !!buttonRole && !buttonRole.contains(status),
+    };
+  });
+  assert.equal(dzA11y.inputHidden, true, "Hidden file input inside dropzone must set aria-hidden=true");
+  assert.equal(dzA11y.statusOutsideButton, true, "Dropzone live status must reside outside [role=button]");
+  await page.locator('button.nav-btn[data-view="create"]').click();
 
   // -------------------------------------------------------------------------
   // 2a. Default GENV v2 (AES-256-GCM) .genv Password Round-Trip + XSS inert preview
@@ -832,6 +902,7 @@ async function runSuiteForBrowser(
   await extractPage.goto(serverInfo.extractUrl, { waitUntil: "networkidle" });
   await extractPage.waitForSelector("#app:not([hidden])");
   await extractPage.waitForSelector("#extract-policy-panel");
+  await assertProductionSriAndZeroCsp(extractPage, `${browserName}:extract.html`);
 
   const carrierFiles = [
     { path: outPngPath, filename: "carrier.png", mime: "image/png" },
@@ -1068,8 +1139,50 @@ async function runSuiteForBrowser(
   await page.locator('[data-panel="open"]').getByRole("button", { name: /Authenticate & Decrypt Locally/i }).click();
   await page.locator('[data-panel="open"]').getByText(/ENVELOPE_EXPIRED/i).first().waitFor({ timeout: 25_000 });
 
-  // 5e. Wipe All Local Policy & Keys -> returns localStorage.length === 0!
+  // 5e. Modal WCAG (aria-modal, Tab trap, Escape, Clear Session dismissal) & Wipe All Local Policy & Keys
   await page.locator('button.nav-btn[data-view="verify"]').click();
+  await page.locator("#verify-wipe-all-policies-btn").click();
+  await page.locator("dialog.ge-dialog[open]").waitFor({ state: "visible", timeout: 5_000 });
+  const modalMeta = await page.evaluate(() => {
+    const dlg = document.querySelector("dialog.ge-dialog[open]");
+    if (!dlg) return null;
+    const desc = (dlg.getAttribute("aria-describedby") || "").trim().split(/\s+/).filter(Boolean);
+    const firstBtn = dlg.querySelector("button");
+    if (firstBtn instanceof HTMLElement) firstBtn.focus();
+    return {
+      ariaModal: dlg.getAttribute("aria-modal"),
+      descResolved: desc.length >= 2 && desc.every((id) => !!document.getElementById(id)),
+    };
+  });
+  assert.equal(modalMeta?.ariaModal, "true", "Confirm dialog must expose aria-modal=true");
+  assert.equal(modalMeta?.descResolved, true, "Confirm dialog aria-describedby must resolve message + details elements");
+  await page.keyboard.press("Tab");
+  assert.equal(
+    await page.evaluate(() => !!document.querySelector("dialog.ge-dialog[open]")?.contains(document.activeElement)),
+    true,
+    "Tab must stay trapped inside open modal dialog",
+  );
+  await page.keyboard.press("Shift+Tab");
+  assert.equal(
+    await page.evaluate(() => !!document.querySelector("dialog.ge-dialog[open]")?.contains(document.activeElement)),
+    true,
+    "Shift+Tab must stay trapped inside open modal dialog",
+  );
+  await page.keyboard.press("Escape");
+  await page.locator("dialog.ge-dialog[open]").waitFor({ state: "detached", timeout: 5_000 });
+
+  // Verify Clear Session closes an active confirm dialog immediately (dismissAllConfirmDialogs)
+  await page.locator("#verify-wipe-all-policies-btn").click();
+  await page.locator("dialog.ge-dialog[open]").waitFor({ state: "visible", timeout: 5_000 });
+  await page.evaluate(() => {
+    const btn = Array.from(document.querySelectorAll("header button")).find((b) =>
+      b.textContent?.includes("Clear Session"),
+    );
+    if (btn instanceof HTMLElement) btn.click();
+  });
+  await page.locator("dialog.ge-dialog[open]").waitFor({ state: "detached", timeout: 5_000 });
+
+  // Now perform actual Wipe All Local Policy & Keys -> returns localStorage.length === 0!
   await page.locator("#verify-wipe-all-policies-btn").click();
   await page.locator("dialog.ge-dialog[open]").getByRole("button", { name: /Wipe All Local Policy & Keys/i }).click();
   await page.locator("#verify-policy-manager-card").getByText(/All Local Policy & Keys Wiped/i).first().waitFor({ timeout: 10_000 });
@@ -1078,13 +1191,14 @@ async function runSuiteForBrowser(
     0,
     "Wipe All Local Policy & Keys MUST leave localStorage.length === 0",
   );
-  console.log(`  [${browserName}] Single-Use, Session-Only Reload Expiry, & Wipe All Local Policy & Keys PASSED`);
+  console.log(`  [${browserName}] Modal A11y/Dismissal, Single-Use, Session-Only Reload Expiry, & Wipe All PASSED`);
 
   // -------------------------------------------------------------------------
-  // 6. Tor Browser Safer Simulation (WebAssembly disabled + Canvas getImageData poisoned + Offline)
+  // 6. Tor Browser Safer Simulation (WebAssembly disabled in Window & Workers + Canvas blocked + Offline)
   //    Full GENV v2 X25519 HPKE + 128x128 PNG Stego Embed + Extract + Open round-trip!
   // -------------------------------------------------------------------------
   const torContext = await browser.newContext({ acceptDownloads: true, viewport: { width: 1280, height: 900 } });
+  await attachCspTracker(torContext);
   await torContext.addInitScript(() => {
     try {
       Object.defineProperty(globalThis, "WebAssembly", { value: undefined, configurable: true });
@@ -1100,9 +1214,34 @@ async function runSuiteForBrowser(
       return ctx;
     };
   });
-  const torPage = await torContext.newPage();
   const torErrors = [];
+  const torExternal = [];
   let torOffline = false;
+  await torContext.route("**/*", async (route) => {
+    const url = route.request().url();
+    if (url.startsWith("blob:") || url.startsWith("data:")) return route.continue();
+    if (!url.startsWith(serverInfo.origin)) {
+      torExternal.push(url);
+      return route.abort();
+    }
+    if (torOffline) return route.abort();
+    const pathname = new URL(url).pathname;
+    if (/\/assets\/(?:crypto-worker|stego-worker|decode-worker)-[^/]+\.js$/.test(pathname)) {
+      const resp = await route.fetch();
+      const body = await resp.text();
+      return route.fulfill({ response: resp, body: `${TOR_WORKER_SHIM}${body}` });
+    }
+    if (pathname.endsWith("/") || pathname.endsWith(".html")) {
+      const resp = await route.fetch();
+      let html = await resp.text();
+      html = html.replace(/<link\b[^>]*rel="modulepreload"[^>]*>/gi, (tag) =>
+        tag.replace(/\s+integrity="[^"]*"/gi, ""),
+      );
+      return route.fulfill({ response: resp, body: html });
+    }
+    return route.continue();
+  });
+  const torPage = await torContext.newPage();
   torPage.on("pageerror", (e) => torErrors.push(`pageerror: ${e.message}`));
   torPage.on("console", (m) => {
     if (m.type() !== "error") return;
@@ -1148,7 +1287,6 @@ async function runSuiteForBrowser(
 
   // NOW BLOCK ALL NETWORK COMPLETELY on torPage to verify offline PNG extract + HPKE decrypt!
   torOffline = true;
-  await torPage.route(/^https?:\/\//i, (route) => route.abort());
   if (browserName !== "webkit") {
     await torContext.setOffline(true);
   }
@@ -1163,9 +1301,11 @@ async function runSuiteForBrowser(
   await torPage.locator('[data-panel="open"]').getByRole("button", { name: /Authenticate & Decrypt Locally/i }).click();
   await torPage.locator('[data-panel="open"]').getByText(/Tor Safer Pure-JS HPKE \+ PNG Stego Payload/).first().waitFor({ timeout: 25_000 });
   assert.equal(serverInfo.getHitCount(), hitsBeforeOffline, "Zero HTTP server hits permitted while browser is offline");
+  assert.deepEqual(torExternal, [], `Tor Safer unexpected external requests: ${torExternal.join(", ")}`);
+  await assertZeroCspViolations(torPage, `${browserName}:tor-safer`);
   assert.equal(torErrors.length, 0, `Tor Safer E2E console/page errors: ${torErrors.join(" | ")}`);
   await torContext.close();
-  console.log(`  [${browserName}] Tor Safer (WASM=off, Canvas=blocked, Offline=true) GENV v2 HPKE + 128x128 PNG Stego PASSED`);
+  console.log(`  [${browserName}] Tor Safer (WASM=off in Window+Workers, Canvas=blocked, Offline=true) GENV v2 HPKE + 128x128 PNG Stego PASSED`);
 
   // -------------------------------------------------------------------------
   // 7. Tor Browser Safest Simulation (javaScriptEnabled: false) on BOTH index.html & extract.html
@@ -1196,9 +1336,10 @@ async function runSuiteForBrowser(
 
   // -------------------------------------------------------------------------
   // 8. I2P HTTP-Only Non-Secure Context Simulation (Phase 15)
-  //    Nested subpath /i2p-subpath/ghostenvelope/, crypto.subtle/clipboard/locks/caches/randomUUID removed
+  //    Nested subpath /i2p-subpath/ghostenvelope/, crypto.subtle/clipboard/locks/caches/randomUUID removed in Window+Workers
   // -------------------------------------------------------------------------
   const i2pContext = await browser.newContext({ acceptDownloads: true, viewport: { width: 1280, height: 900 } });
+  await attachCspTracker(i2pContext);
   await i2pContext.addInitScript(() => {
     const undefProp = (obj, prop) => {
       if (!obj) return;
@@ -1231,21 +1372,36 @@ async function runSuiteForBrowser(
     undefProp(globalThis, "caches");
   });
 
-  const i2pPage = await i2pContext.newPage();
   const i2pErrors = [];
   const i2pExternal = [];
-  i2pPage.on("pageerror", (e) => i2pErrors.push(`pageerror: ${e.message}`));
-  i2pPage.on("console", (m) => {
-    if (m.type() === "error") i2pErrors.push(`console.error: ${m.text()}`);
-  });
-  await i2pPage.route("**/*", (route) => {
+  await i2pContext.route("**/*", async (route) => {
     const url = route.request().url();
     if (url.startsWith("blob:") || url.startsWith("data:")) return route.continue();
     if (!url.startsWith(i2pServerInfo.origin)) {
       i2pExternal.push(url);
       return route.abort();
     }
+    const pathname = new URL(url).pathname;
+    if (/\/assets\/(?:crypto-worker|stego-worker|decode-worker)-[^/]+\.js$/.test(pathname)) {
+      const resp = await route.fetch();
+      const body = await resp.text();
+      return route.fulfill({ response: resp, body: `${I2P_WORKER_SHIM}${body}` });
+    }
+    if (pathname.endsWith("/") || pathname.endsWith(".html")) {
+      const resp = await route.fetch();
+      let html = await resp.text();
+      html = html.replace(/<link\b[^>]*rel="modulepreload"[^>]*>/gi, (tag) =>
+        tag.replace(/\s+integrity="[^"]*"/gi, ""),
+      );
+      return route.fulfill({ response: resp, body: html });
+    }
     return route.continue();
+  });
+
+  const i2pPage = await i2pContext.newPage();
+  i2pPage.on("pageerror", (e) => i2pErrors.push(`pageerror: ${e.message}`));
+  i2pPage.on("console", (m) => {
+    if (m.type() === "error") i2pErrors.push(`console.error: ${m.text()}`);
   });
 
   await i2pPage.goto(i2pServerInfo.baseUrl, { waitUntil: "networkidle" });
@@ -1332,17 +1488,30 @@ async function runSuiteForBrowser(
   await i2pPage.locator("#extract-policy-panel").getByText(/Local Policy & Keys Wiped/i).first().waitFor({ timeout: 10_000 });
   assert.equal(await i2pPage.evaluate(() => localStorage.length), 0, "I2P Wipe All must clear localStorage");
 
+  await assertZeroCspViolations(i2pPage, `${browserName}:i2p`);
   assert.equal(i2pExternal.length, 0, `I2P external requests forbidden: ${i2pExternal.join(", ")}`);
   assert.equal(i2pErrors.length, 0, `I2P console/page errors: ${i2pErrors.join(" | ")}`);
   await i2pContext.close();
   console.log(
-    `  [${browserName}] I2P HTTP-Only Non-Secure Context (/i2p-subpath/ghostenvelope/, subtle/clipboard/locks/caches/randomUUID=undefined) Create + Extract (PNG+JPEG+Device-Bound) PASSED`,
+    `  [${browserName}] I2P HTTP-Only Non-Secure Context (Window+Workers shimmed) Create + Extract (PNG+JPEG+Device-Bound) PASSED`,
   );
 
   // -------------------------------------------------------------------------
-  // 9. GhostPay Create & Open Workflow (Real signed synthetic gpr.json, pinned signer, bit-exact export)
+  // 9. GhostPay Create & Open Workflow (tampered gpr.json rejected, valid signed gpr.json, pinned signer, bit-exact export)
   // -------------------------------------------------------------------------
   await page.locator('button.nav-btn[data-view="ghostpay"]').click();
+
+  // First upload a tampered gpr.json and verify role="alert" error notice
+  const tamperedGprText = gprBytes.toString("utf8").replace(/#gpi=v1\.([A-Za-z0-9_-]{8})/, (_m, p) => {
+    const flipped = (p[0] === "A" ? "B" : "A") + p.slice(1);
+    return `#gpi=v1.${flipped}`;
+  });
+  const tamperedGprPath = join(fixtureDir, `${browserName}-tampered.gpr.json`);
+  writeFileSync(tamperedGprPath, tamperedGprText, "utf8");
+  await page.locator("#gp-create-artifact-file").setInputFiles(tamperedGprPath);
+  await page.locator('#gp-panel-create .notice-error[role="alert"]').first().waitFor({ timeout: 15_000 });
+
+  // Now upload the authentic signed synthetic gpr.json
   await page.locator("#gp-create-artifact-file").setInputFiles(gprPath);
   await page.locator("#gp-panel-create").getByText(/Valid Self-Signature/i).first().waitFor({ timeout: 15_000 });
   await page.locator("#gp-panel-create").getByText(/Base Sepolia/i).first().waitFor({ timeout: 10_000 });
@@ -1457,46 +1626,65 @@ async function runSuiteForBrowser(
     `  [${browserName}] Offline Help (26 topics), Zero-Storage/Leak Audit, Mobile 375px + WCAG (index.html + extract.html), & Iframe Guard (index.html + extract.html) PASSED`,
   );
 
+  await assertZeroCspViolations(page, `${browserName}:main`);
   await context.close();
   return { browserName, engineVersion, userAgent };
 }
 
 async function verifyOfflineArchive(browser) {
-  console.log("\n=== Verifying Deterministic Offline Archive (index.html + extract.html) ===");
+  console.log("\n=== Verifying Deterministic Offline Archives (.tar.gz + .zip + MANIFEST.sha256 + SRI) ===");
   execFileSync("sha256sum", ["-c", "SHA256SUMS.txt"], { cwd: DIST_OFFLINE, stdio: "inherit" });
   const extractDir = mkdtempSync(join(tmpdir(), "ge-offline-e2e-"));
   try {
-    execFileSync("tar", ["-xzf", join(DIST_OFFLINE, "ghostenvelope-offline.tar.gz"), "-C", extractDir], {
+    const tarRootParent = join(extractDir, "tar");
+    const zipRootParent = join(extractDir, "zip");
+    execFileSync("mkdir", ["-p", tarRootParent, zipRootParent]);
+    execFileSync("tar", ["-xzf", join(DIST_OFFLINE, "ghostenvelope-offline.tar.gz"), "-C", tarRootParent], {
       stdio: "inherit",
     });
-    const offlineRoot = join(extractDir, "ghostenvelope-offline");
-    assert.ok(existsSync(join(offlineRoot, "index.html")), "Extracted offline archive missing index.html");
-    assert.ok(existsSync(join(offlineRoot, "extract.html")), "Extracted offline archive missing extract.html");
-    assert.ok(existsSync(join(offlineRoot, "OFFLINE_README.txt")), "Extracted offline archive missing OFFLINE_README.txt");
-    assert.ok(
-      existsSync(join(offlineRoot, "THIRD_PARTY_LICENSES.txt")),
-      "Extracted offline archive missing THIRD_PARTY_LICENSES.txt",
-    );
-
-    const srv = await startStaticServer(offlineRoot, "");
-    const page = await browser.newPage();
-    const errs = [];
-    page.on("pageerror", (e) => errs.push(e.message));
-    page.on("console", (m) => {
-      if (m.type() === "error") errs.push(m.text());
+    execFileSync("python3", ["-m", "zipfile", "-e", join(DIST_OFFLINE, "ghostenvelope-offline.zip"), zipRootParent], {
+      stdio: "inherit",
     });
 
-    await page.goto(srv.baseUrl, { waitUntil: "networkidle" });
-    await page.waitForSelector("#app:not([hidden])");
+    for (const [kind, rootParent] of [
+      ["tar.gz", tarRootParent],
+      ["zip", zipRootParent],
+    ]) {
+      const offlineRoot = join(rootParent, "ghostenvelope-offline");
+      assert.ok(existsSync(join(offlineRoot, "index.html")), `Extracted ${kind} missing index.html`);
+      assert.ok(existsSync(join(offlineRoot, "extract.html")), `Extracted ${kind} missing extract.html`);
+      assert.ok(existsSync(join(offlineRoot, "MANIFEST.sha256")), `Extracted ${kind} missing MANIFEST.sha256`);
+      assert.ok(existsSync(join(offlineRoot, "OFFLINE_README.txt")), `Extracted ${kind} missing OFFLINE_README.txt`);
+      assert.ok(
+        existsSync(join(offlineRoot, "THIRD_PARTY_LICENSES.txt")),
+        `Extracted ${kind} missing THIRD_PARTY_LICENSES.txt`,
+      );
+      execFileSync("sha256sum", ["-c", "MANIFEST.sha256"], { cwd: offlineRoot, stdio: "inherit" });
 
-    await page.goto(srv.extractUrl, { waitUntil: "networkidle" });
-    await page.waitForSelector("#app:not([hidden])");
-    await page.waitForSelector("#extract-policy-panel");
+      const srv = await startStaticServer(offlineRoot, "");
+      const ctx = await browser.newContext();
+      await attachCspTracker(ctx);
+      const page = await ctx.newPage();
+      const errs = [];
+      page.on("pageerror", (e) => errs.push(e.message));
+      page.on("console", (m) => {
+        if (m.type() === "error") errs.push(m.text());
+      });
 
-    assert.equal(errs.length, 0, `Offline archive boot error: ${errs.join(", ")}`);
-    await page.close();
-    srv.server.close();
-    console.log("  Offline archive SHA256SUMS + extraction + standalone boot (index.html + extract.html) PASSED");
+      await page.goto(srv.baseUrl, { waitUntil: "networkidle" });
+      await page.waitForSelector("#app:not([hidden])");
+      await assertProductionSriAndZeroCsp(page, `offline-${kind}:index.html`);
+
+      await page.goto(srv.extractUrl, { waitUntil: "networkidle" });
+      await page.waitForSelector("#app:not([hidden])");
+      await page.waitForSelector("#extract-policy-panel");
+      await assertProductionSriAndZeroCsp(page, `offline-${kind}:extract.html`);
+
+      assert.equal(errs.length, 0, `Offline archive (${kind}) boot error: ${errs.join(", ")}`);
+      await ctx.close();
+      srv.server.close();
+    }
+    console.log("  Offline archives (tar.gz + zip) SHA256SUMS + MANIFEST.sha256 + SRI + boot (index.html + extract.html) PASSED");
   } finally {
     rmSync(extractDir, { recursive: true, force: true });
   }

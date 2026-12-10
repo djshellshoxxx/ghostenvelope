@@ -137,6 +137,7 @@ export interface BuildExifOptions {
   readonly outputWidth: number;
   readonly outputHeight: number;
   readonly maxBytes?: number;
+  readonly orientation?: number;
 }
 
 function stripLoneSurrogates(s: string): string {
@@ -295,7 +296,7 @@ const IFD0_ASCII_TAGS: Readonly<Record<number, TagDescriptor>> = Object.freeze({
   [EXIF_TAG.DATE_TIME]: {
     key: "EXIF:DateTime",
     category: "descriptive",
-    sensitive: false,
+    sensitive: true,
   },
   [EXIF_TAG.ARTIST]: {
     key: "EXIF:Artist",
@@ -969,10 +970,25 @@ export function buildExifTiff(
     );
   }
 
+  if (
+    options.maxBytes !== undefined &&
+    (!Number.isSafeInteger(options.maxBytes) || options.maxBytes < 1)
+  ) {
+    return err("RESOURCE_LIMIT", "INVALID_LIMITS", "EXIF maxBytes must be a positive safe integer.");
+  }
   const maxBytes =
     options.maxBytes === undefined
       ? MAX_EXIF_WRITE_BYTES
-      : Math.min(Math.max(1, Math.trunc(options.maxBytes)), MAX_EXIF_WRITE_BYTES);
+      : Math.min(options.maxBytes, MAX_EXIF_WRITE_BYTES);
+
+  const outOrientation = options.orientation ?? 1;
+  if (!Number.isSafeInteger(outOrientation) || outOrientation < 1 || outOrientation > 8) {
+    return err(
+      "MALFORMED_PAYLOAD",
+      "INVALID_EXIF_ORIENTATION",
+      "EXIF orientation must be an integer between 1 and 8.",
+    );
+  }
 
   const ifd0Entries: WritableIfdEntry[] = [];
 
@@ -994,8 +1010,8 @@ export function buildExifTiff(
     }
   }
 
-  // Post-transform consistency invariant: ALWAYS Orientation = 1
-  ifd0Entries.push(makeShortEntry(EXIF_TAG.ORIENTATION, 1));
+  // Post-transform consistency invariant: Orientation = 1 by default (or preserved orientation when unrotated)
+  ifd0Entries.push(makeShortEntry(EXIF_TAG.ORIENTATION, outOrientation));
 
   const xRes = fields.xResolution ?? fields.yResolution;
   const yRes = fields.yResolution ?? fields.xResolution;

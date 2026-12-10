@@ -200,6 +200,7 @@ export interface GhostPayInspectOptions {
   readonly pinnedSigner?: string;
   readonly passphrase?: string;
   readonly nowSec?: number;
+  readonly signal?: AbortSignal;
   readonly onProgress?: (progress: number) => void;
 }
 
@@ -1211,10 +1212,19 @@ export function wrapFragmentAsRequestFile(fragmentText: string): Result<Uint8Arr
  * Inspect and locally verify a GhostPay payment request (either ghostpay-request.gpr.json
  * bytes or raw #gpi=v1. UTF-8 bytes) with exact byte preservation.
  */
+class GhostPayAbortError extends Error {
+  constructor() {
+    super("GhostPay operation cancelled.");
+  }
+}
+
 export async function inspectGhostPayPaymentRequest(
   bytes: Uint8Array,
   opts?: GhostPayInspectOptions,
 ): Promise<Result<GhostPayInspection>> {
+  if (opts?.signal?.aborted) {
+    return err("CANCELLED", "GHOSTPAY_UNLOCK_CANCELLED", "GhostPay inspection was cancelled.");
+  }
   if (!isUint8Array(bytes) || isSharedBuffer(bytes)) {
     return err("GHOSTPAY_VALIDATION_FAILED", "INVALID_BUFFER", "Payment request input must be a non-shared Uint8Array.");
   }
@@ -1321,6 +1331,10 @@ export async function inspectGhostPayPaymentRequest(
       );
     }
 
+    if (opts.signal?.aborted) {
+      return err("CANCELLED", "GHOSTPAY_UNLOCK_CANCELLED", "GhostPay passphrase unlock was cancelled.");
+    }
+
     const pwBytes = utf8Encoder.encode(opts.passphrase.normalize("NFKC"));
     if (pwBytes.byteLength === 0 || pwBytes.byteLength > 1024) {
       wipeBytes(pwBytes);
@@ -1330,14 +1344,43 @@ export async function inspectGhostPayPaymentRequest(
     let derivedKey: Uint8Array | undefined;
     let ptBytes: Uint8Array | undefined;
     try {
-      derivedKey = await scryptAsync(pwBytes, header.saltBytes, {
-        N: header.N,
-        r: header.r,
-        p: header.p,
-        dkLen: 32,
-        maxmem: 134_234_112,
-        ...(opts.onProgress ? { onProgress: opts.onProgress } : {}),
-      });
+      const scryptProgress =
+        opts.onProgress || opts.signal
+          ? (ratio: number): void => {
+              if (opts.signal?.aborted) {
+                throw new GhostPayAbortError();
+              }
+              opts.onProgress?.(ratio);
+            }
+          : undefined;
+      try {
+        derivedKey = await scryptAsync(pwBytes, header.saltBytes, {
+          N: header.N,
+          r: header.r,
+          p: header.p,
+          dkLen: 32,
+          maxmem: 134_234_112,
+          ...(scryptProgress ? { onProgress: scryptProgress } : {}),
+        });
+      } catch (caught) {
+        if (caught instanceof GhostPayAbortError || opts.signal?.aborted) {
+          return err(
+            "CANCELLED",
+            "GHOSTPAY_UNLOCK_CANCELLED",
+            "GhostPay passphrase unlock was cancelled.",
+          );
+        }
+        throw caught;
+      }
+
+      if (opts.signal?.aborted) {
+        return err(
+          "CANCELLED",
+          "GHOSTPAY_UNLOCK_CANCELLED",
+          "GhostPay passphrase unlock was cancelled.",
+        );
+      }
+
       const signerBytes = hexToBytes(header.signer);
       const aad = buildPasswordGcmAad(
         header.chainId,

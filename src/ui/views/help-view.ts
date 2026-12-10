@@ -443,7 +443,11 @@ export function renderHelpView(session: AppSession): HTMLElement {
       renderFilter("");
     }
     if (typeof target.scrollIntoView === "function") {
-      target.scrollIntoView({ behavior: "smooth", block: "start" });
+      const reducedMotion =
+        typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      target.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth", block: "start" });
     }
     target.focus({ preventScroll: true });
   };

@@ -1,7 +1,7 @@
 # GhostEnvelope Browser, OS, Tor & I2P Compatibility Qualification Matrix
 
-**Status:** Phase 13–15 Qualified (Automated Multi-Browser, Cross-Browser, Tor Simulation & I2P HTTP Simulation Complete; Real Unavailable OS/Device/Binary Environments Explicitly Marked `UNVERIFIED`)  
-**Strict Honesty Policy:** Unavailable OS/device/browser combinations are explicitly marked **`UNVERIFIED (Environment Unavailable)`** — never fabricated or marked passed. Playwright WebKit on Linux is explicitly distinguished from real macOS/iOS Safari. Invalid combinations (Safari on Windows/Android, official Tor Browser on iOS) are marked **`N/A (Not Officially Supported by Vendor)`**.
+**Status:** `2.0.0-alpha.1` Qualified (`feat/ge-v2-final-hardening-audit` Phases 1–6 — Automated Multi-Browser, Cross-Browser, Worker-Realm Tor/I2P Shims, CSP/SRI & WCAG 2.2 AA Complete; Real Unavailable OS/Device/Binary Environments Explicitly Marked `UNVERIFIED`)  
+**Strict Honesty Policy:** Unavailable OS/device/browser combinations are explicitly marked **`UNVERIFIED (Environment Unavailable)`** — never fabricated or marked passed. Playwright WebKit on Linux is explicitly distinguished from real macOS/iOS Safari. Invalid combinations (Safari on Windows/Android, official Tor Browser on iOS) are marked **`N/A (Not Officially Supported by Vendor)`**. GhostEnvelope has **NOT** undergone an independent external third-party human cryptographic firm audit.
 
 ---
 
@@ -9,7 +9,7 @@
 
 | Runner Environment | OS | Available Engines / Simulators | Unavailable Real Environments (Must Remain Unverified) |
 | --- | --- | --- | --- |
-| Local Devbox & GitHub Actions `ubuntu-latest` | Linux (`Ubuntu 24.04 x86_64`) | Playwright (`Chromium 159.0.8154.6`, `Firefox 159.0`, `WebKit 27.2` Linux WPE/GTK); Node.js `22`; Python `3.12` loopback server; simulated Tor Standard / Safer (`WebAssembly=undefined`, Canvas `getImageData` blocked, offline) / Safest (`javaScriptEnabled=false`); simulated I2P non-secure HTTP (`http://127.0.0.1:<port>/i2p-subpath/ghostenvelope/`, `crypto.subtle`, `navigator.clipboard`, `navigator.locks`, `caches`, `crypto.randomUUID` removed, zero external requests) | Real Windows hosts, real macOS Safari, real iOS/iPadOS devices, real Android devices, real Tor Browser desktop/Android binaries, live I2P router + eepsite HTTP proxy |
+| Local Devbox & GitHub Actions `ubuntu-latest` | Linux (`Ubuntu 24.04 x86_64`) | Playwright (`Chromium 159.0.8154.6`, `Firefox 159.0`, `WebKit 27.2` Linux WPE/GTK); Node.js `22` (`.nvmrc`); Python `3.12` loopback server; window **and worker-realm** simulated Tor Standard / Safer (`WebAssembly=undefined`, Canvas `getImageData` blocked, offline) / Safest (`javaScriptEnabled=false`); simulated I2P non-secure HTTP (`http://127.0.0.1:<port>/i2p-subpath/ghostenvelope/`, `crypto.subtle`, `navigator.clipboard`, `navigator.locks`, `caches`, `crypto.randomUUID` removed in window & worker realms, zero external requests) | Real Windows hosts, real macOS Safari, real iOS/iPadOS devices, real Android devices, real Tor Browser desktop/Android binaries, live I2P router + eepsite HTTP proxy |
 
 ---
 
@@ -17,13 +17,13 @@
 
 ### 2.1 Linux
 
-| Browser | Engine / Version Verified | Target Status | v1 Baseline (`bbb1768`) | v2 Qualification Status (`feat/ge-v2-ui-extract`) | Verified Coverage & Notes |
+| Browser | Engine / Version Verified | Target Status | v1 Baseline (`bbb1768`) | v2 Qualification Status (`2.0.0-alpha.1`) | Verified Coverage & Notes |
 | --- | --- | --- | --- | --- | --- |
-| **Chromium** | Playwright Linux Chromium `159.0.8154.6` | Automated CI Gate | **PASSED** (`ci` run `48249843718`) | **PASSED** (`scripts/e2e-app.mjs`) | Full v2 E2E: PNG/BMP/JPEG Create/Extract, deniable dual-compartment, resize + export profiles + GPS inspector, standalone `extract.html` + paste import, single-use + 2-tab CAS race + cross-tab revocation + session-only reload wipe, Tor Standard/Safer/Safest sim, I2P non-secure HTTP subpath sim, 375×812 mobile layout (zero overflow), iframe clickjacking guard (`index.html` & `extract.html`), offline archive boot, 0 external requests |
+| **Chromium** | Playwright Linux Chromium `159.0.8154.6` | Automated CI Gate | **PASSED** (`ci` run `48249843718`) | **PASSED** (`test:browser` 12/12 + `scripts/e2e-app.mjs`) | Full v2 E2E: PNG/BMP/JPEG Create/Extract, deniable dual-compartment, resize + export profiles + GPS/`key-guard` inspector, standalone `extract.html` + paste import, single-use + 2-tab CAS race + cross-tab revocation + session-only reload/bfcache wipe, window + worker-realm Tor Standard/Safer/Safest sim, window + worker-realm I2P HTTP subpath sim, live `securitypolicyviolation` (`0` violations) & SHA-384 SRI tag checks, modal Tab/Escape/Clear-Session + dropzone + theme `aria-pressed` WCAG 2.2 AA, tampered `.gpr.json` rejection, 375×812 mobile layout (`<= 2px` overflow), iframe clickjacking guard (`index.html` & `extract.html`), dual `.tar.gz`/`.zip` offline boot (`MANIFEST.sha256`), 0 external requests |
 | **Google Chrome** | Real branded Chrome binary | Unverified in sandbox | `UNVERIFIED (Environment Unavailable)` | `UNVERIFIED (Environment Unavailable)` | Shares Blink/V8 with Chromium, but branded Google Chrome binary is not installed in sandbox/CI |
-| **Mozilla Firefox** | Playwright Linux Firefox `159.0` | Automated CI Gate | **PASSED** (`ci` run `48249843718`) | **PASSED** (`scripts/e2e-app.mjs`) | Full v2 E2E suite + cross-browser PNG/BMP/JPEG interop (creating and extracting envelopes produced by Chromium and WebKit) + Tor Standard/Safer/Safest sim + I2P HTTP sim + 0 external requests |
-| **WebKit (Linux WPE/GTK)** | Playwright Linux WebKit `27.2` | Automated CI Gate | **PASSED** (`ci` run `48249843718`) | **PASSED** (`scripts/e2e-app.mjs`) | **NOT real macOS/iOS Safari** — verifies WebKit engine parity, full v2 E2E, cross-browser PNG/BMP/JPEG interop against Chromium/Firefox, Tor & I2P HTTP sim, 375×812 layout, 0 external requests |
-| **Tor Browser (Linux)** | Real Tor Browser binary | Manual / External QA | `UNVERIFIED (Real Binary Unavailable)` | **Simulated Standard/Safer/Safest PASSED**; Real binary `UNVERIFIED (Environment Unavailable)` | Zero WASM, zero Canvas `getImageData`, `<noscript>` Safest notice verified across Chromium/Firefox/WebKit; real Tor Browser binary must be verified externally |
+| **Mozilla Firefox** | Playwright Linux Firefox `159.0` | Automated CI Gate | **PASSED** (`ci` run `48249843718`) | **PASSED** (`test:browser` 12/12 + `scripts/e2e-app.mjs`) | Full v2 E2E suite + cross-browser PNG/BMP/JPEG interop (Chromium <-> Firefox) + live CSP/SRI + modal/dropzone/theme WCAG + worker-realm Tor Standard/Safer/Safest sim + worker-realm I2P HTTP sim + 0 external requests |
+| **WebKit (Linux WPE/GTK)** | Playwright Linux WebKit `27.2` | Automated CI Gate | **PASSED** (`ci` run `48249843718`) | **PASSED** (`test:browser` 12/12 + `scripts/e2e-app.mjs`) | **NOT real macOS/iOS Safari** — verifies WebKit engine parity (`Version/27.2 Safari/605.1.15` WPE/GTK), full v2 E2E, cross-browser PNG/BMP/JPEG interop, live CSP/SRI, WCAG modal/dropzone/theme, worker-realm Tor & I2P HTTP sim, 375×812 layout, 0 external requests |
+| **Tor Browser (Linux)** | Real Tor Browser binary | Manual / External QA | `UNVERIFIED (Real Binary Unavailable)` | **Simulated Standard/Safer/Safest PASSED**; Real binary `UNVERIFIED (Environment Unavailable)` | Zero WASM, zero Canvas `getImageData` (enforced across window + worker scopes), `<noscript>` Safest notice verified across Chromium/Firefox/WebKit; real Tor Browser binary must be verified externally |
 
 ### 2.2 Cross-Browser Interoperability Matrix (Verified in `scripts/e2e-app.mjs`)
 
@@ -31,7 +31,8 @@
 | --- | --- | --- | --- | --- |
 | Chromium `159.0.8154.6` | Firefox `159.0` | PNG (`GES1`), BMP (`GES1`), JPEG (`GEJ1`) | `GENV` v2 AES-256-GCM deniable dual-compartment, custom resize (`320×240`) + metadata profile + standalone `extract.html` | **PASSED** |
 | Chromium `159.0.8154.6` | WebKit `27.2` (Linux) | PNG (`GES1`), BMP (`GES1`), JPEG (`GEJ1`) | `GENV` v2 AES-256-GCM deniable dual-compartment, custom resize (`320×240`) + metadata profile + standalone `extract.html` | **PASSED** |
-| Firefox `159.0` & WebKit `27.2` | Self-engine round-trip + Node KATs | PNG (`GES1`), BMP (`GES1`), JPEG (`GEJ1`), `.genv` v1/v2 | Full self-engine Create/Extract across Standard, Tor Safer, and I2P HTTP non-secure-context modes | **PASSED** |
+| Firefox `159.0` & WebKit `27.2` | Self-engine round-trip + Node KATs | PNG (`GES1`), BMP (`GES1`), JPEG (`GEJ1`), `.genv` v1/v2 | Full self-engine Create/Extract across Standard, worker-realm Tor Safer, and worker-realm I2P HTTP non-secure-context modes | **PASSED** |
+
 
 ### 2.3 Windows
 

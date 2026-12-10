@@ -84,7 +84,7 @@ describe("filename & MIME hygiene", () => {
         expect(clean.includes("/")).toBe(false);
         expect(clean.includes("\\")).toBe(false);
       }),
-      { numRuns: 1000 },
+      { seed: 20260001, numRuns: 1000 },
     );
   });
 

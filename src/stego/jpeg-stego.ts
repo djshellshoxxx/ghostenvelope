@@ -33,6 +33,7 @@ import {
   decodeJpegDct,
   encodeDctToBaselineJpeg,
   encodeRgba8ToDct,
+  resolveJpegLimits,
   validateJpegQuality,
   type DecodedJpegDct,
   type JpegColorSpace,
@@ -43,7 +44,6 @@ import {
 } from "../jpeg/index.js";
 import type { MetadataField } from "../metadata/index.js";
 import {
-  APP_JPEG_LIMITS,
   GEJ1_HEADER_BYTES,
   GEJ1_HEADER_COEFFS,
   GEJ1_MAGIC,
@@ -831,6 +831,12 @@ export function extractEnvelopeFromJpeg(
   }
 }
 
+function wipeJpegDctInputBlocks(dctInput: JpegDctEncodeInput): void {
+  for (const comp of dctInput.components) {
+    comp.blocks.fill(0);
+  }
+}
+
 function embedIntoDctAndVerify(
   dctInput: JpegDctEncodeInput,
   envelope: Uint8Array,
@@ -842,6 +848,7 @@ function embedIntoDctAndVerify(
     readonly exifApp1Bytes?: Uint8Array;
     readonly codecOpts?: JpegDecodeOptions;
     readonly onProgress?: StegoProgressCallback;
+    readonly wipeDctBlocks?: boolean;
   },
 ): Result<JpegStegoEmbedResult> {
   const { width, height } = dctInput;
@@ -894,20 +901,24 @@ function embedIntoDctAndVerify(
 
     encodeOpts.onProgress?.(60, "embedding");
 
-    const effectiveMaxFileBytes =
-      encodeOpts.codecOpts?.limits?.maxFileBytes !== undefined
-        ? Math.min(APP_JPEG_LIMITS.maxFileBytes, encodeOpts.codecOpts.limits.maxFileBytes)
-        : APP_JPEG_LIMITS.maxFileBytes;
+    const limitsRes = resolveJpegLimits(encodeOpts.codecOpts?.limits);
+    if (!limitsRes.ok) return limitsRes;
 
     const encodedRes = encodeDctToBaselineJpeg(dctInput, {
       dpi: encodeOpts.dpi,
       exifApp1Bytes: encodeOpts.exifApp1Bytes,
-      maxFileBytes: effectiveMaxFileBytes,
+      maxFileBytes: limitsRes.value.maxFileBytes,
       signal,
     });
+    if (encodeOpts.wipeDctBlocks) {
+      wipeJpegDctInputBlocks(dctInput);
+    }
     if (!encodedRes.ok) return encodedRes;
     outputJpeg = encodedRes.value;
   } finally {
+    if (encodeOpts.wipeDctBlocks) {
+      wipeJpegDctInputBlocks(dctInput);
+    }
     wipeBytes(header);
     seq?.wipe();
   }
@@ -968,6 +979,76 @@ function embedIntoDctAndVerify(
 }
 
 /**
+ * Embed directly into a caller-owned `DecodedJpegDct` on the lossless Direct Path
+ * (used by unified carrier adapters to avoid re-decoding the source JPEG twice).
+ * Zeroes owned DCT component block buffers before returning.
+ */
+export function embedEnvelopeInOwnedJpegDct(
+  dct: DecodedJpegDct,
+  envelopeBytes: Uint8Array,
+  embedOpts?: JpegStegoEmbedOptions,
+  codecOpts?: JpegDecodeOptions,
+  onProgress?: StegoProgressCallback,
+): Result<JpegStegoEmbedResult> {
+  let completed = false;
+  try {
+    const limitsRes = resolveJpegLimits(codecOpts?.limits);
+    if (!limitsRes.ok) return limitsRes;
+
+    const envRes = validateEnvelopeForEmbed(envelopeBytes);
+    if (!envRes.ok) return envRes;
+    const envelope = envRes.value;
+
+    if (embedOpts !== undefined && (embedOpts === null || typeof embedOpts !== "object")) {
+      return err("MALFORMED_CARRIER", "INVALID_STEGO_OPTIONS", "Steganography options must be an object.");
+    }
+
+    const placementCheck = resolvePlacementOptions(embedOpts?.placement, embedOpts?.placementKey);
+    if (!placementCheck.ok) return placementCheck;
+    const { placement, placementKey } = placementCheck.value;
+
+    if (
+      !isDirectJpegPathEligible(dct, {
+        applyExifOrientation: embedOpts?.applyExifOrientation,
+        jpegQuality: embedOpts?.jpegQuality,
+        jpegSubsampling: embedOpts?.jpegSubsampling,
+      })
+    ) {
+      return err(
+        "MALFORMED_CARRIER",
+        "DIRECT_PATH_INELIGIBLE",
+        "Decoded JPEG does not satisfy direct Huffman-domain path preconditions.",
+      );
+    }
+
+    const canonicalDct: JpegDctEncodeInput = {
+      width: dct.width,
+      height: dct.height,
+      components: dct.components.map((comp, idx) => ({
+        ...comp,
+        id: idx + 1,
+      })),
+      quantTables: dct.quantTables,
+    };
+
+    completed = true;
+    return embedIntoDctAndVerify(canonicalDct, envelope, placement, placementKey, "direct", {
+      dpi: embedOpts?.dpi,
+      exifApp1Bytes: embedOpts?.exifApp1Bytes,
+      codecOpts,
+      onProgress,
+      wipeDctBlocks: true,
+    });
+  } finally {
+    if (!completed) {
+      for (const comp of dct.components) {
+        comp.blocks.fill(0);
+      }
+    }
+  }
+}
+
+/**
  * Transcode non-premultiplied RGBA8 pixels into quantized DCT blocks (`jpegQuality`,
  * `jpegSubsampling`), embed a structurally valid encrypted `GENV` v1/v2 envelope directly
  * into quantized Y-AC coefficients (`GEJ1`, zero post-embed quantization loss), encode as
@@ -982,6 +1063,9 @@ export function embedEnvelopeInRgba8ToJpeg(
   codecOpts?: JpegDecodeOptions,
   onProgress?: StegoProgressCallback,
 ): Result<JpegStegoEmbedResult> {
+  const limitsRes = resolveJpegLimits(codecOpts?.limits);
+  if (!limitsRes.ok) return limitsRes;
+
   const envRes = validateEnvelopeForEmbed(envelopeBytes);
   if (!envRes.ok) return envRes;
   const envelope = envRes.value;
@@ -1022,6 +1106,7 @@ export function embedEnvelopeInRgba8ToJpeg(
     exifApp1Bytes: embedOpts?.exifApp1Bytes,
     codecOpts,
     onProgress,
+    wipeDctBlocks: true,
   });
 }
 
@@ -1041,6 +1126,9 @@ export function embedEnvelopeInJpeg(
   codecOpts?: JpegDecodeOptions,
   onProgress?: StegoProgressCallback,
 ): Result<JpegStegoEmbedResult> {
+  const limitsRes = resolveJpegLimits(codecOpts?.limits);
+  if (!limitsRes.ok) return limitsRes;
+
   const envRes = validateEnvelopeForEmbed(envelopeBytes);
   if (!envRes.ok) return envRes;
   const envelope = envRes.value;
@@ -1098,11 +1186,18 @@ export function embedEnvelopeInJpeg(
       exifApp1Bytes: embedOpts?.exifApp1Bytes,
       codecOpts,
       onProgress,
+      wipeDctBlocks: true,
     });
   }
 
   // Transcode Path: IDCT -> optional EXIF orientation normalization -> FDCT+Quantize -> GEJ1 -> SOF0.
-  const rgbaRes = dctToRgba8(dct, { signal: codecOpts?.signal });
+  const rgbaRes = dctToRgba8(dct, {
+    signal: codecOpts?.signal,
+    maxDurationMs: codecOpts?.maxDurationMs,
+  });
+  for (const comp of dct.components) {
+    comp.blocks.fill(0);
+  }
   if (!rgbaRes.ok) return rgbaRes;
 
   let workingRgba: Uint8Array | undefined = rgbaRes.value.rgba;

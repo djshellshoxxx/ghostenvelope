@@ -361,9 +361,20 @@ describe("Pure Expiration Policy Evaluation (src/policy/evaluate.ts)", () => {
     expect(resolveExpirationPolicyConfig({ maxExtractions: MAX_EXTRACTION_LIMIT + 1 }, BASE_NOW).ok).toBe(false);
     expect(resolveExpirationPolicyConfig({ maxExtractions: 1.5 }, BASE_NOW).ok).toBe(false);
 
-    // expireOnSessionEnd => isDeviceBound = true (even when isDeviceBound omitted or false).
-    const sess = resolveExpirationPolicyConfig(
+    // Explicitly forbidding isDeviceBound while setting expireOnSessionEnd fails closed.
+    const badSess = resolveExpirationPolicyConfig(
       { expireOnSessionEnd: true, isDeviceBound: false, durationPreset: "1h", maxExtractions: 2 },
+      BASE_NOW,
+    );
+    expect(badSess.ok).toBe(false);
+    if (!badSess.ok) {
+      expect(badSess.error.code).toBe("MALFORMED_ENVELOPE");
+      expect(badSess.error.reason).toBe("INVALID_EXPIRATION_POLICY");
+    }
+
+    // expireOnSessionEnd => isDeviceBound = true when isDeviceBound is omitted or true.
+    const sess = resolveExpirationPolicyConfig(
+      { expireOnSessionEnd: true, durationPreset: "1h", maxExtractions: 2 },
       BASE_NOW,
     );
     expect(sess.ok).toBe(true);

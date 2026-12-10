@@ -62,7 +62,9 @@ import {
 } from "../shared/index.js";
 import type { KeyPair } from "../crypto/index.js";
 import {
+  evaluateEffectiveClock,
   isNonZeroPolicyIdHex,
+  isTimestampExpired,
   isValidPolicyIdHex,
   validateAuthenticatedEnvelopePolicy,
   type AuthenticatedEnvelopePolicy,
@@ -960,6 +962,9 @@ function validateOpenedEnvelopeReply(value: unknown): OpenedEnvelope | null {
     if (cleanPolicy === null) return null;
     policy = cleanPolicy;
   }
+  if (envelopeVersion === 2 && policy === undefined) {
+    return null;
+  }
 
   return {
     kind: v["kind"],
@@ -1540,14 +1545,24 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
     readonly opts?: WorkerCallOptions;
     readonly jobId?: string;
     readonly policyHooks?: EnvelopePolicyHooks;
+    readonly expectedEnvelopeVersion?: 1 | 2;
     readonly buildRequest: (
       transfers: ArrayBuffer[],
       snapshots: Uint8Array[],
     ) => TReq;
     readonly validateValue: (value: unknown) => TOut | null;
   }): Promise<Result<TOut>> {
-    const { domain, expectedOp, timeoutMs, opts, jobId, policyHooks, buildRequest, validateValue } =
-      params;
+    const {
+      domain,
+      expectedOp,
+      timeoutMs,
+      opts,
+      jobId,
+      policyHooks,
+      expectedEnvelopeVersion,
+      buildRequest,
+      validateValue,
+    } = params;
     const started = performance.now();
 
     if (opts?.signal?.aborted) {
@@ -1572,14 +1587,27 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
       let bootTimer: ReturnType<typeof setTimeout> | undefined;
       let settled = false;
       const snapshots: Uint8Array[] = [];
+      const fallbackSnapshots: Uint8Array[] = [];
       let deviceKeyRpcCount = 0;
       let claimPolicyRpcCount = 0;
+      let deviceKeyDenied = false;
+      let claimPolicyDenied = false;
+      let approvedPolicySummary: OpenedPolicySummary | null = null;
+      let prebuiltFallbackRequest: TReq | undefined;
 
       const clearBootTimer = (): void => {
         if (bootTimer !== undefined) {
           clearTimeout(bootTimer);
           bootTimer = undefined;
         }
+      };
+
+      const wipeFallbackSnapshots = (): void => {
+        if (fallbackSnapshots.length > 0) {
+          safeWipeBytes(...fallbackSnapshots);
+          fallbackSnapshots.length = 0;
+        }
+        prebuiltFallbackRequest = undefined;
       };
 
       const finish = (result: Result<TOut>): void => {
@@ -1590,7 +1618,11 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
           clearTimeout(timer);
           timer = undefined;
         }
-        opts?.signal?.removeEventListener("abort", onAbort);
+        try {
+          opts?.signal?.removeEventListener("abort", onAbort);
+        } catch {
+          // Ignore broken custom AbortSignal implementations.
+        }
         if (fallbackCryptoScope && jobId !== undefined) {
           try {
             fallbackCryptoScope.onmessage?.({
@@ -1613,6 +1645,7 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
           }
         }
         safeWipeBytes(...snapshots);
+        wipeFallbackSnapshots();
         activeSlots[domain] = false;
         resolve(result);
       };
@@ -1620,7 +1653,12 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
       const onAbort = (): void => finish(cancelledErr<TOut>());
       const expired = (): boolean => performance.now() - started >= timeoutMs;
 
-      opts?.signal?.addEventListener("abort", onAbort, { once: true });
+      try {
+        opts?.signal?.addEventListener("abort", onAbort, { once: true });
+      } catch {
+        finish(workerFailedErr<TOut>());
+        return;
+      }
       if (opts?.signal?.aborted) {
         onAbort();
         return;
@@ -1631,20 +1669,45 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
       const browserOffline =
         typeof navigator !== "undefined" && navigator.onLine === false;
 
-      const wipeUntrustedReplyBuffers = (value: unknown, depth = 0): void => {
-        if (depth > 4 || value === null || typeof value !== "object") return;
-        if (isUint8Array(value) && !isSharedBuffer(value)) {
+      const wipeUntrustedReplyBuffers = (
+        value: unknown,
+        depth = 0,
+        seen = new Set<object>(),
+      ): void => {
+        if (depth > 8 || value === null || typeof value !== "object") return;
+        if (seen.has(value)) return;
+        seen.add(value);
+        if (isUint8Array(value)) {
           safeWipeBytes(value);
           return;
         }
+        if (ArrayBuffer.isView(value)) {
+          try {
+            const view = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+            safeWipeBytes(view);
+          } catch {
+            // SharedArrayBuffer or inaccessible view.
+          }
+          return;
+        }
+        if (value instanceof ArrayBuffer) {
+          try {
+            if (value.byteLength > 0) {
+              safeWipeBytes(new Uint8Array(value));
+            }
+          } catch {
+            // SharedArrayBuffer or detached ArrayBuffer.
+          }
+          return;
+        }
         if (Array.isArray(value)) {
-          for (let i = 0; i < Math.min(value.length, 64); i++) {
-            wipeUntrustedReplyBuffers(value[i], depth + 1);
+          for (let i = 0; i < Math.min(value.length, 256); i++) {
+            wipeUntrustedReplyBuffers(value[i], depth + 1, seen);
           }
           return;
         }
         for (const v of Object.values(value as Record<string, unknown>)) {
-          wipeUntrustedReplyBuffers(v, depth + 1);
+          wipeUntrustedReplyBuffers(v, depth + 1, seen);
         }
       };
 
@@ -1713,6 +1776,7 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
               !isOwnedNonSharedBytes(rawResult.deviceKey) ||
               rawResult.deviceKey.byteLength !== 32
             ) {
+              deviceKeyDenied = true;
               postRpcReply({
                 kind: "lookup-device-key-reply",
                 jobId: jobId!,
@@ -1738,6 +1802,7 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
             return;
           }
 
+          deviceKeyDenied = true;
           const safeErr = sanitizeWorkerError(rawResult);
           const safeCode =
             safeErr.code === "ENVELOPE_EXPIRED" ? "ENVELOPE_EXPIRED" : "STORAGE_UNAVAILABLE";
@@ -1763,7 +1828,7 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
         let rawResult: PolicyClaimResult;
         if (policyHooks?.claimPolicy) {
           try {
-            rawResult = await policyHooks.claimPolicy(policy);
+            rawResult = await policyHooks.claimPolicy(policy, opts?.signal);
           } catch {
             rawResult = {
               ok: false,
@@ -1775,28 +1840,52 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
         } else {
           // Default portable policy evaluation when no local policy store hook is supplied.
           if (policy.expiresAtMs > 0) {
-            const now = policyHooks?.nowMs ? policyHooks.nowMs() : Date.now();
-            if (typeof now !== "number" || !Number.isFinite(now) || now >= policy.expiresAtMs) {
+            let rawNow: number;
+            let nowFailed = false;
+            try {
+              rawNow = typeof policyHooks?.nowMs === "function" ? policyHooks.nowMs() : Date.now();
+            } catch {
+              nowFailed = true;
+              rawNow = 0;
+            }
+            if (nowFailed) {
               rawResult = {
                 ok: false,
-                code: "ENVELOPE_EXPIRED",
-                reason: "TIMESTAMP_EXPIRED",
-                message: "This envelope has passed its authenticated expiration time.",
+                code: "STORAGE_UNAVAILABLE",
+                reason: "POLICY_HOOK_FAILED",
+                message: "Local expiration policy evaluation failed.",
               };
             } else {
-              rawResult = {
-                ok: true,
-                summary: {
-                  policyIdHex: policy.policyIdHex,
-                  expiresAtMs: policy.expiresAtMs,
-                  maxExtractions: policy.maxExtractions,
-                  usedExtractions: policy.maxExtractions > 0 ? 1 : 0,
-                  remainingExtractions:
-                    policy.maxExtractions > 0 ? Math.max(0, policy.maxExtractions - 1) : null,
-                  isDeviceBound: policy.isDeviceBound,
-                  expireOnSessionEnd: policy.expireOnSessionEnd,
-                },
-              };
+              const clockRes = evaluateEffectiveClock(rawNow, 0);
+              if (!clockRes.ok) {
+                rawResult = {
+                  ok: false,
+                  code: "ENVELOPE_EXPIRED",
+                  reason: clockRes.error.reason,
+                  message: clockRes.error.message,
+                };
+              } else if (isTimestampExpired(policy.expiresAtMs, clockRes.value.effectiveNowMs)) {
+                rawResult = {
+                  ok: false,
+                  code: "ENVELOPE_EXPIRED",
+                  reason: "TIMESTAMP_EXPIRED",
+                  message: "This envelope has passed its authenticated expiration time.",
+                };
+              } else {
+                rawResult = {
+                  ok: true,
+                  summary: {
+                    policyIdHex: policy.policyIdHex,
+                    expiresAtMs: policy.expiresAtMs,
+                    maxExtractions: policy.maxExtractions,
+                    usedExtractions: policy.maxExtractions > 0 ? 1 : 0,
+                    remainingExtractions:
+                      policy.maxExtractions > 0 ? Math.max(0, policy.maxExtractions - 1) : null,
+                    isDeviceBound: policy.isDeviceBound,
+                    expireOnSessionEnd: policy.expireOnSessionEnd,
+                  },
+                };
+              }
             }
           } else {
             rawResult = {
@@ -1827,7 +1916,8 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
 
         if (rawResult && rawResult.ok === true) {
           const cleanSummary = validateOpenedPolicySummary(rawResult.summary);
-          if (cleanSummary === null) {
+          if (cleanSummary === null || cleanSummary.policyIdHex !== policy.policyIdHex) {
+            claimPolicyDenied = true;
             postRpcReply({
               kind: "claim-policy-reply",
               jobId: jobId!,
@@ -1840,6 +1930,7 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
             });
             return;
           }
+          approvedPolicySummary = cleanSummary;
           postRpcReply({
             kind: "claim-policy-reply",
             jobId: jobId!,
@@ -1848,6 +1939,7 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
           return;
         }
 
+        claimPolicyDenied = true;
         const safeErr = sanitizeWorkerError(rawResult);
         const safeCode =
           safeErr.code === "ENVELOPE_EXPIRED" ? "ENVELOPE_EXPIRED" : "STORAGE_UNAVAILABLE";
@@ -1864,7 +1956,12 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
       };
 
       const handleMessageData = (data: unknown): void => {
-        receivedAnyMessage = true;
+        if (!receivedAnyMessage) {
+          receivedAnyMessage = true;
+          if (!usedOfflineFallback) {
+            wipeFallbackSnapshots();
+          }
+        }
         clearBootTimer();
         if (settled) {
           wipeUntrustedReplyBuffers(data);
@@ -1985,6 +2082,37 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
             finish(workerFailedErr<TOut>());
             return;
           }
+          if (expectedOp === "openEnvelope") {
+            if (deviceKeyDenied || claimPolicyDenied) {
+              wipeUntrustedReplyBuffers(resObj.value);
+              finish(workerFailedErr<TOut>());
+              return;
+            }
+            const opened = validated as unknown as OpenedEnvelope;
+            if (expectedEnvelopeVersion === 2 && opened.envelopeVersion !== 2) {
+              wipeUntrustedReplyBuffers(resObj.value);
+              finish(workerFailedErr<TOut>());
+              return;
+            }
+            if (opened.envelopeVersion === 2) {
+              const p = opened.policy;
+              if (
+                approvedPolicySummary === null ||
+                p === undefined ||
+                p.policyIdHex !== approvedPolicySummary.policyIdHex ||
+                p.expiresAtMs !== approvedPolicySummary.expiresAtMs ||
+                p.maxExtractions !== approvedPolicySummary.maxExtractions ||
+                p.usedExtractions !== approvedPolicySummary.usedExtractions ||
+                p.remainingExtractions !== approvedPolicySummary.remainingExtractions ||
+                p.isDeviceBound !== approvedPolicySummary.isDeviceBound ||
+                p.expireOnSessionEnd !== approvedPolicySummary.expireOnSessionEnd
+              ) {
+                wipeUntrustedReplyBuffers(resObj.value);
+                finish(workerFailedErr<TOut>());
+                return;
+              }
+            }
+          }
           finish(ok(validated));
           return;
         }
@@ -1998,6 +2126,9 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
         usedOfflineFallback = true;
         deviceKeyRpcCount = 0;
         claimPolicyRpcCount = 0;
+        deviceKeyDenied = false;
+        claimPolicyDenied = false;
+        approvedPolicySummary = null;
         clearBootTimer();
         if (worker) {
           worker.onmessage = null;
@@ -2019,13 +2150,18 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
           return;
         }
 
-        const fallbackTransfers: ArrayBuffer[] = [];
         let fallbackRequest: TReq;
-        try {
-          fallbackRequest = buildRequest(fallbackTransfers, snapshots);
-        } catch {
-          finish(workerFailedErr<TOut>());
-          return;
+        if (prebuiltFallbackRequest !== undefined) {
+          fallbackRequest = prebuiltFallbackRequest;
+          prebuiltFallbackRequest = undefined;
+        } else {
+          const unusedTransfers: ArrayBuffer[] = [];
+          try {
+            fallbackRequest = buildRequest(unusedTransfers, fallbackSnapshots);
+          } catch {
+            finish(workerFailedErr<TOut>());
+            return;
+          }
         }
 
         if (timer === undefined) {
@@ -2078,6 +2214,10 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
       let request: TReq;
       try {
         request = buildRequest(transfers, snapshots);
+        if (allowOfflineFallback) {
+          const unusedFallbackTransfers: ArrayBuffer[] = [];
+          prebuiltFallbackRequest = buildRequest(unusedFallbackTransfers, fallbackSnapshots);
+        }
       } catch {
         finish(workerFailedErr<TOut>());
         return;
@@ -2248,11 +2388,14 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
                     ...(rec.preset !== undefined ? { preset: rec.preset } : {}),
                     ...(rec.params !== undefined
                       ? {
-                          params: {
-                            memoryKiB: rec.params.memoryKiB,
-                            iterations: rec.params.iterations,
-                            parallelism: rec.params.parallelism,
-                          },
+                          params:
+                            rec.params !== null && typeof rec.params === "object"
+                              ? {
+                                  memoryKiB: rec.params.memoryKiB,
+                                  iterations: rec.params.iterations,
+                                  parallelism: rec.params.parallelism,
+                                }
+                              : rec.params,
                         }
                       : {}),
                   };
@@ -2317,11 +2460,14 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
             ...(req.kdfPreset !== undefined ? { kdfPreset: req.kdfPreset } : {}),
             ...(req.kdfParams !== undefined
               ? {
-                  kdfParams: {
-                    memoryKiB: req.kdfParams.memoryKiB,
-                    iterations: req.kdfParams.iterations,
-                    parallelism: req.kdfParams.parallelism,
-                  },
+                  kdfParams:
+                    req.kdfParams !== null && typeof req.kdfParams === "object"
+                      ? {
+                          memoryKiB: req.kdfParams.memoryKiB,
+                          iterations: req.kdfParams.iterations,
+                          parallelism: req.kdfParams.parallelism,
+                        }
+                      : req.kdfParams,
                 }
               : {}),
             ...(req.chunkSizeExp !== undefined ? { chunkSizeExp: req.chunkSizeExp } : {}),
@@ -2362,6 +2508,18 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
         }
       }
 
+      const expectedEnvelopeVersion: 1 | 2 | undefined =
+        bytes.byteLength >= 5 &&
+        bytes[0] === GENV_MAGIC[0] &&
+        bytes[1] === GENV_MAGIC[1] &&
+        bytes[2] === GENV_MAGIC[2] &&
+        bytes[3] === GENV_MAGIC[3]
+          ? bytes[4] === GENV_V2_VERSION
+            ? 2
+            : bytes[4] === GENV_VERSION
+              ? 1
+              : undefined
+          : undefined;
       const kdfHint = cred.type === "password" ? peekEnvelopeKdfHint(bytes) : undefined;
       const defaultTimeout = computeCryptoTimeoutMs(CRYPTO_BASE_TIMEOUT_MS, kdfHint);
       const timeoutRes = resolveTimeoutMs(opts?.timeoutMs, defaultTimeout, CRYPTO_MAX_TIMEOUT_MS);
@@ -2376,6 +2534,7 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
         opts,
         jobId,
         policyHooks: opts?.policyHooks,
+        ...(expectedEnvelopeVersion !== undefined ? { expectedEnvelopeVersion } : {}),
         buildRequest: (transfers, snapshots) => {
           const bytesCopy = snapshotUint8Array(bytes, transfers, snapshots);
           const credCopy: UnlockCredential =
@@ -2672,6 +2831,7 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
         buildRequest: (transfers, snapshots) => ({
           op: "inspectCarrier",
           carrierBytes: snapshotUint8Array(carrierBytes, transfers, snapshots),
+          maxDurationMs: timeoutRes.value,
         }),
         validateValue: validateCarrierInspectionReply,
       });
@@ -2723,6 +2883,7 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
           sourceBytes: snapshotUint8Array(sourceBytes, transfers, snapshots),
           envelopeBytes: snapshotUint8Array(envelopeBytes, transfers, snapshots),
           options: cloneCarrierExportOptions(options),
+          maxDurationMs: timeoutRes.value,
         }),
         validateValue: validateCarrierEmbedReply,
       });
@@ -2760,6 +2921,7 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
           ...(extractOpts?.placementKey !== undefined
             ? { placementKey: extractOpts.placementKey }
             : {}),
+          maxDurationMs: timeoutRes.value,
         }),
         validateValue: validateCarrierExtractReply,
       });

@@ -28,6 +28,7 @@ import {
   decodeJpegToRgba8,
   matchesJpegMagic,
   validateJpegQuality,
+  type DecodedJpegDct,
 } from "../jpeg/index.js";
 import {
   extractPngMetadataFields,
@@ -48,10 +49,10 @@ import {
 } from "../shared/index.js";
 import {
   countEligibleOpaquePixels,
-  embedEnvelopeInJpeg,
-  embedEnvelopeInRgba8ToBmp,
+  embedEnvelopeInOwnedJpegDct,
+  embedEnvelopeInOwnedRgba8ToBmp,
+  embedEnvelopeInOwnedRgba8ToPng,
   embedEnvelopeInRgba8ToJpeg,
-  embedEnvelopeInRgba8ToPng,
   extractEnvelopeFromBmp,
   extractEnvelopeFromJpeg,
   extractEnvelopeFromPng,
@@ -67,6 +68,7 @@ import {
 import { transformRgba8 } from "./image-ops.js";
 import type {
   CarrierAdapter,
+  CarrierCodecCallOptions,
   CarrierEmbedResult,
   CarrierExportOptions,
   CarrierExtractResult,
@@ -78,6 +80,35 @@ import type {
 const DEFAULT_STRIP_ALL_PLAN: MetadataExportPlan = Object.freeze({ mode: "strip-all" });
 
 const VALID_PNG_COMPRESSION_LEVELS: ReadonlySet<number> = new Set([0, 3, 6, 9]);
+
+function resolveCodecCallOpts(
+  signalOrOpts?: AbortSignal | CarrierCodecCallOptions,
+  fallbackMaxDurationMs?: number,
+): { readonly signal?: AbortSignal; readonly maxDurationMs?: number } {
+  if (
+    signalOrOpts !== undefined &&
+    signalOrOpts !== null &&
+    typeof signalOrOpts === "object" &&
+    !(signalOrOpts instanceof AbortSignal) &&
+    !("aborted" in signalOrOpts)
+  ) {
+    return {
+      signal: signalOrOpts.signal,
+      maxDurationMs: signalOrOpts.maxDurationMs ?? fallbackMaxDurationMs,
+    };
+  }
+  return {
+    signal: signalOrOpts as AbortSignal | undefined,
+    maxDurationMs: fallbackMaxDurationMs,
+  };
+}
+
+function wipeDctBlocks(dct?: DecodedJpegDct): void {
+  if (!dct) return;
+  for (const comp of dct.components) {
+    comp.blocks.fill(0);
+  }
+}
 
 function checkInputBytes(bytes: Uint8Array, label: string): Result<Uint8Array> {
   if (!isUint8Array(bytes)) {
@@ -272,6 +303,19 @@ function runUnifiedCarrierEmbed(
       "JPEG chroma subsampling must be '4:2:0' or '4:4:4'.",
     );
   }
+  if (
+    options.maxDurationMs !== undefined &&
+    (typeof options.maxDurationMs !== "number" ||
+      !Number.isSafeInteger(options.maxDurationMs) ||
+      options.maxDurationMs < 1 ||
+      options.maxDurationMs > 60_000)
+  ) {
+    return err(
+      "RESOURCE_LIMIT",
+      "INVALID_LIMITS",
+      "Codec maxDurationMs must be a positive integer within bounds.",
+    );
+  }
 
   const sourceFormat = detectCarrierFormat(sourceBytes);
   if (sourceFormat === null) {
@@ -302,83 +346,123 @@ function runUnifiedCarrierEmbed(
 
     if (sourceFormat === "jpeg") {
       onProgress?.(0.05, "decoding");
-      const dctRes = decodeJpegDct(sourceBytes, { signal });
+      const dctRes = decodeJpegDct(sourceBytes, {
+        signal,
+        maxDurationMs: options.maxDurationMs,
+      });
       if (!dctRes.ok) return dctRes;
-      const dct = dctRes.value;
+      let dct: DecodedJpegDct | undefined = dctRes.value;
 
-      // Fast Direct JPEG Path: zero re-quantization loss when all §5.2 preconditions hold!
-      const directEligible =
-        options.format === "jpeg" &&
-        isDirectJpegPathEligible(dct, {
-          applyExifOrientation: options.transform?.applyExifOrientation,
-          hasTransform: hasCropOrResize,
-          jpegQuality: options.jpegQuality,
-          jpegSubsampling: options.jpegSubsampling,
-        });
-
-      if (directEligible) {
-        const planRes = planMetadataExport(dct.metadataFields, {
-          ...metadataPlanInput,
-          targetFormat: "jpeg",
-          outputWidth: dct.width,
-          outputHeight: dct.height,
-        });
-        if (!planRes.ok) return planRes;
-        const planned = planRes.value;
-
-        const embedRes = embedEnvelopeInJpeg(
-          sourceBytes,
-          envelope,
-          {
-            placementKey: options.placementKey,
+      try {
+        // Fast Direct JPEG Path: zero re-quantization loss when all §5.2 preconditions hold!
+        const directEligible =
+          options.format === "jpeg" &&
+          isDirectJpegPathEligible(dct, {
             applyExifOrientation: options.transform?.applyExifOrientation,
-            dpi: planned.dpi,
-            exifApp1Bytes: planned.exifApp1Bytes,
-          },
-          { signal },
-          stegoProgress,
-        );
-        if (!embedRes.ok) return embedRes;
+            hasTransform: hasCropOrResize,
+            jpegQuality: options.jpegQuality,
+            jpegSubsampling: options.jpegSubsampling,
+          });
 
-        return ok({
-          format: "jpeg",
-          outputBytes: embedRes.value.outputJpeg,
-          width: embedRes.value.width,
-          height: embedRes.value.height,
-          maxCapacityBytes: embedRes.value.capacityMaxBytes,
-          embeddedBytes: embedRes.value.capacityUsedBytes,
-          utilizationPercent: embedRes.value.utilizationPercent,
-          qualityMetric: {
-            kind: "modified-dct-coeffs",
-            value: embedRes.value.modifiedCoeffs,
-          },
-          metadataDiff: planned.diff,
-          metadataWarnings: planned.warnings,
-          roundTripVerified: true,
+        if (directEligible) {
+          const planRes = planMetadataExport(dct.metadataFields, {
+            ...metadataPlanInput,
+            targetFormat: "jpeg",
+            outputWidth: dct.width,
+            outputHeight: dct.height,
+            preservedOrientation:
+              options.transform?.applyExifOrientation === false ? dct.exifOrientation : 1,
+          });
+          if (!planRes.ok) return planRes;
+          const planned = planRes.value;
+
+          const embedRes = embedEnvelopeInOwnedJpegDct(
+            dct,
+            envelope,
+            {
+              placementKey: options.placementKey,
+              applyExifOrientation: options.transform?.applyExifOrientation,
+              dpi: planned.exifApp1Bytes ? undefined : planned.dpi,
+              exifApp1Bytes: planned.exifApp1Bytes,
+            },
+            { signal, maxDurationMs: options.maxDurationMs },
+            stegoProgress,
+          );
+          if (embedRes.ok) {
+            dct = undefined;
+          }
+          if (!embedRes.ok) return embedRes;
+
+          return ok({
+            format: "jpeg",
+            outputBytes: embedRes.value.outputJpeg,
+            width: embedRes.value.width,
+            height: embedRes.value.height,
+            maxCapacityBytes: embedRes.value.capacityMaxBytes,
+            embeddedBytes: embedRes.value.capacityUsedBytes,
+            utilizationPercent: embedRes.value.utilizationPercent,
+            qualityMetric: {
+              kind: "modified-dct-coeffs",
+              value: embedRes.value.modifiedCoeffs,
+            },
+            metadataDiff: planned.diff,
+            metadataWarnings: planned.warnings,
+            roundTripVerified: true,
+          });
+        }
+
+        // General / Cross-Format / Transform Path starting from decoded JPEG DCT grid.
+        const rgbaRes = dctToRgba8(dct, {
+          signal,
+          maxDurationMs: options.maxDurationMs,
         });
+        if (!rgbaRes.ok) return rgbaRes;
+        srcWidth = rgbaRes.value.width;
+        srcHeight = rgbaRes.value.height;
+        decodedRgba = rgbaRes.value.rgba;
+        sourceFields = dct.metadataFields;
+        sourceExifOrientation = dct.exifOrientation;
+      } finally {
+        wipeDctBlocks(dct);
+        dct = undefined;
       }
-
-      // General / Cross-Format / Transform Path starting from decoded JPEG DCT grid.
-      const rgbaRes = dctToRgba8(dct, { signal });
-      if (!rgbaRes.ok) return rgbaRes;
-      srcWidth = rgbaRes.value.width;
-      srcHeight = rgbaRes.value.height;
-      decodedRgba = rgbaRes.value.rgba;
-      sourceFields = dct.metadataFields;
-      sourceExifOrientation = dct.exifOrientation;
     } else if (sourceFormat === "png") {
       onProgress?.(0.05, "decoding");
-      const metaRes = extractPngMetadataFields(sourceBytes);
-      if (!metaRes.ok) return metaRes;
-
-      const decodeRes = decodePngToRgba8(sourceBytes, { signal });
+      const decodeRes = decodePngToRgba8(sourceBytes, {
+        signal,
+        maxDurationMs: options.maxDurationMs,
+      });
       if (!decodeRes.ok) return decodeRes;
 
       srcWidth = decodeRes.value.width;
       srcHeight = decodeRes.value.height;
       decodedRgba = decodeRes.value.rgba;
-      sourceFields = metaRes.value.fields;
-      sourceExifOrientation = metaRes.value.exif?.orientation;
+
+      if (decodeRes.value.ancillaryChunkTypes.length === 0) {
+        sourceFields = [];
+        sourceExifOrientation = undefined;
+      } else {
+        const metaRes = extractPngMetadataFields(sourceBytes, {
+          signal,
+          skipCrc: true,
+          tolerantAncillary: true,
+        });
+        if (metaRes.ok) {
+          sourceFields = metaRes.value.fields;
+          sourceExifOrientation = metaRes.value.exif?.orientation;
+        } else if (metadataPlanInput.mode === "strip-all") {
+          sourceFields = decodeRes.value.ancillaryChunkTypes.map((chunkType) => ({
+            key: `PNG:${chunkType}`,
+            category: "descriptive",
+            sensitive: true,
+            value: "stripped ancillary PNG chunk",
+            container: "png-ancillary",
+          }));
+          sourceExifOrientation = undefined;
+        } else {
+          return metaRes;
+        }
+      }
     } else {
       // sourceFormat === "bmp"
       onProgress?.(0.05, "decoding");
@@ -434,13 +518,15 @@ function runUnifiedCarrierEmbed(
       targetFormat: options.format,
       outputWidth: outWidth,
       outputHeight: outHeight,
+      preservedOrientation:
+        options.transform?.applyExifOrientation === false ? sourceExifOrientation : 1,
     });
     if (!planRes.ok) return planRes;
     const planned = planRes.value;
 
     // Step 3: Dispatch to target format stego encoder (+ mandatory local round-trip verify).
     if (options.format === "png") {
-      const embedRes = embedEnvelopeInRgba8ToPng(
+      const embedRes = embedEnvelopeInOwnedRgba8ToPng(
         outWidth,
         outHeight,
         workingRgba,
@@ -454,9 +540,13 @@ function runUnifiedCarrierEmbed(
               ? planned.pngAncillaryChunks
               : undefined,
         },
-        { signal },
+        { signal, maxDurationMs: options.maxDurationMs },
         stegoProgress,
       );
+      if (embedRes.ok) {
+        if (workingRgba === decodedRgba) decodedRgba = undefined;
+        if (workingRgba === transformedRgba) transformedRgba = undefined;
+      }
       if (!embedRes.ok) return embedRes;
 
       return ok({
@@ -478,7 +568,7 @@ function runUnifiedCarrierEmbed(
     }
 
     if (options.format === "bmp") {
-      const embedRes = embedEnvelopeInRgba8ToBmp(
+      const embedRes = embedEnvelopeInOwnedRgba8ToBmp(
         outWidth,
         outHeight,
         workingRgba,
@@ -486,12 +576,16 @@ function runUnifiedCarrierEmbed(
         {
           lsbDepth,
           placementKey: options.placementKey,
-          pixelsPerMeterX: planned.pixelsPerMeter,
-          pixelsPerMeterY: planned.pixelsPerMeter,
+          pixelsPerMeterX: planned.pixelsPerMeterX ?? planned.pixelsPerMeter,
+          pixelsPerMeterY: planned.pixelsPerMeterY ?? planned.pixelsPerMeter,
         },
         { signal },
         stegoProgress,
       );
+      if (embedRes.ok) {
+        if (workingRgba === decodedRgba) decodedRgba = undefined;
+        if (workingRgba === transformedRgba) transformedRgba = undefined;
+      }
       if (!embedRes.ok) return embedRes;
 
       return ok({
@@ -522,10 +616,10 @@ function runUnifiedCarrierEmbed(
         placementKey: options.placementKey,
         jpegQuality: options.jpegQuality,
         jpegSubsampling: options.jpegSubsampling,
-        dpi: planned.dpi,
+        dpi: planned.exifApp1Bytes ? undefined : planned.dpi,
         exifApp1Bytes: planned.exifApp1Bytes,
       },
-      { signal },
+      { signal, maxDurationMs: options.maxDurationMs },
       stegoProgress,
     );
     if (!embedRes.ok) return embedRes;
@@ -560,23 +654,36 @@ export const pngCarrierAdapter: CarrierAdapter = Object.freeze({
 
   matchesMagic: matchesPngMagic,
 
-  inspect(bytes: Uint8Array, signal?: AbortSignal): Result<CarrierInspection> {
-    if (signal?.aborted) {
+  inspect(
+    bytes: Uint8Array,
+    signalOrOpts?: AbortSignal | CarrierCodecCallOptions,
+  ): Result<CarrierInspection> {
+    const callOpts = resolveCodecCallOpts(signalOrOpts);
+    if (callOpts.signal?.aborted) {
       return err("CANCELLED", "INSPECT_CANCELLED", "PNG carrier inspection cancelled.");
     }
     const check = checkInputBytes(bytes, "PNG");
     if (!check.ok) return check;
 
-    const metaRes = extractPngMetadataFields(bytes);
-    if (!metaRes.ok) return metaRes;
-
-    const inspRes = inspectPngCarrier(bytes, { signal });
+    const inspRes = inspectPngCarrier(bytes, callOpts);
     if (!inspRes.ok) return inspRes;
     const insp = inspRes.value;
 
+    let metadataSummary: readonly MetadataField[] = [];
+    let exifOrientation: number | undefined;
+    if (insp.ancillaryChunks.length > 0) {
+      const metaRes = extractPngMetadataFields(bytes, {
+        signal: callOpts.signal,
+        skipCrc: true,
+        tolerantAncillary: true,
+      });
+      if (!metaRes.ok) return metaRes;
+      metadataSummary = metaRes.value.fields;
+      exifOrientation = metaRes.value.exif?.orientation;
+    }
+
     const hasTransparency = insp.eligiblePixels < insp.width * insp.height;
     const hasAlpha = insp.colorType === 4 || insp.colorType === 6 || hasTransparency;
-    const exifOrientation = metaRes.value.exif?.orientation;
 
     return ok({
       format: "png",
@@ -595,25 +702,33 @@ export const pngCarrierAdapter: CarrierAdapter = Object.freeze({
         primary: insp.capacity1BitBytes,
         extended: insp.capacity2BitBytes,
       },
-      metadataSummary: metaRes.value.fields,
+      metadataSummary,
       ...(exifOrientation !== undefined ? { exifOrientation } : {}),
     });
   },
 
-  decodeToRgba8(bytes: Uint8Array, signal?: AbortSignal): Result<DecodedRgbaImage> {
-    if (signal?.aborted) {
+  decodeToRgba8(
+    bytes: Uint8Array,
+    signalOrOpts?: AbortSignal | CarrierCodecCallOptions,
+  ): Result<DecodedRgbaImage> {
+    const callOpts = resolveCodecCallOpts(signalOrOpts);
+    if (callOpts.signal?.aborted) {
       return err("CANCELLED", "DECODE_CANCELLED", "PNG decode cancelled.");
     }
     const check = checkInputBytes(bytes, "PNG");
     if (!check.ok) return check;
 
-    const decodeRes = decodePngToRgba8(bytes, { signal });
+    const decodeRes = decodePngToRgba8(bytes, callOpts);
     if (!decodeRes.ok) return decodeRes;
 
     const { width, height, rgba, info, ancillaryChunkTypes } = decodeRes.value;
     let exifOrientation: number | undefined;
     if (ancillaryChunkTypes.includes("eXIf")) {
-      const metaRes = extractPngMetadataFields(bytes);
+      const metaRes = extractPngMetadataFields(bytes, {
+        signal: callOpts.signal,
+        skipCrc: true,
+        tolerantAncillary: true,
+      });
       if (metaRes.ok) {
         exifOrientation = metaRes.value.exif?.orientation;
       }
@@ -653,7 +768,11 @@ export const pngCarrierAdapter: CarrierAdapter = Object.freeze({
 
   extract(
     carrierBytes: Uint8Array,
-    options?: { readonly placementKey?: string; readonly signal?: AbortSignal },
+    options?: {
+      readonly placementKey?: string;
+      readonly signal?: AbortSignal;
+      readonly maxDurationMs?: number;
+    },
     onProgress?: (fraction: number, stage: string) => void,
   ): Result<CarrierExtractResult> {
     if (options?.signal?.aborted) {
@@ -665,7 +784,7 @@ export const pngCarrierAdapter: CarrierAdapter = Object.freeze({
     const extractRes = extractEnvelopeFromPng(
       carrierBytes,
       options?.placementKey !== undefined ? { placementKey: options.placementKey } : undefined,
-      { signal: options?.signal },
+      { signal: options?.signal, maxDurationMs: options?.maxDurationMs },
       adaptStegoProgress(onProgress),
     );
     if (!extractRes.ok) return extractRes;
@@ -687,14 +806,18 @@ export const bmpCarrierAdapter: CarrierAdapter = Object.freeze({
 
   matchesMagic: matchesBmpMagic,
 
-  inspect(bytes: Uint8Array, signal?: AbortSignal): Result<CarrierInspection> {
-    if (signal?.aborted) {
+  inspect(
+    bytes: Uint8Array,
+    signalOrOpts?: AbortSignal | CarrierCodecCallOptions,
+  ): Result<CarrierInspection> {
+    const callOpts = resolveCodecCallOpts(signalOrOpts);
+    if (callOpts.signal?.aborted) {
       return err("CANCELLED", "INSPECT_CANCELLED", "BMP carrier inspection cancelled.");
     }
     const check = checkInputBytes(bytes, "BMP");
     if (!check.ok) return check;
 
-    const inspRes = inspectBmpCarrier(bytes, { signal });
+    const inspRes = inspectBmpCarrier(bytes, { signal: callOpts.signal });
     if (!inspRes.ok) return inspRes;
     const insp = inspRes.value;
 
@@ -714,14 +837,18 @@ export const bmpCarrierAdapter: CarrierAdapter = Object.freeze({
     });
   },
 
-  decodeToRgba8(bytes: Uint8Array, signal?: AbortSignal): Result<DecodedRgbaImage> {
-    if (signal?.aborted) {
+  decodeToRgba8(
+    bytes: Uint8Array,
+    signalOrOpts?: AbortSignal | CarrierCodecCallOptions,
+  ): Result<DecodedRgbaImage> {
+    const callOpts = resolveCodecCallOpts(signalOrOpts);
+    if (callOpts.signal?.aborted) {
       return err("CANCELLED", "DECODE_CANCELLED", "BMP decode cancelled.");
     }
     const check = checkInputBytes(bytes, "BMP");
     if (!check.ok) return check;
 
-    const decodeRes = decodeBmpToRgba8(bytes, { signal });
+    const decodeRes = decodeBmpToRgba8(bytes, { signal: callOpts.signal });
     if (!decodeRes.ok) return decodeRes;
 
     return ok({
@@ -752,7 +879,11 @@ export const bmpCarrierAdapter: CarrierAdapter = Object.freeze({
 
   extract(
     carrierBytes: Uint8Array,
-    options?: { readonly placementKey?: string; readonly signal?: AbortSignal },
+    options?: {
+      readonly placementKey?: string;
+      readonly signal?: AbortSignal;
+      readonly maxDurationMs?: number;
+    },
     onProgress?: (fraction: number, stage: string) => void,
   ): Result<CarrierExtractResult> {
     if (options?.signal?.aborted) {
@@ -786,14 +917,18 @@ export const jpegCarrierAdapter: CarrierAdapter = Object.freeze({
 
   matchesMagic: matchesJpegMagic,
 
-  inspect(bytes: Uint8Array, signal?: AbortSignal): Result<CarrierInspection> {
-    if (signal?.aborted) {
+  inspect(
+    bytes: Uint8Array,
+    signalOrOpts?: AbortSignal | CarrierCodecCallOptions,
+  ): Result<CarrierInspection> {
+    const callOpts = resolveCodecCallOpts(signalOrOpts);
+    if (callOpts.signal?.aborted) {
       return err("CANCELLED", "INSPECT_CANCELLED", "JPEG carrier inspection cancelled.");
     }
     const check = checkInputBytes(bytes, "JPEG");
     if (!check.ok) return check;
 
-    const inspRes = inspectJpegCarrier(bytes, { signal });
+    const inspRes = inspectJpegCarrier(bytes, callOpts);
     if (!inspRes.ok) return inspRes;
     const insp = inspRes.value;
 
@@ -813,14 +948,18 @@ export const jpegCarrierAdapter: CarrierAdapter = Object.freeze({
     });
   },
 
-  decodeToRgba8(bytes: Uint8Array, signal?: AbortSignal): Result<DecodedRgbaImage> {
-    if (signal?.aborted) {
+  decodeToRgba8(
+    bytes: Uint8Array,
+    signalOrOpts?: AbortSignal | CarrierCodecCallOptions,
+  ): Result<DecodedRgbaImage> {
+    const callOpts = resolveCodecCallOpts(signalOrOpts);
+    if (callOpts.signal?.aborted) {
       return err("CANCELLED", "DECODE_CANCELLED", "JPEG decode cancelled.");
     }
     const check = checkInputBytes(bytes, "JPEG");
     if (!check.ok) return check;
 
-    const decodeRes = decodeJpegToRgba8(bytes, { signal });
+    const decodeRes = decodeJpegToRgba8(bytes, callOpts);
     if (!decodeRes.ok) return decodeRes;
 
     return ok({
@@ -854,7 +993,11 @@ export const jpegCarrierAdapter: CarrierAdapter = Object.freeze({
 
   extract(
     carrierBytes: Uint8Array,
-    options?: { readonly placementKey?: string; readonly signal?: AbortSignal },
+    options?: {
+      readonly placementKey?: string;
+      readonly signal?: AbortSignal;
+      readonly maxDurationMs?: number;
+    },
     onProgress?: (fraction: number, stage: string) => void,
   ): Result<CarrierExtractResult> {
     if (options?.signal?.aborted) {
@@ -866,7 +1009,7 @@ export const jpegCarrierAdapter: CarrierAdapter = Object.freeze({
     const extractRes = extractEnvelopeFromJpeg(
       carrierBytes,
       options?.placementKey !== undefined ? { placementKey: options.placementKey } : undefined,
-      { signal: options?.signal },
+      { signal: options?.signal, maxDurationMs: options?.maxDurationMs },
       adaptStegoProgress(onProgress),
     );
     if (!extractRes.ok) return extractRes;
@@ -909,9 +1052,10 @@ export function getCarrierAdapter(format: QualifiedCarrierFormat): CarrierAdapte
  */
 export function inspectCarrier(
   bytes: Uint8Array,
-  signal?: AbortSignal,
+  signalOrOpts?: AbortSignal | CarrierCodecCallOptions,
 ): Result<CarrierInspection> {
-  if (signal?.aborted) {
+  const callOpts = resolveCodecCallOpts(signalOrOpts);
+  if (callOpts.signal?.aborted) {
     return err("CANCELLED", "INSPECT_CANCELLED", "Carrier inspection cancelled.");
   }
   const check = checkInputBytes(bytes, "Carrier");
@@ -925,7 +1069,7 @@ export function inspectCarrier(
       "Unsupported carrier format. Supported formats are PNG, BMP, and JPEG.",
     );
   }
-  return getCarrierAdapter(format).inspect(bytes, signal);
+  return getCarrierAdapter(format).inspect(bytes, signalOrOpts);
 }
 
 /**
@@ -934,9 +1078,10 @@ export function inspectCarrier(
  */
 export function decodeCarrierToRgba8(
   bytes: Uint8Array,
-  signal?: AbortSignal,
+  signalOrOpts?: AbortSignal | CarrierCodecCallOptions,
 ): Result<DecodedRgbaImage> {
-  if (signal?.aborted) {
+  const callOpts = resolveCodecCallOpts(signalOrOpts);
+  if (callOpts.signal?.aborted) {
     return err("CANCELLED", "DECODE_CANCELLED", "Carrier decode cancelled.");
   }
   const check = checkInputBytes(bytes, "Carrier");
@@ -950,7 +1095,7 @@ export function decodeCarrierToRgba8(
       "Unsupported carrier format. Supported formats are PNG, BMP, and JPEG.",
     );
   }
-  return getCarrierAdapter(format).decodeToRgba8(bytes, signal);
+  return getCarrierAdapter(format).decodeToRgba8(bytes, signalOrOpts);
 }
 
 /**
@@ -976,7 +1121,11 @@ export function embedEnvelopeInCarrier(
  */
 export function extractEnvelopeFromCarrier(
   carrierBytes: Uint8Array,
-  options?: { readonly placementKey?: string; readonly signal?: AbortSignal },
+  options?: {
+    readonly placementKey?: string;
+    readonly signal?: AbortSignal;
+    readonly maxDurationMs?: number;
+  },
   onProgress?: (fraction: number, stage: string) => void,
 ): Result<CarrierExtractResult> {
   if (options?.signal?.aborted) {

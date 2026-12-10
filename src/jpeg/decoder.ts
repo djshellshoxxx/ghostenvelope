@@ -47,6 +47,9 @@ import {
   type HuffmanDecodeTable,
 } from "./tables.js";
 
+export const DEFAULT_JPEG_CODEC_DURATION_MS = 15_000;
+export const MAX_JPEG_CODEC_DURATION_MS = 60_000;
+
 export interface JpegLimits {
   readonly maxFileBytes: number;
   readonly maxWidth: number;
@@ -61,6 +64,7 @@ export interface JpegLimits {
 
 export interface JpegDecodeOptions {
   readonly limits?: Partial<JpegLimits>;
+  readonly maxDurationMs?: number;
   readonly signal?: AbortSignal;
 }
 
@@ -144,11 +148,39 @@ const XMP_PREFIX = [
   0x68, 0x74, 0x74, 0x70, 0x3a, 0x2f, 0x2f, 0x6e, 0x73, 0x2e, 0x61, 0x64, 0x6f, 0x62, 0x65, 0x2e,
   0x63, 0x6f, 0x6d, 0x2f, 0x78, 0x61, 0x70, 0x2f, 0x31, 0x2e, 0x30, 0x2f, 0x00,
 ] as const; // "http://ns.adobe.com/xap/1.0/\0"
+const EXTENDED_XMP_PREFIX = [
+  0x68, 0x74, 0x74, 0x70, 0x3a, 0x2f, 0x2f, 0x6e, 0x73, 0x2e, 0x61, 0x64, 0x6f, 0x62, 0x65, 0x2e,
+  0x63, 0x6f, 0x6d, 0x2f, 0x78, 0x6d, 0x70, 0x2f, 0x65, 0x78, 0x74, 0x65, 0x6e, 0x73, 0x69, 0x6f,
+  0x6e, 0x2f, 0x00,
+] as const; // "http://ns.adobe.com/xmp/extension/\0"
+const ICC_PROFILE_PREFIX = [
+  0x49, 0x43, 0x43, 0x5f, 0x50, 0x52, 0x4f, 0x46, 0x49, 0x4c, 0x45, 0x00,
+] as const; // "ICC_PROFILE\0"
+const MPF_PREFIX = [0x4d, 0x50, 0x46, 0x00] as const; // "MPF\0"
 const PHOTOSHOP_PREFIX = [
   0x50, 0x68, 0x6f, 0x74, 0x6f, 0x73, 0x68, 0x6f, 0x70, 0x20, 0x33, 0x2e, 0x30, 0x00,
 ] as const; // "Photoshop 3.0\0"
 
 const ABORT_CHECK_BLOCK_MASK = 0xff; // Check AbortSignal every 256 blocks/MCUs.
+
+function resolveJpegDurationMs(maxDurationMs?: number): Result<number> {
+  if (maxDurationMs === undefined) {
+    return ok(DEFAULT_JPEG_CODEC_DURATION_MS);
+  }
+  if (
+    typeof maxDurationMs !== "number" ||
+    !Number.isSafeInteger(maxDurationMs) ||
+    maxDurationMs < 1 ||
+    maxDurationMs > MAX_JPEG_CODEC_DURATION_MS
+  ) {
+    return err(
+      "RESOURCE_LIMIT",
+      "INVALID_LIMITS",
+      "JPEG maxDurationMs must be a positive integer within bounds.",
+    );
+  }
+  return ok(maxDurationMs);
+}
 
 function readU16BE(bytes: Uint8Array, offset: number): number {
   return ((bytes[offset]! << 8) | bytes[offset + 1]!) >>> 0;
@@ -232,6 +264,7 @@ export function resolveJpegLimits(partial?: Partial<JpegLimits>): Result<JpegLim
 const BR_ERR_LIMIT = -1;
 const BR_ERR_TRUNCATED = -2;
 const BR_ERR_HUFFMAN = -3;
+const BR_ERR_STUFFING = -4;
 
 /**
  * Bounded JPEG entropy-coded bitstream reader with exact 0xFF00 unescaping,
@@ -249,6 +282,7 @@ class JpegBitReader {
   /** 0 = no marker seen yet, -1 = hit EOF without marker, 0x01..0xFF = marker byte after 0xFF. */
   pendingMarker = 0;
   limitExceeded = false;
+  badStuffing = false;
 
   constructor(bytes: Uint8Array, startPos: number, maxScanBytes: number) {
     this.bytes = bytes;
@@ -283,7 +317,8 @@ class JpegBitReader {
       this.scanBytesRead++;
 
       if (b === 0xff) {
-        // Skip optional fill 0xFF bytes per ITU-T T.81 B.1.1.2.
+        // Skip optional fill 0xFF bytes per ITU-T T.81 B.1.1.2 (valid only before a marker, not before 0x00).
+        let ffCount = 1;
         let next = 0xff;
         while (this.pos < len) {
           if (this.scanBytesRead >= this.maxScanBytes) {
@@ -294,6 +329,7 @@ class JpegBitReader {
           next = bytes[this.pos++]!;
           this.scanBytesRead++;
           if (next !== 0xff) break;
+          ffCount++;
         }
 
         if (this.limitExceeded) {
@@ -313,6 +349,14 @@ class JpegBitReader {
         }
 
         if (next === 0x00) {
+          if (ffCount > 1) {
+            this.badStuffing = true;
+            this.pendingMarker = -1;
+            this.bitBuf = (this.bitBuf << 8) >>> 0;
+            this.bitCount += 8;
+            this.eofBits += 8;
+            continue;
+          }
           // Byte-stuffed literal 0xFF data byte.
           this.bitBuf = ((this.bitBuf << 8) | 0xff) >>> 0;
           this.bitCount += 8;
@@ -333,6 +377,7 @@ class JpegBitReader {
   readBits(n: number): number {
     if (n === 0) return 0;
     this.fillBits(n);
+    if (this.badStuffing) return BR_ERR_STUFFING;
     if (this.limitExceeded) return BR_ERR_LIMIT;
     if (n > this.bitCount - this.eofBits) {
       return BR_ERR_TRUNCATED;
@@ -345,6 +390,7 @@ class JpegBitReader {
 
   decodeHuffman(table: HuffmanDecodeTable): number {
     this.fillBits(8);
+    if (this.badStuffing) return BR_ERR_STUFFING;
     if (this.limitExceeded) return BR_ERR_LIMIT;
     const peek8 = (this.bitBuf >>> (this.bitCount - 8)) & 0xff;
     const fast = table.fastLookup[peek8]!;
@@ -358,6 +404,7 @@ class JpegBitReader {
     }
 
     this.fillBits(16);
+    if (this.badStuffing) return BR_ERR_STUFFING;
     if (this.limitExceeded) return BR_ERR_LIMIT;
     const peek16 = (this.bitBuf >>> (this.bitCount - 16)) & 0xffff;
     const realAvail = this.bitCount - this.eofBits;
@@ -457,6 +504,14 @@ class JpegBitReader {
    * Finalize scan: ensure <= 7 trailing pad bits remain and return any prefetched marker.
    */
   finishScan(): Result<number> {
+    if (this.badStuffing) {
+      return err(
+        "MALFORMED_CARRIER",
+        "BAD_BYTE_STUFFING",
+        "Invalid multi-0xFF byte stuffing in JPEG entropy scan.",
+        this.pos,
+      );
+    }
     if (this.limitExceeded) {
       return err(
         "RESOURCE_LIMIT",
@@ -484,6 +539,14 @@ class JpegBitReader {
 }
 
 function bitReaderError<T = never>(code: number, pos: number): Result<T> {
+  if (code === BR_ERR_STUFFING) {
+    return err(
+      "MALFORMED_CARRIER",
+      "BAD_BYTE_STUFFING",
+      "Invalid multi-0xFF byte stuffing in JPEG entropy scan.",
+      pos,
+    );
+  }
   if (code === BR_ERR_LIMIT) {
     return err(
       "RESOURCE_LIMIT",
@@ -647,6 +710,7 @@ function decodeSequentialScan(
   restartInterval: number,
   isBaseline: boolean,
   signal?: AbortSignal,
+  deadlineMs = Number.POSITIVE_INFINITY,
 ): Result<number> {
   const ns = scanComps.length;
   const prevDc = new Int32Array(ns);
@@ -658,8 +722,13 @@ function decodeSequentialScan(
     const comp = binding.comp;
     const totalBlocks = comp.blocksW * comp.blocksH;
     for (let b = 0; b < totalBlocks; b++) {
-      if ((b & ABORT_CHECK_BLOCK_MASK) === 0 && signal?.aborted) {
-        return err("CANCELLED", "DECODE_CANCELLED", "JPEG decoding cancelled.");
+      if ((b & ABORT_CHECK_BLOCK_MASK) === 0) {
+        if (signal?.aborted) {
+          return err("CANCELLED", "DECODE_CANCELLED", "JPEG decoding cancelled.");
+        }
+        if (performance.now() >= deadlineMs) {
+          return err("RESOURCE_LIMIT", "DECODE_TIMEOUT", "JPEG decoding time limit exceeded.");
+        }
       }
       if (restartInterval > 0 && mcuIndex > 0 && mcuIndex % restartInterval === 0) {
         const rstRes = reader.consumeRestartMarker(expectedRst++);
@@ -673,8 +742,13 @@ function decodeSequentialScan(
   } else {
     for (let mcuRow = 0; mcuRow < mcuRows; mcuRow++) {
       for (let mcuCol = 0; mcuCol < mcuCols; mcuCol++) {
-        if ((mcuIndex & ABORT_CHECK_BLOCK_MASK) === 0 && signal?.aborted) {
-          return err("CANCELLED", "DECODE_CANCELLED", "JPEG decoding cancelled.");
+        if ((mcuIndex & ABORT_CHECK_BLOCK_MASK) === 0) {
+          if (signal?.aborted) {
+            return err("CANCELLED", "DECODE_CANCELLED", "JPEG decoding cancelled.");
+          }
+          if (performance.now() >= deadlineMs) {
+            return err("RESOURCE_LIMIT", "DECODE_TIMEOUT", "JPEG decoding time limit exceeded.");
+          }
         }
         if (restartInterval > 0 && mcuIndex > 0 && mcuIndex % restartInterval === 0) {
           const rstRes = reader.consumeRestartMarker(expectedRst++);
@@ -721,6 +795,7 @@ function decodeProgressiveDcScan(
   ah: number,
   al: number,
   signal?: AbortSignal,
+  deadlineMs = Number.POSITIVE_INFINITY,
 ): Result<number> {
   const ns = scanComps.length;
   const prevDc = new Int32Array(ns);
@@ -781,8 +856,13 @@ function decodeProgressiveDcScan(
     const binding = scanComps[0]!;
     const totalBlocks = binding.comp.blocksW * binding.comp.blocksH;
     for (let b = 0; b < totalBlocks; b++) {
-      if ((b & ABORT_CHECK_BLOCK_MASK) === 0 && signal?.aborted) {
-        return err("CANCELLED", "DECODE_CANCELLED", "JPEG decoding cancelled.");
+      if ((b & ABORT_CHECK_BLOCK_MASK) === 0) {
+        if (signal?.aborted) {
+          return err("CANCELLED", "DECODE_CANCELLED", "JPEG decoding cancelled.");
+        }
+        if (performance.now() >= deadlineMs) {
+          return err("RESOURCE_LIMIT", "DECODE_TIMEOUT", "JPEG decoding time limit exceeded.");
+        }
       }
       if (restartInterval > 0 && mcuIndex > 0 && mcuIndex % restartInterval === 0) {
         const rstRes = reader.consumeRestartMarker(expectedRst++);
@@ -796,8 +876,13 @@ function decodeProgressiveDcScan(
   } else {
     for (let mcuRow = 0; mcuRow < mcuRows; mcuRow++) {
       for (let mcuCol = 0; mcuCol < mcuCols; mcuCol++) {
-        if ((mcuIndex & ABORT_CHECK_BLOCK_MASK) === 0 && signal?.aborted) {
-          return err("CANCELLED", "DECODE_CANCELLED", "JPEG decoding cancelled.");
+        if ((mcuIndex & ABORT_CHECK_BLOCK_MASK) === 0) {
+          if (signal?.aborted) {
+            return err("CANCELLED", "DECODE_CANCELLED", "JPEG decoding cancelled.");
+          }
+          if (performance.now() >= deadlineMs) {
+            return err("RESOURCE_LIMIT", "DECODE_TIMEOUT", "JPEG decoding time limit exceeded.");
+          }
         }
         if (restartInterval > 0 && mcuIndex > 0 && mcuIndex % restartInterval === 0) {
           const rstRes = reader.consumeRestartMarker(expectedRst++);
@@ -834,6 +919,7 @@ function decodeProgressiveAcFirstScan(
   se: number,
   al: number,
   signal?: AbortSignal,
+  deadlineMs = Number.POSITIVE_INFINITY,
 ): Result<number> {
   const comp = binding.comp;
   const blocks = comp.blocks;
@@ -843,8 +929,13 @@ function decodeProgressiveAcFirstScan(
   let expectedRst = 0;
 
   for (let b = 0; b < totalBlocks; b++) {
-    if ((b & ABORT_CHECK_BLOCK_MASK) === 0 && signal?.aborted) {
-      return err("CANCELLED", "DECODE_CANCELLED", "JPEG decoding cancelled.");
+    if ((b & ABORT_CHECK_BLOCK_MASK) === 0) {
+      if (signal?.aborted) {
+        return err("CANCELLED", "DECODE_CANCELLED", "JPEG decoding cancelled.");
+      }
+      if (performance.now() >= deadlineMs) {
+        return err("RESOURCE_LIMIT", "DECODE_TIMEOUT", "JPEG decoding time limit exceeded.");
+      }
     }
     if (restartInterval > 0 && b > 0 && b % restartInterval === 0) {
       if (eobRun > 0) {
@@ -950,6 +1041,7 @@ function decodeProgressiveAcRefineScan(
   se: number,
   al: number,
   signal?: AbortSignal,
+  deadlineMs = Number.POSITIVE_INFINITY,
 ): Result<number> {
   const comp = binding.comp;
   const blocks = comp.blocks;
@@ -961,8 +1053,13 @@ function decodeProgressiveAcRefineScan(
   let expectedRst = 0;
 
   for (let b = 0; b < totalBlocks; b++) {
-    if ((b & ABORT_CHECK_BLOCK_MASK) === 0 && signal?.aborted) {
-      return err("CANCELLED", "DECODE_CANCELLED", "JPEG decoding cancelled.");
+    if ((b & ABORT_CHECK_BLOCK_MASK) === 0) {
+      if (signal?.aborted) {
+        return err("CANCELLED", "DECODE_CANCELLED", "JPEG decoding cancelled.");
+      }
+      if (performance.now() >= deadlineMs) {
+        return err("RESOURCE_LIMIT", "DECODE_TIMEOUT", "JPEG decoding time limit exceeded.");
+      }
     }
     if (restartInterval > 0 && b > 0 && b % restartInterval === 0) {
       if (eobRun > 0) {
@@ -1160,6 +1257,10 @@ export function decodeJpegDct(
     return err("CANCELLED", "DECODE_CANCELLED", "JPEG decoding cancelled.");
   }
 
+  const durRes = resolveJpegDurationMs(options?.maxDurationMs);
+  if (!durRes.ok) return durRes;
+  const deadlineMs = performance.now() + durRes.value;
+
   const limitsRes = resolveJpegLimits(options?.limits);
   if (!limitsRes.ok) return limitsRes;
   const limits = limitsRes.value;
@@ -1204,6 +1305,9 @@ export function decodeJpegDct(
   let seenSof = false;
   let seenSos = false;
   let seenEoi = false;
+  const seenSequentialComponents = new Set<number>();
+  const seenProgressiveScans = new Set<string>();
+  const progressiveFirstCoverage = new Set<string>();
   let frameType: JpegFrameType = "SOF0";
   let width = 0;
   let height = 0;
@@ -1231,6 +1335,9 @@ export function decodeJpegDct(
   while (pos < bytes.length || prefetchedMarker !== 0) {
     if (options?.signal?.aborted) {
       return err("CANCELLED", "DECODE_CANCELLED", "JPEG decoding cancelled.");
+    }
+    if (performance.now() >= deadlineMs) {
+      return err("RESOURCE_LIMIT", "DECODE_TIMEOUT", "JPEG decoding time limit exceeded.");
     }
 
     let marker: number;
@@ -1270,6 +1377,15 @@ export function decodeJpegDct(
     // Standalone markers (no 2-byte length)
     if (marker === 0xd9) {
       seenEoi = true;
+      if (pos < bytes.length) {
+        pushMetaField({
+          key: "JPEG:TrailingAfterEOI",
+          category: "identifier-sensitive",
+          sensitive: true,
+          value: `Trailing bytes after EOI marker (${bytes.length - pos} bytes)`,
+          container: "exif",
+        });
+      }
       break;
     }
     if (marker === 0xd8) {
@@ -1621,11 +1737,73 @@ export function decodeJpegDct(
           value: `Embedded XMP APP1 packet (${segEnd - segStart} bytes)`,
           container: "exif",
         });
+      } else if (hasPrefix(bytes, segStart, segEnd, EXTENDED_XMP_PREFIX)) {
+        pushMetaField({
+          key: "EXIF:ExtendedXMP",
+          category: "identifier-sensitive",
+          sensitive: true,
+          value: `Extended XMP APP1 packet (${segEnd - segStart} bytes)`,
+          container: "exif",
+        });
       }
       continue;
     }
 
-    // APP13: Photoshop IPTC
+    // APP2: ICC Profile / Multi-Picture Format (MPF) / other APP2
+    if (marker === 0xe2) {
+      if (hasPrefix(bytes, segStart, segEnd, ICC_PROFILE_PREFIX)) {
+        pushMetaField({
+          key: "JPEG:ICCProfile",
+          category: "color",
+          sensitive: false,
+          value: `Embedded APP2 ICC color profile (${segEnd - segStart} bytes)`,
+          container: "exif",
+        });
+      } else if (hasPrefix(bytes, segStart, segEnd, MPF_PREFIX)) {
+        pushMetaField({
+          key: "JPEG:MPF",
+          category: "identifier-sensitive",
+          sensitive: true,
+          value: `Embedded APP2 Multi-Picture Format (MPF) segment (${segEnd - segStart} bytes)`,
+          container: "exif",
+        });
+      } else {
+        pushMetaField({
+          key: "JPEG:APP2",
+          category: "identifier-sensitive",
+          sensitive: true,
+          value: `Embedded APP2 extension segment (${segEnd - segStart} bytes)`,
+          container: "exif",
+        });
+      }
+      continue;
+    }
+
+    // APP11: JPEG XT / JUMBF / C2PA box
+    if (marker === 0xeb) {
+      pushMetaField({
+        key: "JPEG:APP11:JUMBF",
+        category: "identifier-sensitive",
+        sensitive: true,
+        value: `APP11 JUMBF/C2PA segment (${segEnd - segStart} bytes)`,
+        container: "exif",
+      });
+      continue;
+    }
+
+    // APP12: Picture Info / Ducky
+    if (marker === 0xec) {
+      pushMetaField({
+        key: "JPEG:APP12",
+        category: "identifier-sensitive",
+        sensitive: true,
+        value: `Embedded APP12 metadata segment (${segEnd - segStart} bytes)`,
+        container: "exif",
+      });
+      continue;
+    }
+
+    // APP13: Photoshop IPTC or non-Photoshop APP13
     if (marker === 0xed) {
       if (hasPrefix(bytes, segStart, segEnd, PHOTOSHOP_PREFIX)) {
         pushMetaField({
@@ -1633,6 +1811,14 @@ export function decodeJpegDct(
           category: "identifier-sensitive",
           sensitive: true,
           value: `Embedded APP13 IPTC block (${segEnd - segStart} bytes)`,
+          container: "exif",
+        });
+      } else {
+        pushMetaField({
+          key: "JPEG:APP13",
+          category: "identifier-sensitive",
+          sensitive: true,
+          value: `Embedded APP13 metadata segment (${segEnd - segStart} bytes)`,
           container: "exif",
         });
       }
@@ -1792,6 +1978,14 @@ export function decodeJpegDct(
           );
         }
         for (const sc of scanComps) {
+          if (seenSequentialComponents.has(sc.compIndex)) {
+            return err(
+              "MALFORMED_CARRIER",
+              "DUPLICATE_SEQUENTIAL_SCAN",
+              "Sequential JPEG component cannot be scanned more than once.",
+              segStart,
+            );
+          }
           if (sc.dcTable === undefined || sc.acTable === undefined) {
             return err(
               "MALFORMED_CARRIER",
@@ -1801,6 +1995,9 @@ export function decodeJpegDct(
             );
           }
         }
+        for (const sc of scanComps) {
+          seenSequentialComponents.add(sc.compIndex);
+        }
         scanRes = decodeSequentialScan(
           reader,
           scanComps,
@@ -1809,6 +2006,7 @@ export function decodeJpegDct(
           restartInterval,
           frameType === "SOF0",
           options?.signal,
+          deadlineMs,
         );
       } else {
         // SOF2 Progressive scan validation (ITU-T T.81 Table B.3 & Annex G)
@@ -1819,6 +2017,38 @@ export function decodeJpegDct(
             "Progressive JPEG SOS spectral or successive-approximation parameters are invalid.",
             segEnd - 3,
           );
+        }
+        for (const sc of scanComps) {
+          const scanSig = `${sc.compIndex}:${ss}:${se}:${ah}:${al}`;
+          if (seenProgressiveScans.has(scanSig)) {
+            return err(
+              "MALFORMED_CARRIER",
+              "DUPLICATE_PROGRESSIVE_SCAN",
+              "Duplicate progressive JPEG scan detected.",
+              segStart,
+            );
+          }
+          if (ah === 0) {
+            for (let k = ss; k <= se; k++) {
+              const covKey = `${sc.compIndex}:${k}`;
+              if (progressiveFirstCoverage.has(covKey)) {
+                return err(
+                  "MALFORMED_CARRIER",
+                  "OVERLAPPING_PROGRESSIVE_SCAN",
+                  "Overlapping progressive JPEG initial scan spectral band detected.",
+                  segStart,
+                );
+              }
+            }
+          }
+        }
+        for (const sc of scanComps) {
+          seenProgressiveScans.add(`${sc.compIndex}:${ss}:${se}:${ah}:${al}`);
+          if (ah === 0) {
+            for (let k = ss; k <= se; k++) {
+              progressiveFirstCoverage.add(`${sc.compIndex}:${k}`);
+            }
+          }
         }
         if (ss === 0) {
           if (se !== 0) {
@@ -1850,6 +2080,7 @@ export function decodeJpegDct(
             ah,
             al,
             options?.signal,
+            deadlineMs,
           );
         } else {
           if (ns !== 1) {
@@ -1878,6 +2109,7 @@ export function decodeJpegDct(
               se,
               al,
               options?.signal,
+              deadlineMs,
             );
           } else {
             scanRes = decodeProgressiveAcRefineScan(
@@ -1888,6 +2120,7 @@ export function decodeJpegDct(
               se,
               al,
               options?.signal,
+              deadlineMs,
             );
           }
         }
@@ -2024,10 +2257,24 @@ export function decodeJpegDct(
  */
 export function dctToRgba8(
   dct: DecodedJpegDct,
-  options?: { readonly signal?: AbortSignal },
+  options?: { readonly signal?: AbortSignal; readonly maxDurationMs?: number },
 ): Result<DecodedJpegRgba8> {
-  if (options?.signal?.aborted) {
+  const durationRes = resolveJpegDurationMs(options?.maxDurationMs);
+  if (!durationRes.ok) return durationRes;
+  const deadlineMs = performance.now() + durationRes.value;
+  return dctToRgba8WithDeadline(dct, options?.signal, deadlineMs);
+}
+
+function dctToRgba8WithDeadline(
+  dct: DecodedJpegDct,
+  signal: AbortSignal | undefined,
+  deadlineMs: number,
+): Result<DecodedJpegRgba8> {
+  if (signal?.aborted) {
     return err("CANCELLED", "DECODE_CANCELLED", "JPEG IDCT reconstruction cancelled.");
+  }
+  if (performance.now() >= deadlineMs) {
+    return err("RESOURCE_LIMIT", "DECODE_TIMEOUT", "JPEG IDCT reconstruction time limit exceeded.");
   }
 
   const { width, height, components, quantTables, maxH, maxV, colorSpace } = dct;
@@ -2059,8 +2306,13 @@ export function dctToRgba8(
     const blocks = comp.blocks;
 
     for (let by = 0; by < comp.blocksH; by++) {
-      if ((by & 0x0f) === 0 && options?.signal?.aborted) {
-        return err("CANCELLED", "DECODE_CANCELLED", "JPEG IDCT reconstruction cancelled.");
+      if ((by & 0x0f) === 0) {
+        if (signal?.aborted) {
+          return err("CANCELLED", "DECODE_CANCELLED", "JPEG IDCT reconstruction cancelled.");
+        }
+        if (performance.now() >= deadlineMs) {
+          return err("RESOURCE_LIMIT", "DECODE_TIMEOUT", "JPEG IDCT reconstruction time limit exceeded.");
+        }
       }
       for (let bx = 0; bx < comp.blocksW; bx++) {
         const blockOffset = (by * comp.blocksW + bx) * 64;
@@ -2100,8 +2352,13 @@ export function dctToRgba8(
     const yPlane = planes[0]!;
     const yPlaneW = planeWidths[0]!;
     for (let y = 0; y < height; y++) {
-      if ((y & 0x3f) === 0 && options?.signal?.aborted) {
-        return err("CANCELLED", "DECODE_CANCELLED", "JPEG pixel reconstruction cancelled.");
+      if ((y & 0x3f) === 0) {
+        if (signal?.aborted) {
+          return err("CANCELLED", "DECODE_CANCELLED", "JPEG pixel reconstruction cancelled.");
+        }
+        if (performance.now() >= deadlineMs) {
+          return err("RESOURCE_LIMIT", "DECODE_TIMEOUT", "JPEG pixel reconstruction time limit exceeded.");
+        }
       }
       const srcRow = y * yPlaneW;
       const dstRow = y * width * 4;
@@ -2136,8 +2393,13 @@ export function dctToRgba8(
 
   if (colorSpace === "rgb") {
     for (let y = 0; y < height; y++) {
-      if ((y & 0x3f) === 0 && options?.signal?.aborted) {
-        return err("CANCELLED", "DECODE_CANCELLED", "JPEG pixel reconstruction cancelled.");
+      if ((y & 0x3f) === 0) {
+        if (signal?.aborted) {
+          return err("CANCELLED", "DECODE_CANCELLED", "JPEG pixel reconstruction cancelled.");
+        }
+        if (performance.now() >= deadlineMs) {
+          return err("RESOURCE_LIMIT", "DECODE_TIMEOUT", "JPEG pixel reconstruction time limit exceeded.");
+        }
       }
       const row0 = (y >>> shiftY0) * w0;
       const row1 = (y >>> shiftY1) * w1;
@@ -2156,8 +2418,13 @@ export function dctToRgba8(
 
   // Standard ITU-R BT.601 YCbCr -> RGB
   for (let y = 0; y < height; y++) {
-    if ((y & 0x3f) === 0 && options?.signal?.aborted) {
-      return err("CANCELLED", "DECODE_CANCELLED", "JPEG pixel reconstruction cancelled.");
+    if ((y & 0x3f) === 0) {
+      if (signal?.aborted) {
+        return err("CANCELLED", "DECODE_CANCELLED", "JPEG pixel reconstruction cancelled.");
+      }
+      if (performance.now() >= deadlineMs) {
+        return err("RESOURCE_LIMIT", "DECODE_TIMEOUT", "JPEG pixel reconstruction time limit exceeded.");
+      }
     }
     const row0 = (y >>> shiftY0) * w0;
     const row1 = (y >>> shiftY1) * w1;
@@ -2191,7 +2458,10 @@ export function decodeJpegToRgba8(
   input: Uint8Array,
   options?: JpegDecodeOptions,
 ): Result<DecodedJpegRgba8> {
+  const durationRes = resolveJpegDurationMs(options?.maxDurationMs);
+  if (!durationRes.ok) return durationRes;
+  const deadlineMs = performance.now() + durationRes.value;
   const dctRes = decodeJpegDct(input, options);
   if (!dctRes.ok) return dctRes;
-  return dctToRgba8(dctRes.value, { signal: options?.signal });
+  return dctToRgba8WithDeadline(dctRes.value, options?.signal, deadlineMs);
 }

@@ -2135,12 +2135,54 @@ describe("v2 deniable envelopes, two-phase policy RPC, I2P watchdog & unified ca
     expect(inspectRes.ok).toBe(false);
     if (!inspectRes.ok) expect(inspectRes.error.reason).toBe("WORKER_FAILED");
 
-    // 2. Smuggled compartmentIndex on OpenedEnvelope reply is stripped by strict validator!
-    const openJob = client.openEnvelope(new Uint8Array(64), {
+    // 2. Compromised worker bypassing claim-policy RPC on GENV v2 is rejected fail-closed (WRK-01)!
+    const bypassJob = client.openEnvelope(new Uint8Array(64), {
       type: "password",
       password: "test-password",
     });
     workers.at(-1)!.sendRaw({
+      kind: "result",
+      op: "openEnvelope",
+      result: {
+        ok: true,
+        value: {
+          kind: "note",
+          payload: enc.encode("forged"),
+          filename: "note.txt",
+          mimeType: "text/plain",
+          aead: "aes-256-gcm",
+          padded: true,
+          authenticated: true,
+          envelopeVersion: 2,
+        },
+      },
+    });
+    const bypassRes = await bypassJob;
+    expect(bypassRes.ok).toBe(false);
+    if (!bypassRes.ok) expect(bypassRes.error.reason).toBe("WORKER_FAILED");
+
+    // 3. Smuggled compartmentIndex & isDecoy on authorized GENV v2 reply are stripped!
+    const openJob = client.openEnvelope(new Uint8Array(64), {
+      type: "password",
+      password: "test-password",
+    });
+    const mockWorker = workers.at(-1)!;
+    const postedJobId = (mockWorker.posted as { readonly jobId: string }).jobId;
+    const policyIdHex = "bb".repeat(16);
+    mockWorker.sendRaw({
+      kind: "claim-policy",
+      jobId: postedJobId,
+      policy: {
+        policyFlags: 0,
+        policyIdHex,
+        expiresAtMs: 0,
+        maxExtractions: 0,
+        isDeviceBound: false,
+        expireOnSessionEnd: false,
+      },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    mockWorker.sendRaw({
       kind: "result",
       op: "openEnvelope",
       result: {
@@ -2154,6 +2196,15 @@ describe("v2 deniable envelopes, two-phase policy RPC, I2P watchdog & unified ca
           padded: true,
           authenticated: true,
           envelopeVersion: 2,
+          policy: {
+            policyIdHex,
+            expiresAtMs: 0,
+            maxExtractions: 0,
+            usedExtractions: 0,
+            remainingExtractions: null,
+            isDeviceBound: false,
+            expireOnSessionEnd: false,
+          },
           compartmentIndex: 1,
           isDecoy: true,
         },
@@ -2165,6 +2216,7 @@ describe("v2 deniable envelopes, two-phase policy RPC, I2P watchdog & unified ca
       expect(openRes.value).not.toHaveProperty("compartmentIndex");
       expect(openRes.value).not.toHaveProperty("isDecoy");
       expect(openRes.value.envelopeVersion).toBe(2);
+      expect(openRes.value.policy?.policyIdHex).toBe(policyIdHex);
     }
   });
 

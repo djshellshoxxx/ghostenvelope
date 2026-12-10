@@ -1,12 +1,12 @@
 {
   "name": "ghostenvelope",
-  "version": "1.0.0-alpha.1",
+  "version": "2.0.0-alpha.1",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",
-    "lint": "eslint src tests scripts",
+    "lint": "eslint src tests scripts vite.config.ts",
     "check:boundaries": "node scripts/check-boundaries.mjs",
     "test": "vitest run",
     "build": "tsc -p tsconfig.build.json",
@@ -18,14 +18,14 @@
     "test:e2e": "node scripts/e2e-app.mjs"
   },
   "devDependencies": {
-    "@types/node": "^22.0.0",
-    "eslint": "^10.16.0",
-    "fast-check": "^3.23.0",
+    "@types/node": "22.20.7",
+    "eslint": "10.16.0",
+    "fast-check": "3.23.2",
     "playwright": "1.62.1",
-    "typescript": "^5.6.0",
-    "typescript-eslint": "^8.75.0",
-    "vite": "^7.3.8",
-    "vitest": "^5.1.2"
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.75.0",
+    "vite": "7.3.8",
+    "vitest": "5.1.2"
   },
   "dependencies": {
     "@noble/ciphers": "2.5.0",

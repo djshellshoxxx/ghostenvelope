@@ -21,6 +21,11 @@ import {
   type ExifWriteFields,
 } from "./exif.js";
 import {
+  containsForbiddenMetadataValue,
+  isForbiddenFabricationKey,
+  stripKnownMetadataPrefix,
+} from "./key-guard.js";
+import {
   MAX_PNG_ANCILLARY_EMIT_CHUNKS,
   MAX_PNG_TEXT_CHUNK_BYTES,
   SRGB_GAMMA_INT,
@@ -29,6 +34,7 @@ import {
   isValidPngLatin1Text,
   isValidPngTextKeyword,
   isValidPngUtf8Text,
+  pixelsPerMeterToDpi,
   type PngTextEntry,
 } from "./png-meta.js";
 import {
@@ -48,6 +54,8 @@ import type {
   UserMetadataEntry,
 } from "./types.js";
 
+export { isForbiddenFabricationKey };
+
 export const MAX_CUSTOM_METADATA_FIELDS = 16;
 export const MAX_CUSTOM_FIELD_VALUE_BYTES = 1_024;
 
@@ -63,91 +71,6 @@ const VALID_FORMATS = new Set<MetadataCarrierFormat>(["png", "jpeg", "bmp"]);
 const PRINTABLE_ASCII_RE = /^[\x20-\x7e]*$/;
 const FORBIDDEN_USER_TEXT_CONTROL_RE =
   /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u;
-
-const PROTOTYPE_POLLUTION_KEYS = new Set<string>([
-  "__proto__",
-  "proto",
-  "constructor",
-  "prototype",
-  "tostring",
-  "valueof",
-  "hasownproperty",
-]);
-
-const FORBIDDEN_EXACT_COMPACT_KEYS = new Set<string>([
-  "cai",
-  "gps",
-  "xmp",
-  "iptc",
-  "c2pa",
-  "jumbf",
-  "ifd1",
-  "imei",
-  "uuid",
-  "guid",
-  "owner",
-  "serial",
-  "location",
-  "geotag",
-  "notary",
-]);
-
-const FORBIDDEN_SUBSTRING_COMPACT_PATTERNS: readonly string[] = [
-  "c2pa",
-  "jumbf",
-  "contentcredential",
-  "contentauthenticity",
-  "synthid",
-  "watermark",
-  "provenance",
-  "attestation",
-  "notary",
-  "digitalsignature",
-  "cryptographicsignature",
-  "signature",
-  "x509",
-  "certificate",
-  "caimanifest",
-  "caicredential",
-  "gps",
-  "latitude",
-  "longitude",
-  "altitude",
-  "geolocation",
-  "geotag",
-  "location",
-  "coordinates",
-  "serial",
-  "serialnumber",
-  "bodyserial",
-  "lensserial",
-  "cameraserial",
-  "deviceserial",
-  "imei",
-  "uuid",
-  "guid",
-  "imageuniqueid",
-  "uniqueid",
-  "documentid",
-  "instanceid",
-  "owner",
-  "cameraowner",
-  "ownername",
-  "deviceid",
-  "hardwareid",
-  "macaddress",
-  "makernote",
-  "thumbnail",
-  "ifd1",
-  "rawprofiletype",
-  "datetimeoriginal",
-  "datetimedigitized",
-  "author",
-  "artist",
-  "copyright",
-  "xmp",
-  "iptc",
-];
 
 const SAFE_PRESERVE_EXIF_KEYS = new Set<string>([
   "EXIF:Make",
@@ -194,84 +117,11 @@ const AI_BARE_KEYS = new Set<string>([
   "cfg",
 ]);
 
-const CONFIRMED_EMITTABLE_SENSITIVE_EXIF_KEYS = new Set<string>(["EXIF:Artist", "EXIF:Copyright"]);
-
-const COMPAT_FOLD_MAP: Readonly<Record<string, string>> = Object.freeze({
-  ß: "ss",
-  æ: "ae",
-  œ: "oe",
-  ø: "o",
-  đ: "d",
-  ð: "d",
-  ł: "l",
-  þ: "th",
-  "⁰": "0",
-  "¹": "1",
-  "²": "2",
-  "³": "3",
-  "⁴": "4",
-  "⁵": "5",
-  "⁶": "6",
-  "⁷": "7",
-  "⁸": "8",
-  "⁹": "9",
-});
-
-function stripKnownPrefix(rawKey: string): string {
-  return rawKey
-    .trim()
-    .replace(/^(?:EXIF|PNG:tEXt|PNG:iTXt|PNG:zTXt|PNG):/i, "")
-    .trim();
-}
-
-function compactKey(rawKey: string): string {
-  const folded = rawKey
-    .normalize("NFKD")
-    .toLowerCase()
-    .replace(/[ßæœøđðłþ⁰¹²³⁴⁵⁶⁷⁸⁹]/g, (ch) => COMPAT_FOLD_MAP[ch] ?? ch);
-  return folded.replace(/[^a-z0-9]/g, "");
-}
-
-/**
- * Anti-fabrication guard: returns true if a user-supplied metadata key attempts
- * to fabricate provenance/C2PA/JUMBF/signatures/attestations, GPS coordinates,
- * hardware serial numbers, unique capture IDs, owner/author/artist/copyright names,
- * MakerNotes, thumbnails, XMP/IPTC packets, or prototype-pollution keys.
- */
-export function isForbiddenFabricationKey(key: string): boolean {
-  if (typeof key !== "string" || key.trim().length === 0) return true;
-  const trimmed = key.trim();
-  const lowerTrimmed = trimmed.toLowerCase();
-
-  if (PROTOTYPE_POLLUTION_KEYS.has(lowerTrimmed)) return true;
-
-  if (/^(?:c2pa|jumbf|gps|xmp|iptc|cai):/i.test(trimmed)) {
-    return true;
-  }
-
-  const fullCompact = compactKey(trimmed);
-  const bareCompact = compactKey(stripKnownPrefix(trimmed));
-  if (fullCompact.length === 0 || bareCompact.length === 0) return true;
-
-  if (/^cai/i.test(fullCompact) || /^cai/i.test(bareCompact)) {
-    return true;
-  }
-
-  if (
-    PROTOTYPE_POLLUTION_KEYS.has(bareCompact) ||
-    FORBIDDEN_EXACT_COMPACT_KEYS.has(fullCompact) ||
-    FORBIDDEN_EXACT_COMPACT_KEYS.has(bareCompact)
-  ) {
-    return true;
-  }
-
-  for (const pattern of FORBIDDEN_SUBSTRING_COMPACT_PATTERNS) {
-    if (fullCompact.includes(pattern) || bareCompact.includes(pattern)) {
-      return true;
-    }
-  }
-  return false;
-}
+const CONFIRMED_EMITTABLE_SENSITIVE_EXIF_KEYS = new Set<string>([
+  "EXIF:Artist",
+  "EXIF:Copyright",
+  "EXIF:DateTime",
+]);
 
 /**
  * Validate a single user-supplied metadata key/value entry against length bounds,
@@ -310,7 +160,7 @@ export function validateCustomMetadataEntry(
     );
   }
 
-  const bareKey = stripKnownPrefix(trimmedKey);
+  const bareKey = stripKnownMetadataPrefix(trimmedKey);
   if (
     !isValidPngTextKeyword(bareKey) ||
     !PRINTABLE_ASCII_RE.test(bareKey) ||
@@ -328,6 +178,13 @@ export function validateCustomMetadataEntry(
       "MALFORMED_PAYLOAD",
       "INVALID_METADATA_VALUE",
       "Metadata value contains forbidden control or BiDi override characters.",
+    );
+  }
+  if (containsForbiddenMetadataValue(entry.value)) {
+    return err(
+      "MALFORMED_PAYLOAD",
+      "FORBIDDEN_FABRICATION_FIELD",
+      "Metadata value cannot contain embedded XMP packets or C2PA provenance manifests.",
     );
   }
   const encodedVal = encodeUtf8Strict(entry.value);
@@ -405,12 +262,49 @@ function parsePositiveDpiFromField(field: MetadataField): number | undefined {
   return undefined;
 }
 
+function parsePngPhysMetrics(
+  field: MetadataField,
+): { readonly ppmX: number; readonly ppmY: number; readonly dpiX: number; readonly dpiY: number } | undefined {
+  const match = /^(\d+)x(\d+)\s+px\/m(?:\s+\((\d+(?:\.\d+)?)x(\d+(?:\.\d+)?)\s+DPI\))?/i.exec(field.value);
+  if (match && match[1] && match[2]) {
+    const ppmX = Number(match[1]);
+    const ppmY = Number(match[2]);
+    if (
+      Number.isSafeInteger(ppmX) &&
+      ppmX >= 1 &&
+      ppmX <= 0x7fffffff &&
+      Number.isSafeInteger(ppmY) &&
+      ppmY >= 1 &&
+      ppmY <= 0x7fffffff
+    ) {
+      const dpiX = match[3] ? Number(match[3]) : pixelsPerMeterToDpi(ppmX);
+      const dpiY = match[4] ? Number(match[4]) : pixelsPerMeterToDpi(ppmY);
+      if (
+        Number.isFinite(dpiX) &&
+        dpiX >= 1 &&
+        dpiX <= 65_535 &&
+        Number.isFinite(dpiY) &&
+        dpiY >= 1 &&
+        dpiY <= 65_535
+      ) {
+        return { ppmX, ppmY, dpiX, dpiY };
+      }
+    }
+  }
+  const dpi = parsePositiveDpiFromField(field);
+  if (dpi !== undefined) {
+    const ppm = dpiToPixelsPerMeter(dpi);
+    return { ppmX: ppm, ppmY: ppm, dpiX: dpi, dpiY: dpi };
+  }
+  return undefined;
+}
+
 function isSafePreserveField(field: MetadataField): boolean {
   if (field.sensitive) return false;
   if (SAFE_PRESERVE_EXIF_KEYS.has(field.key)) return true;
   if (SAFE_PRESERVE_PNG_CONTAINER_KEYS.has(field.key)) return true;
   if (field.key.startsWith("PNG:tEXt:") || field.key.startsWith("PNG:iTXt:")) {
-    const bare = stripKnownPrefix(field.key).toLowerCase();
+    const bare = stripKnownMetadataPrefix(field.key).toLowerCase();
     if (isForbiddenFabricationKey(bare)) return false;
     return SAFE_PRESERVE_PNG_TEXT_BARE_KEYS.has(bare);
   }
@@ -550,6 +444,37 @@ export function planMetadataExport(
     return err("MALFORMED_PAYLOAD", "UNKNOWN_PROFILE", "Unknown compatibility profile identifier.");
   }
 
+  if (planOptions.preservedOrientation !== undefined) {
+    if (
+      !Number.isSafeInteger(planOptions.preservedOrientation) ||
+      planOptions.preservedOrientation < 1 ||
+      planOptions.preservedOrientation > 8
+    ) {
+      return err(
+        "MALFORMED_PAYLOAD",
+        "INVALID_ORIENTATION",
+        "preservedOrientation must be an EXIF orientation integer in [1..8].",
+      );
+    }
+  }
+  const targetOrientation = planOptions.preservedOrientation ?? 1;
+
+  if (planOptions.allowConfirmedSensitiveKeys !== undefined) {
+    if (
+      !Array.isArray(planOptions.allowConfirmedSensitiveKeys) ||
+      planOptions.allowConfirmedSensitiveKeys.length > 64 ||
+      planOptions.allowConfirmedSensitiveKeys.some(
+        (k) => typeof k !== "string" || k.trim().length === 0 || k.trim().length > 128,
+      )
+    ) {
+      return err(
+        "MALFORMED_PAYLOAD",
+        "INVALID_CONFIRMED_KEYS",
+        "allowConfirmedSensitiveKeys must be an array of up to 64 non-empty key strings.",
+      );
+    }
+  }
+
   // Always enforce anti-fabrication validation on any supplied userFields
   let validatedUserFields: readonly UserMetadataEntry[] = [];
   if (planOptions.userFields !== undefined) {
@@ -593,6 +518,9 @@ export function planMetadataExport(
       warnings,
       dpi: undefined,
       pixelsPerMeter: undefined,
+      pixelsPerMeterX: undefined,
+      pixelsPerMeterY: undefined,
+      resolutionUnit: undefined,
       exifTiffBytes: undefined,
       exifApp1Bytes: undefined,
       pngAncillaryChunks: targetFormat === "png" ? [] : undefined,
@@ -610,6 +538,11 @@ export function planMetadataExport(
   let pngSrgbIntent: 0 | 1 | 2 | 3 = 0;
   let pngGamma: number | undefined;
   let effectiveDpi: number | undefined = planOptions.dpi;
+  let effectivePpmX: number | undefined =
+    planOptions.dpi !== undefined ? dpiToPixelsPerMeter(planOptions.dpi) : undefined;
+  let effectivePpmY: number | undefined = effectivePpmX;
+  let effectiveResolutionUnit: 1 | 2 | 3 | undefined =
+    planOptions.dpi !== undefined ? 2 : undefined;
 
   const upsertPngText = (keyword: string, value: string): void => {
     const lower = keyword.toLowerCase();
@@ -620,6 +553,15 @@ export function planMetadataExport(
     }
     pngTextIndexByLowerKey.set(lower, pngTextEntries.length);
     pngTextEntries.push({ keyword, value });
+  };
+
+  const upsertOutputFieldByKey = (field: MetadataField): void => {
+    const idx = outputFields.findIndex((existing) => existing.key === field.key);
+    if (idx >= 0) {
+      outputFields[idx] = field;
+      return;
+    }
+    outputFields.push(field);
   };
 
   // =========================================================================
@@ -640,6 +582,18 @@ export function planMetadataExport(
     const confirmedSensitive = new Set<string>(
       (planOptions.allowConfirmedSensitiveKeys ?? []).map((k) => k.trim().toLowerCase()),
     );
+
+    let sourceResolutionUnit: 1 | 2 | 3 = 2;
+    let sawSourceResolutionUnit = false;
+    for (const sf of sourceFields) {
+      if (sf.key === "EXIF:ResolutionUnit") {
+        const u = Number(sf.rawValue ?? "");
+        if (u === 1 || u === 2 || u === 3) {
+          sourceResolutionUnit = u;
+          sawSourceResolutionUnit = true;
+        }
+      }
+    }
 
     let preservedSourceOrientation: MetadataField | undefined;
     let preservedSourcePixelX: MetadataField | undefined;
@@ -679,15 +633,13 @@ export function planMetadataExport(
             continue;
           }
 
-          // Confirmed sensitive key: only allow safe re-serializable text fields (Artist, Copyright, Author)
+          // Confirmed sensitive key: only allow safe re-serializable text fields (Artist, Copyright, Author, DateTime)
           const isEmittableExif = CONFIRMED_EMITTABLE_SENSITIVE_EXIF_KEYS.has(f.key);
+          const bareConfirmedLower = stripKnownMetadataPrefix(f.key).toLowerCase();
           const isEmittablePngText =
             (f.container === "png-text" || f.container === "png-itxt") &&
             f.rawValue !== undefined &&
-            (f.key === "PNG:tEXt:Author" ||
-              f.key === "PNG:tEXt:Copyright" ||
-              f.key === "PNG:iTXt:Author" ||
-              f.key === "PNG:iTXt:Copyright");
+            (bareConfirmedLower === "author" || bareConfirmedLower === "copyright");
 
           if (!isEmittableExif && !isEmittablePngText) {
             warnings.push(
@@ -715,6 +667,19 @@ export function planMetadataExport(
             reason: "Compressed or opaque ancillary PNG chunks are never re-emitted.",
           });
           continue;
+        } else if (f.container === "png-text" || f.container === "png-itxt") {
+          const bare = stripKnownMetadataPrefix(f.key);
+          if (isForbiddenFabricationKey(bare)) {
+            diff.push({
+              key: f.key,
+              category: f.category,
+              sensitive: true,
+              sourceValue: srcPreview,
+              status: "removed",
+              reason: "Sensitive or fabrication-restricted PNG text keyword stripped.",
+            });
+            continue;
+          }
         }
       }
 
@@ -765,37 +730,164 @@ export function planMetadataExport(
       }
 
       // Density / DPI fields
-      if (f.key === "PNG:pHYs" || f.key === "EXIF:XResolution" || f.key === "EXIF:YResolution") {
-        const parsedDpi = parsePositiveDpiFromField(f);
-        if (parsedDpi !== undefined && effectiveDpi === undefined) {
-          effectiveDpi = parsedDpi;
-        }
-        if (f.key === "EXIF:XResolution" && parsedDpi !== undefined) {
-          exifDraft.xResolution = effectiveDpi ?? parsedDpi;
-          exifDraft.resolutionUnit = exifDraft.resolutionUnit ?? 2;
-        } else if (f.key === "EXIF:YResolution" && parsedDpi !== undefined) {
-          exifDraft.yResolution = effectiveDpi ?? parsedDpi;
-          exifDraft.resolutionUnit = exifDraft.resolutionUnit ?? 2;
-        }
+      if (f.key === "PNG:pHYs") {
+        const phys = parsePngPhysMetrics(f);
+        if (phys !== undefined) {
+          if (effectiveDpi === undefined) {
+            effectiveDpi = phys.dpiX;
+          }
+          effectivePpmX = effectivePpmX ?? phys.ppmX;
+          effectivePpmY = effectivePpmY ?? phys.ppmY;
+          if (effectiveResolutionUnit === undefined) {
+            effectiveResolutionUnit = 2;
+          }
 
-        if (targetFormat === "bmp") {
-          if (parsedDpi !== undefined) {
-            const ppm = dpiToPixelsPerMeter(effectiveDpi ?? parsedDpi);
+          if (targetFormat === "bmp") {
+            const bmpStr =
+              phys.ppmX === phys.ppmY
+                ? `${phys.ppmX} px/m (${Math.round(phys.dpiX)} DPI)`
+                : `${phys.ppmX}x${phys.ppmY} px/m (${Math.round(phys.dpiX)}x${Math.round(phys.dpiY)} DPI)`;
             diff.push({
               key: f.key,
               category: "dimensions",
               sensitive: false,
               sourceValue: srcPreview,
-              outputValue: `${ppm} px/m (${Math.round(effectiveDpi ?? parsedDpi)} DPI)`,
+              outputValue: bmpStr,
               status: "preserved",
               reason: "Mapped to BMP DIB biXPelsPerMeter / biYPelsPerMeter header.",
             });
-            outputFields.push({
+            upsertOutputFieldByKey({
               key: "BMP:Density",
               category: "dimensions",
               sensitive: false,
-              value: `${ppm} px/m (${Math.round(effectiveDpi ?? parsedDpi)} DPI)`,
+              value: bmpStr,
               container: "bmp-dib",
+            });
+            continue;
+          }
+
+          if (targetFormat === "jpeg") {
+            exifDraft.xResolution = phys.dpiX;
+            exifDraft.yResolution = phys.dpiY;
+            exifDraft.resolutionUnit = 2;
+            effectiveResolutionUnit = 2;
+            const dpiOut =
+              phys.dpiX === phys.dpiY ? `${phys.dpiX} DPI` : `${phys.dpiX}x${phys.dpiY} DPI`;
+            diff.push({
+              key: f.key,
+              category: "dimensions",
+              sensitive: false,
+              sourceValue: srcPreview,
+              outputValue: dpiOut,
+              status: "preserved",
+              reason: "Preserved in JPEG EXIF resolution and APP0 JFIF density.",
+            });
+            upsertOutputFieldByKey({
+              key: "EXIF:XResolution",
+              category: "dimensions",
+              sensitive: false,
+              value: String(phys.dpiX),
+              container: "exif",
+            });
+            upsertOutputFieldByKey({
+              key: "EXIF:YResolution",
+              category: "dimensions",
+              sensitive: false,
+              value: String(phys.dpiY),
+              container: "exif",
+            });
+            if (!sawSourceResolutionUnit) {
+              upsertOutputFieldByKey({
+                key: "EXIF:ResolutionUnit",
+                category: "dimensions",
+                sensitive: false,
+                value: "2 (inches)",
+                rawValue: "2",
+                container: "exif",
+              });
+            }
+            continue;
+          }
+
+          const pngOut = `${phys.ppmX}x${phys.ppmY} px/m (${Math.round(phys.dpiX)}x${Math.round(phys.dpiY)} DPI)`;
+          diff.push({
+            key: f.key,
+            category: "dimensions",
+            sensitive: false,
+            sourceValue: srcPreview,
+            outputValue: pngOut,
+            status: "preserved",
+            reason: "Preserved in PNG pHYs chunk.",
+          });
+          upsertOutputFieldByKey({
+            key: "PNG:pHYs",
+            category: "dimensions",
+            sensitive: false,
+            value: pngOut,
+            container: "png-phys",
+          });
+          continue;
+        }
+
+        if (targetFormat === "bmp") {
+          diff.push({
+            key: f.key,
+            category: "dimensions",
+            sensitive: false,
+            sourceValue: srcPreview,
+            status: "unsupported-by-format",
+            reason: "Non-metric aspect ratio cannot be converted to BMP pixels-per-meter.",
+          });
+        } else {
+          diff.push({
+            key: f.key,
+            category: "dimensions",
+            sensitive: false,
+            sourceValue: srcPreview,
+            status: "removed",
+            reason: "Invalid or non-metric PNG pHYs resolution value skipped.",
+          });
+        }
+        continue;
+      }
+
+      if (f.key === "EXIF:XResolution" || f.key === "EXIF:YResolution") {
+        const isX = f.key === "EXIF:XResolution";
+        const rawVal = parsePositiveDpiFromField(f);
+        if (rawVal === undefined) {
+          diff.push({
+            key: f.key,
+            category: "dimensions",
+            sensitive: false,
+            sourceValue: srcPreview,
+            status: "removed",
+            reason: "Invalid or zero resolution value skipped.",
+          });
+          continue;
+        }
+
+        const unit = sourceResolutionUnit;
+        if (unit === 1) {
+          if (targetFormat === "jpeg") {
+            if (isX) exifDraft.xResolution = rawVal;
+            else exifDraft.yResolution = rawVal;
+            exifDraft.resolutionUnit = 1;
+            effectiveResolutionUnit = 1;
+            diff.push({
+              key: f.key,
+              category: "dimensions",
+              sensitive: false,
+              sourceValue: srcPreview,
+              outputValue: String(rawVal),
+              status: "preserved",
+              reason: "Preserved unitless EXIF resolution aspect ratio (ResolutionUnit = 1).",
+            });
+            upsertOutputFieldByKey({
+              key: f.key,
+              category: "dimensions",
+              sensitive: false,
+              value: String(rawVal),
+              container: "exif",
             });
           } else {
             diff.push({
@@ -804,64 +896,116 @@ export function planMetadataExport(
               sensitive: false,
               sourceValue: srcPreview,
               status: "unsupported-by-format",
-              reason: "Non-metric aspect ratio cannot be converted to BMP pixels-per-meter.",
+              reason: "Unitless EXIF aspect ratio (ResolutionUnit = 1) cannot be converted to metric BMP or PNG pHYs density.",
             });
           }
           continue;
         }
 
-        if (targetFormat === "jpeg" && parsedDpi !== undefined) {
-          exifDraft.xResolution = effectiveDpi ?? parsedDpi;
-          exifDraft.yResolution = effectiveDpi ?? parsedDpi;
-          exifDraft.resolutionUnit = exifDraft.resolutionUnit ?? 2;
+        const dpiVal =
+          unit === 3
+            ? Math.max(1, Math.min(65_535, Math.round(rawVal * 2.54)))
+            : rawVal;
+        const ppmVal =
+          unit === 3
+            ? Math.max(1, Math.min(0x7fffffff, Math.round(rawVal * 100)))
+            : dpiToPixelsPerMeter(rawVal);
+
+        if (isX) {
+          exifDraft.xResolution = rawVal;
+          effectivePpmX = ppmVal;
+        } else {
+          exifDraft.yResolution = rawVal;
+          effectivePpmY = ppmVal;
+        }
+        exifDraft.resolutionUnit = unit;
+        effectiveResolutionUnit = unit;
+        if (effectiveDpi === undefined || isX) {
+          effectiveDpi = dpiVal;
+        }
+
+        if (targetFormat === "bmp") {
+          const outPx = effectivePpmX ?? ppmVal;
+          const outPy = effectivePpmY ?? outPx;
+          const outDpiX = pixelsPerMeterToDpi(outPx);
+          const outDpiY = pixelsPerMeterToDpi(outPy);
+          const bmpStr =
+            outPx === outPy
+              ? `${outPx} px/m (${Math.round(outDpiX)} DPI)`
+              : `${outPx}x${outPy} px/m (${Math.round(outDpiX)}x${Math.round(outDpiY)} DPI)`;
           diff.push({
             key: f.key,
             category: "dimensions",
             sensitive: false,
             sourceValue: srcPreview,
-            outputValue: `${effectiveDpi ?? parsedDpi} DPI`,
+            outputValue: `${ppmVal} px/m (${Math.round(dpiVal)} DPI)`,
+            status: "preserved",
+            reason: "Mapped to BMP DIB biXPelsPerMeter / biYPelsPerMeter header.",
+          });
+          upsertOutputFieldByKey({
+            key: "BMP:Density",
+            category: "dimensions",
+            sensitive: false,
+            value: bmpStr,
+            container: "bmp-dib",
+          });
+          continue;
+        }
+
+        if (targetFormat === "jpeg") {
+          const jpegOut = unit === 3 ? `${rawVal} px/cm` : `${rawVal} DPI`;
+          diff.push({
+            key: f.key,
+            category: "dimensions",
+            sensitive: false,
+            sourceValue: srcPreview,
+            outputValue: jpegOut,
             status: "preserved",
             reason: "Preserved in JPEG EXIF resolution and APP0 JFIF density.",
           });
-          outputFields.push({
-            key: f.key === "PNG:pHYs" ? "EXIF:XResolution" : f.key,
+          upsertOutputFieldByKey({
+            key: f.key,
             category: "dimensions",
             sensitive: false,
-            value: String(effectiveDpi ?? parsedDpi),
+            value: String(rawVal),
             container: "exif",
           });
           continue;
         }
 
-        if (targetFormat === "png" && parsedDpi !== undefined) {
-          const ppm = dpiToPixelsPerMeter(effectiveDpi ?? parsedDpi);
-          diff.push({
-            key: f.key,
-            category: "dimensions",
-            sensitive: false,
-            sourceValue: srcPreview,
-            outputValue: `${ppm}x${ppm} px/m (${Math.round(effectiveDpi ?? parsedDpi)} DPI)`,
-            status: "preserved",
-            reason: "Preserved in PNG pHYs chunk.",
-          });
-          outputFields.push({
-            key: "PNG:pHYs",
-            category: "dimensions",
-            sensitive: false,
-            value: `${ppm}x${ppm} px/m (${Math.round(effectiveDpi ?? parsedDpi)} DPI)`,
-            container: "png-phys",
-          });
-          continue;
-        }
-
+        const outPx = effectivePpmX ?? ppmVal;
+        const outPy = effectivePpmY ?? outPx;
+        const outDpiX = pixelsPerMeterToDpi(outPx);
+        const outDpiY = pixelsPerMeterToDpi(outPy);
+        const pngOut = `${outPx}x${outPy} px/m (${Math.round(outDpiX)}x${Math.round(outDpiY)} DPI)`;
         diff.push({
           key: f.key,
           category: "dimensions",
           sensitive: false,
           sourceValue: srcPreview,
-          status: "removed",
-          reason: "Invalid or zero resolution value skipped.",
+          outputValue: `${ppmVal} px/m (${Math.round(dpiVal)} DPI)`,
+          status: "preserved",
+          reason:
+            unit === 3
+              ? "Preserved in PNG pHYs chunk (metric) and PNG eXIf resolution tag."
+              : "Preserved in PNG pHYs chunk.",
         });
+        upsertOutputFieldByKey({
+          key: "PNG:pHYs",
+          category: "dimensions",
+          sensitive: false,
+          value: pngOut,
+          container: "png-phys",
+        });
+        if (unit === 3) {
+          upsertOutputFieldByKey({
+            key: f.key,
+            category: "dimensions",
+            sensitive: false,
+            value: String(rawVal),
+            container: "exif",
+          });
+        }
         continue;
       }
 
@@ -877,19 +1021,38 @@ export function planMetadataExport(
           });
         } else {
           const unitNum = Number(f.rawValue ?? "2");
-          if (unitNum === 1 || unitNum === 2 || unitNum === 3) {
+          if (targetFormat === "png" && unitNum === 1) {
+            diff.push({
+              key: f.key,
+              category: "dimensions",
+              sensitive: false,
+              sourceValue: srcPreview,
+              status: "unsupported-by-format",
+              reason: "Unitless EXIF ResolutionUnit (1) is excluded from metric PNG pHYs.",
+            });
+          } else if (unitNum === 1 || unitNum === 2 || unitNum === 3) {
             exifDraft.resolutionUnit = unitNum;
+            effectiveResolutionUnit = unitNum;
+            diff.push({
+              key: f.key,
+              category: "dimensions",
+              sensitive: false,
+              sourceValue: srcPreview,
+              outputValue: srcPreview,
+              status: "preserved",
+              reason: "Preserved EXIF resolution unit.",
+            });
+            upsertOutputFieldByKey({ ...f, value: srcPreview });
+          } else {
+            diff.push({
+              key: f.key,
+              category: "dimensions",
+              sensitive: false,
+              sourceValue: srcPreview,
+              status: "removed",
+              reason: "Invalid EXIF ResolutionUnit value omitted.",
+            });
           }
-          diff.push({
-            key: f.key,
-            category: "dimensions",
-            sensitive: false,
-            sourceValue: srcPreview,
-            outputValue: srcPreview,
-            status: "preserved",
-            reason: "Preserved EXIF resolution unit.",
-          });
-          outputFields.push({ ...f, value: srcPreview });
         }
         continue;
       }
@@ -1029,7 +1192,7 @@ export function planMetadataExport(
 
       // EXIF text fields
       if (f.container === "exif") {
-        const bare = stripKnownPrefix(f.key);
+        const bare = stripKnownMetadataPrefix(f.key);
         const slot = mapBareKeyToExifSlot(bare);
         const rawText = f.rawValue ?? f.value;
         if (!slot || !isExifAsciiSafe(rawText)) {
@@ -1069,7 +1232,7 @@ export function planMetadataExport(
 
       // PNG uncompressed text fields (tEXt / uncompressed iTXt)
       if (f.container === "png-text" || f.container === "png-itxt") {
-        const bare = stripKnownPrefix(f.key);
+        const bare = stripKnownMetadataPrefix(f.key);
         const rawText = f.rawValue;
         if (rawText === undefined) {
           diff.push({
@@ -1206,7 +1369,7 @@ export function planMetadataExport(
       const reservedNonTextChunks =
         (includePngSrgb ? 1 : 0) +
         (pngGamma !== undefined ? 1 : 0) +
-        (effectiveDpi !== undefined ? 1 : 0) +
+        (effectiveDpi !== undefined || effectivePpmX !== undefined || effectivePpmY !== undefined ? 1 : 0) +
         (emitExif ? 1 : 0);
       const maxTextChunks = Math.max(0, MAX_PNG_ANCILLARY_EMIT_CHUNKS - reservedNonTextChunks);
       if (pngTextEntries.length > maxTextChunks) {
@@ -1249,7 +1412,15 @@ export function planMetadataExport(
     }
 
     if (emitExif) {
-      if (effectiveDpi !== undefined && exifDraft.xResolution === undefined) {
+      if (exifDraft.xResolution !== undefined && exifDraft.yResolution === undefined) {
+        exifDraft.yResolution = exifDraft.xResolution;
+      } else if (exifDraft.yResolution !== undefined && exifDraft.xResolution === undefined) {
+        exifDraft.xResolution = exifDraft.yResolution;
+      } else if (
+        exifDraft.xResolution === undefined &&
+        exifDraft.yResolution === undefined &&
+        effectiveDpi !== undefined
+      ) {
         exifDraft.xResolution = effectiveDpi;
         exifDraft.yResolution = effectiveDpi;
         exifDraft.resolutionUnit = exifDraft.resolutionUnit ?? 2;
@@ -1259,23 +1430,26 @@ export function planMetadataExport(
       }
 
       const srcOrient = preservedSourceOrientation?.value;
+      const targetOrientStr = String(targetOrientation);
       diff.push({
         key: "EXIF:Orientation",
         category: "dimensions",
         sensitive: false,
         sourceValue: srcOrient,
-        outputValue: "1",
-        status: srcOrient === "1" ? "preserved" : srcOrient !== undefined ? "modified" : "synthetic-preset",
+        outputValue: targetOrientStr,
+        status: srcOrient === targetOrientStr ? "preserved" : srcOrient !== undefined ? "modified" : "synthetic-preset",
         reason:
-          srcOrient === "1"
-            ? "Canonical orientation 1 preserved."
-            : "Post-transform consistency invariant: normalized to canonical orientation 1.",
+          srcOrient === targetOrientStr
+            ? `Orientation ${targetOrientStr} preserved.`
+            : targetOrientation === 1
+              ? "Post-transform consistency invariant: normalized to canonical orientation 1."
+              : `Preserved unrotated image orientation ${targetOrientStr} (auto-orient disabled).`,
       });
       outputFields.push({
         key: "EXIF:Orientation",
         category: "dimensions",
         sensitive: false,
-        value: "1",
+        value: targetOrientStr,
         container: "exif",
       });
 
@@ -1356,6 +1530,9 @@ export function planMetadataExport(
     if (effectiveDpi !== undefined) {
       const dpiStatus = dpiFromUser ? "user-supplied" : "synthetic-preset";
       const ppm = dpiToPixelsPerMeter(effectiveDpi);
+      effectivePpmX = ppm;
+      effectivePpmY = ppm;
+      effectiveResolutionUnit = 2;
       if (targetFormat === "bmp") {
         diff.push({
           key: "BMP:Density",
@@ -1378,22 +1555,55 @@ export function planMetadataExport(
         exifDraft.xResolution = effectiveDpi;
         exifDraft.yResolution = effectiveDpi;
         exifDraft.resolutionUnit = 2;
+        const unitReason = dpiFromUser
+          ? "User-supplied resolution synced to EXIF and JFIF APP0 density."
+          : `Compatibility profile "${activeProfile.label}" DPI preset (non-attesting).`;
+        const dpiContainer = dpiFromUser ? "user" : "profile";
         diff.push({
           key: "EXIF:XResolution",
           category: "dimensions",
           sensitive: false,
           outputValue: `${effectiveDpi} DPI`,
           status: dpiStatus,
-          reason: dpiFromUser
-            ? "User-supplied resolution synced to EXIF and JFIF APP0 density."
-            : `Compatibility profile "${activeProfile.label}" DPI preset (non-attesting).`,
+          reason: unitReason,
         });
         outputFields.push({
           key: "EXIF:XResolution",
           category: "dimensions",
           sensitive: false,
           value: String(effectiveDpi),
-          container: dpiFromUser ? "user" : "profile",
+          container: dpiContainer,
+        });
+        diff.push({
+          key: "EXIF:YResolution",
+          category: "dimensions",
+          sensitive: false,
+          outputValue: `${effectiveDpi} DPI`,
+          status: dpiStatus,
+          reason: unitReason,
+        });
+        outputFields.push({
+          key: "EXIF:YResolution",
+          category: "dimensions",
+          sensitive: false,
+          value: String(effectiveDpi),
+          container: dpiContainer,
+        });
+        diff.push({
+          key: "EXIF:ResolutionUnit",
+          category: "dimensions",
+          sensitive: false,
+          outputValue: "2 (inches)",
+          status: dpiStatus,
+          reason: unitReason,
+        });
+        outputFields.push({
+          key: "EXIF:ResolutionUnit",
+          category: "dimensions",
+          sensitive: false,
+          value: "2 (inches)",
+          rawValue: "2",
+          container: dpiContainer,
         });
       } else {
         diff.push({
@@ -1607,6 +1817,11 @@ export function planMetadataExport(
         }
         exifDraft[slot] = userEntry.value;
         const outKey = exifSlotToCanonicalKey(slot);
+        for (let di = diff.length - 1; di >= 0; di--) {
+          if (diff[di]!.status === "synthetic-preset" && diff[di]!.key === outKey) {
+            diff.splice(di, 1);
+          }
+        }
         diff.push({
           key: outKey,
           category: cat,
@@ -1615,7 +1830,7 @@ export function planMetadataExport(
           status: "user-supplied",
           reason: "Explicitly user-supplied compatibility field (non-attesting).",
         });
-        outputFields.push({
+        upsertOutputFieldByKey({
           key: outKey,
           category: cat,
           sensitive: false,
@@ -1626,7 +1841,29 @@ export function planMetadataExport(
       } else {
         // PNG supports tEXt (Latin-1) & uncompressed iTXt (UTF-8) for all validated keys
         upsertPngText(bare, userEntry.value);
-        const keyLabel = `PNG:tEXt:${bare}`;
+        const keyLabel = isValidPngLatin1Text(userEntry.value)
+          ? `PNG:tEXt:${bare}`
+          : `PNG:iTXt:${bare}`;
+        const bareLower = bare.toLowerCase();
+        for (let di = diff.length - 1; di >= 0; di--) {
+          const entry = diff[di]!;
+          if (
+            entry.status === "synthetic-preset" &&
+            (entry.key.startsWith("PNG:tEXt:") || entry.key.startsWith("PNG:iTXt:")) &&
+            stripKnownMetadataPrefix(entry.key).toLowerCase() === bareLower
+          ) {
+            diff.splice(di, 1);
+          }
+        }
+        for (let oi = outputFields.length - 1; oi >= 0; oi--) {
+          const entry = outputFields[oi]!;
+          if (
+            (entry.key.startsWith("PNG:tEXt:") || entry.key.startsWith("PNG:iTXt:")) &&
+            stripKnownMetadataPrefix(entry.key).toLowerCase() === bareLower
+          ) {
+            outputFields.splice(oi, 1);
+          }
+        }
         diff.push({
           key: keyLabel,
           category: cat,
@@ -1647,23 +1884,44 @@ export function planMetadataExport(
     }
 
     // 5. Post-transform EXIF consistency entries when EXIF block will be emitted
-    if (targetFormat !== "bmp" && hasAnyExifField(exifDraft)) {
+    if (targetFormat !== "bmp" && (hasAnyExifField(exifDraft) || targetOrientation !== 1)) {
       if (exifDraft.colorSpace === undefined) {
         exifDraft.colorSpace = "sRGB";
       }
+      if (!outputFields.some((f) => f.key === "EXIF:ColorSpace" || f.key === "PNG:sRGB")) {
+        diff.push({
+          key: "EXIF:ColorSpace",
+          category: "color",
+          sensitive: false,
+          outputValue: exifDraft.colorSpace,
+          status: "synthetic-preset",
+          reason: "Default color space tag emitted in canonical EXIF block.",
+        });
+        outputFields.push({
+          key: "EXIF:ColorSpace",
+          category: "color",
+          sensitive: false,
+          value: exifDraft.colorSpace,
+          container: "exif",
+        });
+      }
+      const targetOrientStr = String(targetOrientation);
       diff.push({
         key: "EXIF:Orientation",
         category: "dimensions",
         sensitive: false,
-        outputValue: "1",
+        outputValue: targetOrientStr,
         status: "synthetic-preset",
-        reason: "Post-transform consistency invariant: canonical orientation 1.",
+        reason:
+          targetOrientation === 1
+            ? "Post-transform consistency invariant: canonical orientation 1."
+            : `Preserved unrotated image orientation ${targetOrientStr} (auto-orient disabled).`,
       });
       outputFields.push({
         key: "EXIF:Orientation",
         category: "dimensions",
         sensitive: false,
-        value: "1",
+        value: targetOrientStr,
         container: "exif",
       });
       diff.push({
@@ -1710,6 +1968,7 @@ export function planMetadataExport(
     targetFormat !== "bmp" &&
     (hasAnyExifField(exifDraft) ||
       emitExifForPreserve ||
+      targetOrientation !== 1 ||
       (targetFormat === "jpeg" && effectiveDpi !== undefined));
 
   if (shouldBuildExif) {
@@ -1721,16 +1980,22 @@ export function planMetadataExport(
       dateTime: exifDraft.dateTime,
       artist: exifDraft.artist,
       copyright: exifDraft.copyright,
-      xResolution: exifDraft.xResolution ?? effectiveDpi,
-      yResolution: exifDraft.yResolution ?? effectiveDpi,
+      xResolution: exifDraft.xResolution ?? exifDraft.yResolution ?? effectiveDpi,
+      yResolution: exifDraft.yResolution ?? exifDraft.xResolution ?? effectiveDpi,
       resolutionUnit:
-        exifDraft.xResolution !== undefined || effectiveDpi !== undefined
+        exifDraft.xResolution !== undefined ||
+        exifDraft.yResolution !== undefined ||
+        effectiveDpi !== undefined
           ? (exifDraft.resolutionUnit ?? 2)
           : undefined,
       colorSpace: exifDraft.colorSpace ?? "sRGB",
     };
 
-    const tiffRes = buildExifTiff(writeFields, { outputWidth, outputHeight });
+    const tiffRes = buildExifTiff(writeFields, {
+      outputWidth,
+      outputHeight,
+      orientation: targetOrientation,
+    });
     if (!tiffRes.ok) return tiffRes;
     exifTiffBytes = tiffRes.value;
 
@@ -1741,19 +2006,25 @@ export function planMetadataExport(
     }
   }
 
+  const finalPpmX =
+    effectivePpmX ??
+    effectivePpmY ??
+    (effectiveDpi !== undefined ? dpiToPixelsPerMeter(effectiveDpi) : undefined);
+  const finalPpmY = effectivePpmY ?? effectivePpmX ?? finalPpmX;
+
   if (targetFormat === "png") {
     const chunksRes = buildPngAncillaryChunks({
       srgbIntent: includePngSrgb ? pngSrgbIntent : undefined,
       gamma: pngGamma,
-      dpi: effectiveDpi,
+      dpi: finalPpmX === undefined ? effectiveDpi : undefined,
+      pixelsPerMeterX: finalPpmX,
+      pixelsPerMeterY: finalPpmY,
       exifTiffBytes,
       textEntries: pngTextEntries.length > 0 ? pngTextEntries : undefined,
     });
     if (!chunksRes.ok) return chunksRes;
     pngAncillaryChunks = chunksRes.value;
   }
-
-  const pixelsPerMeter = effectiveDpi !== undefined ? dpiToPixelsPerMeter(effectiveDpi) : undefined;
 
   return ok({
     mode,
@@ -1762,7 +2033,10 @@ export function planMetadataExport(
     diff,
     warnings,
     dpi: effectiveDpi,
-    pixelsPerMeter,
+    pixelsPerMeter: finalPpmX,
+    pixelsPerMeterX: finalPpmX,
+    pixelsPerMeterY: finalPpmY,
+    resolutionUnit: effectiveResolutionUnit,
     exifTiffBytes,
     exifApp1Bytes,
     pngAncillaryChunks,

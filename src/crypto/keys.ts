@@ -79,9 +79,7 @@ function bech32Polymod(values: readonly number[]): number {
     const top = chk >>> 25;
     chk = ((chk & 0x1ffffff) << 5) ^ values[i]!;
     for (let j = 0; j < 5; j++) {
-      if (((top >>> j) & 1) !== 0) {
-        chk ^= BECH32_GEN[j]!;
-      }
+      chk ^= -((top >>> j) & 1) & BECH32_GEN[j]!;
     }
   }
   return chk >>> 0;
@@ -190,14 +188,18 @@ export function encodeBech32mWords(hrp: string, words: readonly number[] | Uint8
  * Encode raw bytes to strict BIP-350 Bech32m (`0x2bc830a3`).
  */
 export function encodeBech32m(hrp: string, data: Uint8Array): string {
-  if (!isUint8Array(data)) {
-    throw new TypeError("Bech32m data must be a Uint8Array.");
+  if (!isUint8Array(data) || isSharedBuffer(data)) {
+    throw new TypeError("Bech32m data must be a non-shared Uint8Array.");
   }
   const words = convertBits(data, 8, 5, true);
   if (words === null) {
     throw new RangeError("Failed to convert bytes to 5-bit Bech32m words.");
   }
-  return encodeBech32mWords(hrp, words);
+  try {
+    return encodeBech32mWords(hrp, words);
+  } finally {
+    wipeBytes(words);
+  }
 }
 
 /**
@@ -234,21 +236,28 @@ export function decodeBech32mRaw(encoded: string): Result<DecodedBech32mRaw> {
   const dataWords = new Uint8Array(dataPartLen);
   const polymodInput = bech32HrpExpand(hrp);
 
-  for (let i = 0; i < dataPartLen; i++) {
-    const code = lower.charCodeAt(sep + 1 + i);
-    const val = code < 128 ? BECH32_CHARSET_REV[code]! : -1;
-    if (val === -1) {
-      return err("INVALID_KEY", "BECH32M_INVALID_DATA_CHAR", "Bech32m data part contains an invalid character.");
+  try {
+    for (let i = 0; i < dataPartLen; i++) {
+      const code = lower.charCodeAt(sep + 1 + i);
+      const val = code < 128 ? BECH32_CHARSET_REV[code]! : -1;
+      if (val === -1) {
+        wipeBytes(dataWords);
+        return err("INVALID_KEY", "BECH32M_INVALID_DATA_CHAR", "Bech32m data part contains an invalid character.");
+      }
+      dataWords[i] = val;
+      polymodInput.push(val);
     }
-    dataWords[i] = val;
-    polymodInput.push(val);
-  }
 
-  if (bech32Polymod(polymodInput) !== BECH32M_CONST) {
-    return err("INVALID_KEY", "BECH32M_INVALID_CHECKSUM", "Bech32m checksum verification failed.");
-  }
+    if (bech32Polymod(polymodInput) !== BECH32M_CONST) {
+      wipeBytes(dataWords);
+      return err("INVALID_KEY", "BECH32M_INVALID_CHECKSUM", "Bech32m checksum verification failed.");
+    }
 
-  return ok({ hrp, words: dataWords.subarray(0, dataPartLen - 6) });
+    wipeBytes(dataWords.subarray(dataPartLen - 6));
+    return ok({ hrp, words: dataWords.subarray(0, dataPartLen - 6) });
+  } finally {
+    polymodInput.fill(0);
+  }
 }
 
 /**
@@ -259,15 +268,19 @@ export function decodeBech32m(encoded: string): Result<DecodedBech32m> {
   const rawRes = decodeBech32mRaw(encoded);
   if (!rawRes.ok) return rawRes;
 
-  const data = convertBits(rawRes.value.words, 5, 8, false);
-  if (data === null) {
-    return err(
-      "INVALID_KEY",
-      "BECH32M_INVALID_PADDING",
-      "Bech32m string has non-zero or superfluous padding bits.",
-    );
+  try {
+    const data = convertBits(rawRes.value.words, 5, 8, false);
+    if (data === null) {
+      return err(
+        "INVALID_KEY",
+        "BECH32M_INVALID_PADDING",
+        "Bech32m string has non-zero or superfluous padding bits.",
+      );
+    }
+    return ok({ hrp: rawRes.value.hrp, data });
+  } finally {
+    wipeBytes(rawRes.value.words);
   }
-  return ok({ hrp: rawRes.value.hrp, data });
 }
 
 /**
@@ -276,8 +289,8 @@ export function decodeBech32m(encoded: string): Result<DecodedBech32m> {
  * formatted as `XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`.
  */
 export function computeKeyFingerprint(pk32: Uint8Array): string {
-  if (!isUint8Array(pk32) || pk32.length !== 32) {
-    throw new RangeError("Public key must be 32 bytes to compute fingerprint.");
+  if (!isUint8Array(pk32) || isSharedBuffer(pk32) || pk32.length !== 32) {
+    throw new RangeError("Public key must be 32 non-shared bytes to compute fingerprint.");
   }
   const digest = sha256Concat(FINGERPRINT_DOMAIN, Uint8Array.of(KEY_VERSION_X25519), pk32);
   const groups: string[] = [];
@@ -320,9 +333,27 @@ function buildKeyPairFromPrivateKey(sk32: Uint8Array): KeyPair {
 export function generateKeyPair(): KeyPair {
   let sk = randomBytes(32);
   while (isAllZeroConstantTime(sk)) {
+    wipeBytes(sk);
     sk = randomBytes(32);
   }
   return buildKeyPairFromPrivateKey(sk);
+}
+
+/**
+ * Generate a genuine random Curve25519 public key without allocating Bech32m
+ * key strings, immediately wiping the discarded ephemeral private key.
+ */
+export function generateRandomX25519PublicKey(): Uint8Array {
+  let sk = randomBytes(32);
+  while (isAllZeroConstantTime(sk)) {
+    wipeBytes(sk);
+    sk = randomBytes(32);
+  }
+  try {
+    return x25519.getPublicKey(sk);
+  } finally {
+    wipeBytes(sk);
+  }
 }
 
 /** Parse and validate a `gepub1...` Bech32m public key string. */

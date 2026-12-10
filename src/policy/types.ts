@@ -83,6 +83,9 @@ export type PolicyClaimResult =
 /** Async callbacks injected into `openEnvelope` so Web Workers stay 100% storage-free. */
 export interface EnvelopePolicyHooks {
   readonly resolveDeviceKey?: (policyIdHex: string) => Promise<DeviceKeyLookupResult> | DeviceKeyLookupResult;
-  readonly claimPolicy?: (policy: AuthenticatedEnvelopePolicy) => Promise<PolicyClaimResult> | PolicyClaimResult;
+  readonly claimPolicy?: (
+    policy: AuthenticatedEnvelopePolicy,
+    signal?: AbortSignal,
+  ) => Promise<PolicyClaimResult> | PolicyClaimResult;
   readonly nowMs?: () => number;
 }

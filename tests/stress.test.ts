@@ -5,9 +5,14 @@ import { SIG, cat, chunk, ihdr, makePng } from "./fixtures";
 describe("stress", () => {
   it("repeated validation 20k times is stable and fast", () => {
     const b = makePng(32, 32, 8, 6);
+    const startMem = process.memoryUsage();
+    const startTotal = startMem.heapUsed + startMem.arrayBuffers;
     const t = Date.now();
     for (let i = 0; i < 20000; i++) expect(v(b).ok).toBe(true);
     expect(Date.now() - t).toBeLessThan(20000);
+    const endMem = process.memoryUsage();
+    const totalDelta = (endMem.heapUsed + endMem.arrayBuffers) - startTotal;
+    expect(totalDelta).toBeLessThan(32 * 1024 * 1024);
   });
   it("many tiny chunks hit chunk cap quickly (bounded loop)", () => {
     const many = Array.from({ length: 5000 }, () => chunk("tEXt", [0]));

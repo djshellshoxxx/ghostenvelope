@@ -185,6 +185,7 @@ export interface MetadataPlanOptions extends MetadataExportPlan {
   readonly targetFormat: MetadataCarrierFormat;
   readonly outputWidth: number;
   readonly outputHeight: number;
+  readonly preservedOrientation?: number;
 }
 
 export interface PlannedMetadataExport {
@@ -194,7 +195,10 @@ export interface PlannedMetadataExport {
   readonly diff: readonly MetadataDiffEntry[];
   readonly warnings: readonly string[];
   readonly dpi: number | undefined;
+  readonly resolutionUnit?: 1 | 2 | 3;
   readonly pixelsPerMeter: number | undefined;
+  readonly pixelsPerMeterX?: number;
+  readonly pixelsPerMeterY?: number;
   /** Canonical little-endian TIFF payload (for PNG eXIf chunk or JPEG APP1 body). */
   readonly exifTiffBytes?: Uint8Array;
   /** EXIF APP1 payload prefixed with "Exif\\0\\0" (for JPEG APP1 segment). */

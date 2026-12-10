@@ -38,6 +38,7 @@ export function createDropzone(options: DropzoneOptions): DropzoneHandle {
     accept: options.accept,
     multiple: options.multiple ?? false,
     tabindex: "-1",
+    "aria-hidden": "true",
   });
 
   const labelEl = el("label", { for: options.id }, options.label);
@@ -67,7 +68,6 @@ export function createDropzone(options: DropzoneOptions): DropzoneHandle {
     },
     promptEl,
     hintEl,
-    statusEl,
   );
 
   const renderSelection = (files: readonly DropzoneFileSummary[]): void => {
@@ -148,7 +148,7 @@ export function createDropzone(options: DropzoneOptions): DropzoneHandle {
     options.onFiles(bounded);
   });
 
-  const wrapper = el("div", { class: "field" }, labelEl, input, zone);
+  const wrapper = el("div", { class: "field" }, labelEl, input, zone, statusEl);
 
   return {
     element: wrapper,

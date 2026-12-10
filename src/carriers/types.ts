@@ -54,6 +54,11 @@ export interface ImageTransformOptions {
   readonly applyExifOrientation?: boolean;
 }
 
+export interface CarrierCodecCallOptions {
+  readonly signal?: AbortSignal;
+  readonly maxDurationMs?: number;
+}
+
 export interface CarrierExportOptions {
   readonly format: QualifiedCarrierFormat;
   /** Bits per RGB channel for PNG/BMP (`1` or `2`; default `1`). Ignored for JPEG (`1` bit/AC coeff). */
@@ -70,6 +75,8 @@ export interface CarrierExportOptions {
   readonly transform?: ImageTransformOptions;
   /** Optional metadata handling & compatibility profile plan (defaults to `"strip-all"`). */
   readonly metadataPlan?: MetadataExportPlan;
+  /** Optional cooperative codec time limit in milliseconds. */
+  readonly maxDurationMs?: number;
 }
 
 export interface CarrierInspection {
@@ -117,8 +124,8 @@ export interface CarrierAdapter {
   readonly mimeType: string;
   readonly extensions: readonly string[];
   matchesMagic(bytes: Uint8Array): boolean;
-  inspect(bytes: Uint8Array, signal?: AbortSignal): Result<CarrierInspection>;
-  decodeToRgba8(bytes: Uint8Array, signal?: AbortSignal): Result<DecodedRgbaImage>;
+  inspect(bytes: Uint8Array, signalOrOpts?: AbortSignal | CarrierCodecCallOptions): Result<CarrierInspection>;
+  decodeToRgba8(bytes: Uint8Array, signalOrOpts?: AbortSignal | CarrierCodecCallOptions): Result<DecodedRgbaImage>;
   embed(
     sourceBytes: Uint8Array,
     envelopeBytes: Uint8Array,
@@ -128,7 +135,11 @@ export interface CarrierAdapter {
   ): Result<CarrierEmbedResult>;
   extract(
     carrierBytes: Uint8Array,
-    options?: { readonly placementKey?: string; readonly signal?: AbortSignal },
+    options?: {
+      readonly placementKey?: string;
+      readonly signal?: AbortSignal;
+      readonly maxDurationMs?: number;
+    },
     onProgress?: (fraction: number, stage: string) => void,
   ): Result<CarrierExtractResult>;
 }
