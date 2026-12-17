@@ -65,11 +65,27 @@ function sha256File(filePath) {
 // ---------------------------------------------------------------------------
 
 function writeOctalField(buf, offset, length, value) {
-  const oct = value.toString(8).padStart(length - 1, "0");
+  if (!Number.isInteger(value) || value < 0) {
+    throw new RangeError(`ustar octal field value must be a non-negative integer (got ${String(value)})`);
+  }
+  const maxDigits = length - 1;
+  const maxValue = 8 ** maxDigits - 1;
+  if (value > maxValue) {
+    throw new RangeError(
+      `ustar octal field value ${value} exceeds ${maxDigits}-digit octal maximum (${maxValue})`,
+    );
+  }
+  const oct = value.toString(8).padStart(maxDigits, "0");
+  if (oct.length !== maxDigits) {
+    throw new RangeError(`ustar octal field encoding overflow for value ${value}`);
+  }
   buf.write(`${oct}\0`, offset, length, "ascii");
 }
 
 function splitUstarPath(archivePath) {
+  if (archivePath.includes("\0")) {
+    throw new RangeError(`Archive path contains NUL byte: ${archivePath}`);
+  }
   const fullBytes = Buffer.from(archivePath, "utf8");
   if (fullBytes.length <= 100) {
     return { name: archivePath, prefix: "" };
@@ -106,6 +122,9 @@ function createUstarHeader(archivePath, size, isDir) {
   }
   let sum = 0;
   for (let i = 0; i < 512; i++) sum += hdr[i];
+  if (sum > 0o777777) {
+    throw new RangeError(`ustar header checksum ${sum} exceeds 6-digit octal limit`);
+  }
   const sumStr = `${sum.toString(8).padStart(6, "0")}\0 `;
   hdr.write(sumStr, 148, 8, "ascii");
   return hdr;
@@ -172,25 +191,54 @@ function crc32Bytes(buf) {
 
 const FIXED_DOS_TIME = 0x0000; // 00:00:00
 const FIXED_DOS_DATE = ((2026 - 1980) << 9) | (1 << 5) | 1; // 2026-01-01
+const ZIP_MAX_UINT16 = 0xffff;
+const ZIP_MAX_UINT32 = 0xffffffff;
+
+function assertZipBound(label, value, max) {
+  if (!Number.isInteger(value) || value < 0 || value > max) {
+    throw new RangeError(`ZIP32 ${label} out of range: ${String(value)} (max ${max})`);
+  }
+}
 
 function buildDeterministicZip(stageRoot, prefixName) {
-  const { files } = walkSorted(stageRoot);
+  const { dirs, files } = walkSorted(stageRoot);
+  const entries = [
+    { rel: `${prefixName}/`, fullPath: null, isDir: true },
+    ...dirs.map((d) => ({ rel: `${prefixName}/${d}/`, fullPath: null, isDir: true })),
+    ...files.map((f) => ({ rel: `${prefixName}/${f}`, fullPath: join(stageRoot, f), isDir: false })),
+  ].sort((a, b) => asciiCompare(a.rel, b.rel));
+
+  assertZipBound("entry count", entries.length, ZIP_MAX_UINT16);
+
   const localParts = [];
   const centralParts = [];
   let offset = 0;
 
-  for (const rel of files) {
-    const archiveName = `${prefixName}/${rel}`;
+  for (const entry of entries) {
+    const archiveName = entry.rel;
+    if (archiveName.includes("\0")) {
+      throw new RangeError(`ZIP entry path contains NUL byte: ${archiveName}`);
+    }
     const nameBuf = Buffer.from(archiveName, "utf8");
-    const rawData = readFileSync(join(stageRoot, rel));
-    const compressed = deflateRawSync(rawData, { level: 9 });
-    const crc = crc32Bytes(rawData);
+    assertZipBound(`filename length (${archiveName})`, nameBuf.length, ZIP_MAX_UINT16);
+    assertZipBound(`local header offset (${archiveName})`, offset, ZIP_MAX_UINT32);
+
+    const rawData = entry.isDir ? Buffer.alloc(0) : readFileSync(entry.fullPath);
+    const compressed = entry.isDir ? Buffer.alloc(0) : deflateRawSync(rawData, { level: 9 });
+    const compressionMethod = entry.isDir ? 0 : 8; // 0 = STORE (dir), 8 = DEFLATE (file)
+    const crc = entry.isDir ? 0 : crc32Bytes(rawData);
+    const externalAttrs = entry.isDir
+      ? (((0o040755 << 16) | 0x10) >>> 0) // Unix drwxr-xr-x + DOS directory bit
+      : ((0o100644 << 16) >>> 0); // Unix regular file rw-r--r--
+
+    assertZipBound(`uncompressed size (${archiveName})`, rawData.length, ZIP_MAX_UINT32);
+    assertZipBound(`compressed size (${archiveName})`, compressed.length, ZIP_MAX_UINT32);
 
     const localHdr = Buffer.alloc(30 + nameBuf.length);
     localHdr.writeUInt32LE(0x04034b50, 0);
     localHdr.writeUInt16LE(20, 4); // version needed: 2.0
     localHdr.writeUInt16LE(0x0800, 6); // UTF-8 filename flag
-    localHdr.writeUInt16LE(8, 8); // compression method: DEFLATE
+    localHdr.writeUInt16LE(compressionMethod, 8);
     localHdr.writeUInt16LE(FIXED_DOS_TIME, 10);
     localHdr.writeUInt16LE(FIXED_DOS_DATE, 12);
     localHdr.writeUInt32LE(crc, 14);
@@ -205,7 +253,7 @@ function buildDeterministicZip(stageRoot, prefixName) {
     centralHdr.writeUInt16LE((3 << 8) | 20, 4); // Unix create system + 2.0
     centralHdr.writeUInt16LE(20, 6); // version needed
     centralHdr.writeUInt16LE(0x0800, 8); // UTF-8 flag
-    centralHdr.writeUInt16LE(8, 10); // DEFLATE
+    centralHdr.writeUInt16LE(compressionMethod, 10);
     centralHdr.writeUInt16LE(FIXED_DOS_TIME, 12);
     centralHdr.writeUInt16LE(FIXED_DOS_DATE, 14);
     centralHdr.writeUInt32LE(crc, 16);
@@ -216,7 +264,7 @@ function buildDeterministicZip(stageRoot, prefixName) {
     centralHdr.writeUInt16LE(0, 32); // comment length
     centralHdr.writeUInt16LE(0, 34); // disk number
     centralHdr.writeUInt16LE(0, 36); // internal attrs
-    centralHdr.writeUInt32LE((0o100644 << 16) >>> 0, 38); // regular file rw-r--r--
+    centralHdr.writeUInt32LE(externalAttrs, 38);
     centralHdr.writeUInt32LE(offset, 42);
     nameBuf.copy(centralHdr, 46);
 
@@ -226,12 +274,15 @@ function buildDeterministicZip(stageRoot, prefixName) {
   }
 
   const centralDir = Buffer.concat(centralParts);
+  assertZipBound("central directory offset", offset, ZIP_MAX_UINT32);
+  assertZipBound("central directory size", centralDir.length, ZIP_MAX_UINT32);
+
   const eocd = Buffer.alloc(22);
   eocd.writeUInt32LE(0x06054b50, 0);
   eocd.writeUInt16LE(0, 4);
   eocd.writeUInt16LE(0, 6);
-  eocd.writeUInt16LE(files.length, 8);
-  eocd.writeUInt16LE(files.length, 10);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
   eocd.writeUInt32LE(centralDir.length, 12);
   eocd.writeUInt32LE(offset, 16);
   eocd.writeUInt16LE(0, 20);
@@ -282,11 +333,19 @@ HTTP server (with network disabled if desired):
 
   python3 -m http.server 8080 --bind 127.0.0.1
 
-Then open either entrypoint in your browser or Tor Browser (Standard or Safer
-security level):
+Then open either entrypoint in a standard offline or air-gapped browser
+(Firefox, Chromium, or Safari) on loopback:
 
   - Full Application:     http://127.0.0.1:8080/
   - Standalone Extractor: http://127.0.0.1:8080/extract.html
+
+Tor Browser Note:
+  Tor Browser routes requests through its Tor SOCKS proxy by default (blocking
+  direct loopback 127.0.0.1 access) and its Safer security level disables
+  JavaScript on plain-HTTP (non-HTTPS) origins such as http://127.0.0.1.
+  Use a standard offline/air-gapped browser for local loopback 127.0.0.1, or
+  open GhostEnvelope in Tor Browser (Standard or Safer) over HTTPS or a .onion
+  address where JavaScript runs without WebAssembly or Canvas pixel readback.
 
 3. Security & Privacy Notes
 ---------------------------

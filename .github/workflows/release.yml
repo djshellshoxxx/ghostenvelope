@@ -7,16 +7,34 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build-and-verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
+    outputs:
+      sha256sums_b64: ${{ steps.record-sums.outputs.sha256sums_b64 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version-file: .nvmrc
           cache: npm
+      - name: Verify release tag matches package.json version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          set -euo pipefail
+          EXPECTED_TAG="v$(node -p 'JSON.parse(require("fs").readFileSync("package.json", "utf8")).version')"
+          if [ "${GITHUB_REF_NAME}" != "${EXPECTED_TAG}" ]; then
+            echo "Release tag ${GITHUB_REF_NAME} does not match package.json version (${EXPECTED_TAG})."
+            exit 1
+          fi
+          echo "Release tag ${GITHUB_REF_NAME} matches package.json version."
       - name: Install dependencies reproducibly (scripts disabled)
         run: npm ci --ignore-scripts
       - name: Run full static & unit/fuzz verification
@@ -26,6 +44,11 @@ jobs:
           npm run check:boundaries
           npm run check:licenses
           npm test
+      - name: Audit production dependencies
+        run: npm audit --audit-level=high
+      - name: Secret-pattern check on tracked source
+        run: |
+          ! grep -rnE 'BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|ghp_[A-Za-z0-9]{36}|AKIA[0-9A-Z]{16}' src/ scripts/ .github/
       - name: Build deterministic offline release and verify 2-pass reproducibility
         run: |
           npm run build
@@ -34,6 +57,7 @@ jobs:
           (cd dist-offline && sha256sum -c SHA256SUMS.txt)
           cp dist-offline/SHA256SUMS.txt /tmp/ge-rel-sums-1.txt
           npm run build:offline
+          npm run check:dist
           diff -u /tmp/ge-rel-sums-1.txt dist-offline/SHA256SUMS.txt
           rm -rf /tmp/ge-rel-tar /tmp/ge-rel-zip /tmp/ge-rel-sums-1.txt
           mkdir -p /tmp/ge-rel-tar /tmp/ge-rel-zip
@@ -42,6 +66,20 @@ jobs:
           python3 -m zipfile -e dist-offline/ghostenvelope-offline.zip /tmp/ge-rel-zip
           (cd /tmp/ge-rel-zip/ghostenvelope-offline && sha256sum -c MANIFEST.sha256)
           rm -rf /tmp/ge-rel-tar /tmp/ge-rel-zip
+      - name: Record verified SHA256SUMS.txt for publish-release parity check
+        id: record-sums
+        run: |
+          set -euo pipefail
+          SUMS_B64="$(base64 -w 0 dist-offline/SHA256SUMS.txt)"
+          echo "sha256sums_b64=${SUMS_B64}" >> "${GITHUB_OUTPUT}"
+      - name: Install Playwright browsers
+        run: npx playwright install --with-deps chromium firefox webkit
+      - name: Run 3-browser PNG worker qualification
+        run: npm run test:browser
+      - name: Run full 3-browser E2E qualification suite
+        env:
+          E2E_BROWSERS: all
+        run: npm run test:e2e
 
   publish-release:
     needs: build-and-verify
@@ -52,18 +90,34 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version-file: .nvmrc
           cache: npm
+      - name: Verify release tag matches package.json version
+        run: |
+          set -euo pipefail
+          EXPECTED_TAG="v$(node -p 'JSON.parse(require("fs").readFileSync("package.json", "utf8")).version')"
+          if [ "${GITHUB_REF_NAME}" != "${EXPECTED_TAG}" ]; then
+            echo "Release tag ${GITHUB_REF_NAME} does not match package.json version (${EXPECTED_TAG})."
+            exit 1
+          fi
       - name: Install dependencies reproducibly (scripts disabled)
         run: npm ci --ignore-scripts
-      - name: Build reproducible offline release artifacts
+      - name: Build reproducible offline release artifacts and verify SHA256SUMS parity
+        env:
+          VERIFIED_SUMS_B64: ${{ needs.build-and-verify.outputs.sha256sums_b64 }}
         run: |
+          set -euo pipefail
           npm run build
           npm run build:offline
           npm run check:dist
           (cd dist-offline && sha256sum -c SHA256SUMS.txt)
+          printf '%s' "${VERIFIED_SUMS_B64}" | base64 -d > /tmp/verified-sha256sums.txt
+          diff -u /tmp/verified-sha256sums.txt dist-offline/SHA256SUMS.txt
+          rm -f /tmp/verified-sha256sums.txt
       - name: Create or update GitHub Release with SHA-256 verified offline assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

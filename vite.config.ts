@@ -23,10 +23,26 @@ const COMMON_SECURITY_HEADERS = {
   "Referrer-Policy": "no-referrer",
 };
 
-function computeSriIntegrity(
-  bundle: Record<string, { type: "chunk"; code: string } | { type: "asset"; source: string | Uint8Array }>,
-  fileName: string,
-): string {
+type BundleChunk = {
+  type: "chunk";
+  code: string;
+  imports: string[];
+  dynamicImports: string[];
+  referencedFiles: string[];
+};
+
+type BundleAsset = {
+  type: "asset";
+  source: string | Uint8Array;
+};
+
+type BundleRecord = Record<string, BundleChunk | BundleAsset>;
+
+function asciiCompare(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function computeSriIntegrity(bundle: BundleRecord, fileName: string): string {
   const item = bundle[fileName];
   if (!item) {
     throw new Error(`Missing bundle artifact "${fileName}" while computing SRI hash.`);
@@ -52,6 +68,27 @@ function withIntegrityAndCrossorigin(tag: string, integrity: string): string {
   return cleaned;
 }
 
+function collectTransitiveStaticChunks(bundle: BundleRecord, entryFiles: readonly string[]): string[] {
+  const visited = new Set<string>(entryFiles);
+  const transitive = new Set<string>();
+  const queue = [...entryFiles];
+
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    const item = bundle[current];
+    if (!item || item.type !== "chunk") continue;
+    for (const imported of item.imports) {
+      if (!visited.has(imported)) {
+        visited.add(imported);
+        transitive.add(imported);
+        queue.push(imported);
+      }
+    }
+  }
+
+  return [...transitive].sort(asciiCompare);
+}
+
 function injectProductionCspAndWorkerPreloads(): Plugin {
   return {
     name: "ghostenvelope-production-csp",
@@ -72,15 +109,14 @@ function injectProductionCspAndWorkerPreloads(): Plugin {
           throw new Error(`Missing build bundle context for ${ctx.path || "HTML entrypoint"}.`);
         }
 
-        const bundle = ctx.bundle as Record<
-          string,
-          { type: "chunk"; code: string } | { type: "asset"; source: string | Uint8Array }
-        >;
+        const bundle = ctx.bundle as unknown as BundleRecord;
+        const entryScriptFiles: string[] = [];
 
         // Compute SHA-384 SRI hashes for emitted <script src="./assets/..."> and <link rel="stylesheet" href="./assets/...">
         out = out.replace(/<script\b[^>]*>/gi, (tag) => {
           const srcMatch = tag.match(/\bsrc\s*=\s*["']\.\/(assets\/[^"']+)["']/i);
           if (!srcMatch?.[1]) return tag;
+          entryScriptFiles.push(srcMatch[1]);
           const sri = computeSriIntegrity(bundle, srcMatch[1]);
           return withIntegrityAndCrossorigin(tag, sri);
         });
@@ -93,13 +129,15 @@ function injectProductionCspAndWorkerPreloads(): Plugin {
           return withIntegrityAndCrossorigin(tag, sri);
         });
 
+        const transitiveChunks = collectTransitiveStaticChunks(bundle, entryScriptFiles);
+
         const cryptoWorkers = Object.keys(bundle)
           .filter((f) => /^assets\/crypto-worker-[A-Za-z0-9_-]+\.js$/.test(f))
-          .sort();
+          .sort(asciiCompare);
         const stegoWorkers = Object.keys(bundle)
           .filter((f) => /^assets\/stego-worker-[A-Za-z0-9_-]+\.js$/.test(f))
-          .sort();
-        const workerFiles = [...cryptoWorkers, ...stegoWorkers].sort();
+          .sort(asciiCompare);
+        const workerFiles = [...cryptoWorkers, ...stegoWorkers].sort(asciiCompare);
 
         if (cryptoWorkers.length !== 1 || stegoWorkers.length !== 1 || workerFiles.length !== 2) {
           throw new Error(
@@ -107,20 +145,66 @@ function injectProductionCspAndWorkerPreloads(): Plugin {
           );
         }
 
-        const workerPreloads = workerFiles.map((fileName) => {
+        const preloadTargets = [...new Set([...transitiveChunks, ...workerFiles])].sort(asciiCompare);
+        const preloadTags = preloadTargets.map((fileName) => {
           const sri = computeSriIntegrity(bundle, fileName);
           return `  <link rel="modulepreload" href="./${fileName}" integrity="${sri}" crossorigin="anonymous">`;
         });
-        out = out.replace("</head>", `${workerPreloads.join("\n")}\n</head>`);
+        out = out.replace("</head>", `${preloadTags.join("\n")}\n</head>`);
         return out;
       },
     },
   };
 }
 
+function pruneUnreferencedDecodeWorkers(): Plugin {
+  return {
+    name: "ghostenvelope-prune-unreferenced-decode-worker",
+    apply: "build",
+    enforce: "post",
+    generateBundle(_options, rawBundle) {
+      const bundle = rawBundle as unknown as BundleRecord;
+      const candidates = Object.keys(bundle).filter((f) =>
+        /^assets\/decode-worker-[A-Za-z0-9_-]+\.js$/.test(f),
+      );
+      for (const candidate of candidates) {
+        const baseName = candidate.slice(candidate.lastIndexOf("/") + 1);
+        let referenced = false;
+        for (const [otherName, item] of Object.entries(bundle)) {
+          if (otherName === candidate) continue;
+          if (item.type === "chunk") {
+            if (
+              item.imports.includes(candidate) ||
+              item.dynamicImports.includes(candidate) ||
+              item.referencedFiles.includes(candidate) ||
+              item.code.includes(candidate) ||
+              item.code.includes(baseName)
+            ) {
+              referenced = true;
+              break;
+            }
+          } else {
+            const text =
+              typeof item.source === "string"
+                ? item.source
+                : Buffer.from(item.source).toString("utf8");
+            if (text.includes(candidate) || text.includes(baseName)) {
+              referenced = true;
+              break;
+            }
+          }
+        }
+        if (!referenced) {
+          delete bundle[candidate];
+        }
+      }
+    },
+  };
+}
+
 export default defineConfig({
   base: "./",
-  plugins: [injectProductionCspAndWorkerPreloads()],
+  plugins: [injectProductionCspAndWorkerPreloads(), pruneUnreferencedDecodeWorkers()],
   server: {
     headers: COMMON_SECURITY_HEADERS,
   },
