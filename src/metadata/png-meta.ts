@@ -32,7 +32,11 @@ import {
   sanitizeMetadataPreview,
   type ParsedExif,
 } from "./exif.js";
-import { isForbiddenFabricationKey, isLocationMetadataKey } from "./key-guard.js";
+import {
+  containsForbiddenMetadataValue,
+  isForbiddenFabricationKey,
+  isLocationMetadataKey,
+} from "./key-guard.js";
 import type { MetadataCategory, MetadataField, RawPngAncillaryChunk } from "./types.js";
 
 export const MAX_PNG_TEXT_CHUNK_BYTES = 4_096;
@@ -64,7 +68,7 @@ const AI_WORKFLOW_KEYS = new Set<string>([
 const SOFTWARE_KEYS = new Set<string>(["software", "source", "creation software", "generator"]);
 
 const FORBIDDEN_UTF8_TEXT_CONTROL_RE =
-  /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u;
+  /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060\u2066-\u2069\ufeff\u{e0000}-\u{e007f}]/u;
 
 export interface PngPhysInfo {
   readonly pixelsPerUnitX: number;
@@ -186,7 +190,7 @@ export function isValidPngLatin1Text(text: string): boolean {
       code === 0x09 ||
       code === 0x0a ||
       (code >= 0x20 && code <= 0x7e) ||
-      (code >= 0xa0 && code <= 0xff);
+      (code >= 0xa0 && code <= 0xff && code !== 0xad);
     if (!valid) return false;
   }
   return true;
@@ -521,10 +525,11 @@ export function extractPngMetadataFields(
             });
           } else {
             const rawVal = decodeLatin1(bytes, nulPos + 1, dataEnd);
+            const hasForbiddenVal = containsForbiddenMetadataValue(rawVal);
             pushField({
               key: `PNG:tEXt:${safeKey}`,
-              category: cls.category,
-              sensitive: cls.sensitive,
+              category: hasForbiddenVal && !cls.sensitive ? "identifier-sensitive" : cls.category,
+              sensitive: cls.sensitive || hasForbiddenVal,
               value: sanitizeMetadataPreview(rawVal),
               rawValue: rawVal,
               container: "png-text",
@@ -606,10 +611,11 @@ export function extractPngMetadataFields(
                     );
                   }
                 } else {
+                  const hasForbiddenVal = containsForbiddenMetadataValue(decoded);
                   pushField({
                     key: `PNG:iTXt:${safeKey}`,
-                    category: cls.category,
-                    sensitive: cls.sensitive,
+                    category: hasForbiddenVal && !cls.sensitive ? "identifier-sensitive" : cls.category,
+                    sensitive: cls.sensitive || hasForbiddenVal,
                     value: sanitizeMetadataPreview(decoded),
                     rawValue: decoded,
                     container: "png-itxt",
