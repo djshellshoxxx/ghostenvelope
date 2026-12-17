@@ -588,7 +588,7 @@ export function planMetadataExport(
   // Mode 2 & Mode 3: "preserve-safe" and "preserve-genuine-raw"
   // =========================================================================
   if (mode === "preserve-safe" || mode === "preserve-genuine-raw") {
-    const preservedPngTextDiffIndices = new Map<string, number[]>();
+    const preservedPngTextDiffIndex = new Map<string, number>();
     if (mode === "preserve-genuine-raw") {
       warnings.push(
         "Preserve Genuine Raw retains non-sensitive source metadata and may reveal tool or workflow details. Sensitive fields remain stripped unless individually confirmed.",
@@ -1496,12 +1496,22 @@ export function planMetadataExport(
           }
           upsertPngText(bare, normalizedText);
           const lowerKey = bare.toLowerCase();
-          let diffIndices = preservedPngTextDiffIndices.get(lowerKey);
-          if (!diffIndices) {
-            diffIndices = [];
-            preservedPngTextDiffIndices.set(lowerKey, diffIndices);
+          const prevDiffIdx = preservedPngTextDiffIndex.get(lowerKey);
+          if (prevDiffIdx !== undefined) {
+            const superseded = diff[prevDiffIdx];
+            if (superseded) {
+              diff[prevDiffIdx] = {
+                key: superseded.key,
+                category: superseded.category,
+                sensitive: superseded.sensitive,
+                sourceValue: superseded.sourceValue,
+                status: "removed",
+                reason:
+                  "Superseded by a later duplicate case-insensitive PNG text chunk with the same keyword.",
+              };
+            }
           }
-          diffIndices.push(diff.length);
+          preservedPngTextDiffIndex.set(lowerKey, diff.length);
           diff.push({
             key: f.key,
             category: f.category,
@@ -1678,20 +1688,19 @@ export function planMetadataExport(
         for (const dropped of droppedEntries) {
           const lowerKey = dropped.keyword.toLowerCase();
           pngTextIndexByLowerKey.delete(lowerKey);
-          const diffIndices = preservedPngTextDiffIndices.get(lowerKey);
-          if (diffIndices) {
-            for (const diffIdx of diffIndices) {
-              const existing = diff[diffIdx];
-              if (existing) {
-                diff[diffIdx] = {
-                  key: existing.key,
-                  category: existing.category,
-                  sensitive: existing.sensitive,
-                  sourceValue: existing.sourceValue,
-                  status: "removed",
-                  reason: `PNG ancillary chunk budget (${MAX_PNG_ANCILLARY_EMIT_CHUNKS} chunks max) exceeded; excess source text chunk dropped.`,
-                };
-              }
+          const diffIdx = preservedPngTextDiffIndex.get(lowerKey);
+          if (diffIdx !== undefined) {
+            preservedPngTextDiffIndex.delete(lowerKey);
+            const existing = diff[diffIdx];
+            if (existing) {
+              diff[diffIdx] = {
+                key: existing.key,
+                category: existing.category,
+                sensitive: existing.sensitive,
+                sourceValue: existing.sourceValue,
+                status: "removed",
+                reason: `PNG ancillary chunk budget (${MAX_PNG_ANCILLARY_EMIT_CHUNKS} chunks max) exceeded; excess source text chunk dropped.`,
+              };
             }
           }
           removePngTextOutputFieldByLowerKey(lowerKey);

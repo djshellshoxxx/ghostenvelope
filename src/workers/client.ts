@@ -344,6 +344,78 @@ function invalidTimeoutErr<T = never>(): Result<T> {
   );
 }
 
+const arrayBufferByteLengthGetter = Object.getOwnPropertyDescriptor(
+  ArrayBuffer.prototype,
+  "byteLength",
+)?.get;
+const sharedArrayBufferByteLengthGetter =
+  typeof SharedArrayBuffer === "function"
+    ? Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, "byteLength")?.get
+    : undefined;
+const dataViewBufferGetter = Object.getOwnPropertyDescriptor(DataView.prototype, "buffer")?.get;
+const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype) as object | null;
+const typedArrayBufferGetter = typedArrayPrototype
+  ? Object.getOwnPropertyDescriptor(typedArrayPrototype, "buffer")?.get
+  : undefined;
+
+function isRawSharedArrayBuffer(value: unknown): boolean {
+  if (value === null || typeof value !== "object" || !sharedArrayBufferByteLengthGetter) {
+    return false;
+  }
+  try {
+    sharedArrayBufferByteLengthGetter.call(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isPlainArrayBuffer(value: unknown): boolean {
+  if (value === null || typeof value !== "object" || !arrayBufferByteLengthGetter) {
+    return false;
+  }
+  try {
+    arrayBufferByteLengthGetter.call(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function getArrayBufferViewBacking(value: ArrayBufferView): ArrayBufferLike | undefined {
+  if (dataViewBufferGetter) {
+    try {
+      return dataViewBufferGetter.call(value) as ArrayBufferLike;
+    } catch {
+      // Not a DataView; fall through to TypedArray backing getter.
+    }
+  }
+  if (typedArrayBufferGetter) {
+    try {
+      return typedArrayBufferGetter.call(value) as ArrayBufferLike;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Cross-realm safe check returning `true` for raw `SharedArrayBuffer` objects
+ * or any `ArrayBufferView` (`TypedArray` or `DataView`) backed by a `SharedArrayBuffer`.
+ * Returns `false` for plain `ArrayBuffer`-backed views (including `DataView`),
+ * plain `ArrayBuffer`s, and non-buffer values.
+ */
+function isSharedArrayBufferBacking(value: unknown): boolean {
+  if (value === null || typeof value !== "object") return false;
+  if (isRawSharedArrayBuffer(value)) return true;
+  if (!ArrayBuffer.isView(value)) return false;
+  const backing = getArrayBufferViewBacking(value);
+  if (!backing) return false;
+  if (isRawSharedArrayBuffer(backing)) return true;
+  return !isPlainArrayBuffer(backing);
+}
+
 // --- Timeout & O(1) KDF-header peeking helpers ---
 
 function resolveTimeoutMs(
@@ -2889,7 +2961,17 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
 
       if (embedOpts !== undefined && embedOpts !== null && typeof embedOpts === "object") {
         const chunks = embedOpts.ancillaryChunks;
-        if (Array.isArray(chunks)) {
+        if (chunks !== undefined) {
+          if (isSharedArrayBufferBacking(chunks)) {
+            return sharedInputErr();
+          }
+          if (!Array.isArray(chunks)) {
+            return err(
+              "MALFORMED_CARRIER",
+              "INVALID_ANCILLARY_CHUNKS",
+              "PNG ancillary chunks must be an array.",
+            );
+          }
           if (chunks.length > APP_PNG_LIMITS.maxChunks - 3) {
             return err(
               "RESOURCE_LIMIT",
@@ -2900,20 +2982,34 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
           let ancillaryTotalBytes = 0;
           for (let i = 0; i < chunks.length; i++) {
             const ch = chunks[i];
-            if (ch !== null && typeof ch === "object" && ch.data !== undefined) {
-              if (isUint8Array(ch.data)) {
-                if (isSharedBuffer(ch.data)) return sharedInputErr();
-                ancillaryTotalBytes += 12 + ch.data.byteLength;
-                if (ancillaryTotalBytes > APP_PNG_LIMITS.maxFileBytes) {
-                  return err(
-                    "RESOURCE_LIMIT",
-                    "FILE_TOO_LARGE",
-                    "Ancillary chunk bytes exceed PNG file size limit.",
-                  );
-                }
-              } else if (ArrayBuffer.isView(ch.data) && isSharedBuffer(ch.data)) {
-                return sharedInputErr();
-              }
+            if (isSharedArrayBufferBacking(ch)) {
+              return sharedInputErr();
+            }
+            if (ch === null || typeof ch !== "object" || Array.isArray(ch)) {
+              return err(
+                "MALFORMED_CARRIER",
+                "INVALID_ANCILLARY_CHUNK",
+                "Ancillary chunk entry must be an object.",
+              );
+            }
+            if (isSharedArrayBufferBacking(ch.type) || isSharedArrayBufferBacking(ch.data)) {
+              return sharedInputErr();
+            }
+            if (!isUint8Array(ch.data)) {
+              return err(
+                "UNSUPPORTED_FORMAT",
+                "NOT_BYTES",
+                "Ancillary chunk data must be a non-shared Uint8Array.",
+              );
+            }
+            if (isSharedBuffer(ch.data)) return sharedInputErr();
+            ancillaryTotalBytes += 12 + ch.data.byteLength;
+            if (ancillaryTotalBytes > APP_PNG_LIMITS.maxFileBytes) {
+              return err(
+                "RESOURCE_LIMIT",
+                "FILE_TOO_LARGE",
+                "Ancillary chunk bytes exceed PNG file size limit.",
+              );
             }
           }
         }

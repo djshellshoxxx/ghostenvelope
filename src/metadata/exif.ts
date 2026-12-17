@@ -25,6 +25,7 @@ import {
   ok,
   type Result,
 } from "../shared/index.js";
+import { containsForbiddenMetadataValue } from "./key-guard.js";
 import type { MetadataCategory, MetadataField } from "./types.js";
 
 export const MAX_EXIF_PARSE_BYTES = APP_JPEG_LIMITS.maxExifBytes; // 65_536
@@ -652,10 +653,11 @@ export function parseExifTiff(tiffBytes: Uint8Array): Result<ParsedExif> {
       const capLen = Math.min(entry.byteLength, MAX_EXIF_ASCII_TAG_BYTES);
       const rawText = decodeExifAsciiBytes(tiff.subarray(entry.valueOffset, entry.valueOffset + capLen));
       const preview = sanitizeMetadataPreview(rawText);
+      const hasForbiddenVal = containsForbiddenMetadataValue(rawText);
       pushField({
         key: desc.key,
-        category: desc.category,
-        sensitive: desc.sensitive,
+        category: hasForbiddenVal ? "identifier-sensitive" : desc.category,
+        sensitive: desc.sensitive || hasForbiddenVal,
         value: preview,
         ...(allowRawValue ? { rawValue: rawText } : {}),
         tagId: entry.tag,

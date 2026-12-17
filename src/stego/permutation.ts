@@ -15,9 +15,10 @@ import {
 } from "../crypto/index.js";
 import { err, ok, wipeBytes, type Result } from "../shared/index.js";
 import {
-  buildEligiblePixelRowPrefixSums,
-  resolveEligiblePixelIndexFromRowPrefixSums,
-  type EligiblePixelRowIndex,
+  ELIGIBLE_PIXEL_BLOCK_SIZE,
+  buildEligiblePixelBlockPrefixSums,
+  resolveEligiblePixelIndexFromBlockPrefixSums,
+  type EligiblePixelBlockIndex,
 } from "./capacity.js";
 
 const utf8Encoder = new TextEncoder();
@@ -154,8 +155,8 @@ export class SparsePixelPermutation implements PixelSequence {
   private readonly chachaNonce: Uint8Array;
   private readonly eligiblePixels: number;
   private readonly eligibleIndices: Uint32Array | null;
-  private readonly eligibleRowIndex: EligiblePixelRowIndex | null;
-  private readonly ownsRowIndex: boolean;
+  private readonly eligibleBlockIndex: EligiblePixelBlockIndex | null;
+  private readonly ownsBlockIndex: boolean;
   private swapKeys: Uint32Array = new Uint32Array(0);
   private swapVals: Uint32Array = new Uint32Array(0);
   private swapUsed: Uint8Array = new Uint8Array(0);
@@ -172,8 +173,8 @@ export class SparsePixelPermutation implements PixelSequence {
     chachaKey: Uint8Array,
     chachaNonce: Uint8Array,
     eligiblePixels: number,
-    eligibleIndices: Uint32Array | EligiblePixelRowIndex | null = null,
-    ownsRowIndex = false,
+    eligibleIndices: Uint32Array | EligiblePixelBlockIndex | null = null,
+    ownsBlockIndex = false,
   ) {
     if (chachaKey.length !== 32) {
       throw new RangeError("ChaCha20 permutation key must be 32 bytes.");
@@ -193,22 +194,23 @@ export class SparsePixelPermutation implements PixelSequence {
         throw new RangeError("eligibleIndices length must match eligiblePixels.");
       }
       this.eligibleIndices = eligibleIndices;
-      this.eligibleRowIndex = null;
-      this.ownsRowIndex = false;
+      this.eligibleBlockIndex = null;
+      this.ownsBlockIndex = false;
     } else if (eligibleIndices !== null) {
+      const expectedBlocks = Math.ceil(eligibleIndices.totalPixels / ELIGIBLE_PIXEL_BLOCK_SIZE);
       if (
         eligibleIndices.eligiblePixels !== eligiblePixels ||
-        eligibleIndices.rowPrefixSums.length !== eligibleIndices.height
+        eligibleIndices.blockPrefixSums.length !== expectedBlocks
       ) {
-        throw new RangeError("eligibleRowIndex metadata must match eligiblePixels.");
+        throw new RangeError("eligibleBlockIndex metadata must match eligiblePixels.");
       }
       this.eligibleIndices = null;
-      this.eligibleRowIndex = eligibleIndices;
-      this.ownsRowIndex = ownsRowIndex;
+      this.eligibleBlockIndex = eligibleIndices;
+      this.ownsBlockIndex = ownsBlockIndex;
     } else {
       this.eligibleIndices = null;
-      this.eligibleRowIndex = null;
-      this.ownsRowIndex = false;
+      this.eligibleBlockIndex = null;
+      this.ownsBlockIndex = false;
     }
     this.chachaKey = new Uint8Array(chachaKey);
     this.chachaNonce = new Uint8Array(chachaNonce);
@@ -425,15 +427,15 @@ export class SparsePixelPermutation implements PixelSequence {
   /**
    * Yield the next permuted RGBA8 pixel index in `[0, width * height)`,
    * using the identity fast-path when `eligibleIndices === null` and
-   * `eligibleRowIndex === null`, or compact row prefix-sum binary search.
+   * `eligibleBlockIndex === null`, or compact 64-pixel block prefix-sum binary search.
    */
   nextPixelIndex(): number {
     const ord = this.nextEligibleOrdinal();
     if (this.eligibleIndices !== null) {
       return this.eligibleIndices[ord]!;
     }
-    if (this.eligibleRowIndex !== null) {
-      return resolveEligiblePixelIndexFromRowPrefixSums(this.eligibleRowIndex, ord);
+    if (this.eligibleBlockIndex !== null) {
+      return resolveEligiblePixelIndexFromBlockPrefixSums(this.eligibleBlockIndex, ord);
     }
     return ord;
   }
@@ -453,8 +455,8 @@ export class SparsePixelPermutation implements PixelSequence {
     this.swapCount = 0;
     this.densePerm?.fill(0);
     this.densePerm = null;
-    if (this.ownsRowIndex && this.eligibleRowIndex !== null) {
-      this.eligibleRowIndex.rowPrefixSums.fill(0);
+    if (this.ownsBlockIndex && this.eligibleBlockIndex !== null) {
+      this.eligibleBlockIndex.blockPrefixSums.fill(0);
     }
     this.wiped = true;
   }
@@ -465,7 +467,7 @@ export interface KeyedPermutationParams {
   readonly height: number;
   readonly eligiblePixels: number;
   readonly rgba: Uint8Array;
-  readonly eligibleIndices?: Uint32Array | EligiblePixelRowIndex | null;
+  readonly eligibleIndices?: Uint32Array | EligiblePixelBlockIndex | null;
   readonly placementKey: string;
   readonly signal?: AbortSignal;
 }
@@ -473,8 +475,8 @@ export interface KeyedPermutationParams {
 /**
  * Validate `placementKey` and derive a `SparsePixelPermutation` bound to the
  * cover's dimensions, eligible pixel count `E`, and LSB-invariant `top6Hash`.
- * When `eligibleIndices` is omitted, builds a compact `Uint32Array(height)`
- * (`<= 32 KiB`) row prefix-sum table (or `null` identity fast-path when all opaque).
+ * When `eligibleIndices` is omitted, builds a compact `Uint32Array(Math.ceil(totalPixels / 64))`
+ * (`<= 1 MiB` at 16 Mpx) 64-pixel block prefix-sum table (or `null` identity fast-path when all opaque).
  */
 export function createKeyedPermutation(
   params: KeyedPermutationParams,
@@ -517,18 +519,13 @@ export function createKeyedPermutation(
     const chachaKey = prngSeed.subarray(0, 32);
     const chachaNonce = prngSeed.subarray(32, 44);
 
-    let indexMap: Uint32Array | EligiblePixelRowIndex | null;
-    let ownsRowIndex = false;
+    let indexMap: Uint32Array | EligiblePixelBlockIndex | null;
+    let ownsBlockIndex = false;
     if (params.eligibleIndices !== undefined) {
       indexMap = params.eligibleIndices;
     } else {
-      indexMap = buildEligiblePixelRowPrefixSums(
-        params.rgba,
-        params.width,
-        params.height,
-        params.eligiblePixels,
-      );
-      ownsRowIndex = indexMap !== null;
+      indexMap = buildEligiblePixelBlockPrefixSums(params.rgba, params.eligiblePixels);
+      ownsBlockIndex = indexMap !== null;
     }
 
     return ok(
@@ -537,7 +534,7 @@ export function createKeyedPermutation(
         chachaNonce,
         params.eligiblePixels,
         indexMap,
-        ownsRowIndex,
+        ownsBlockIndex,
       ),
     );
   } finally {

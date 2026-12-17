@@ -772,7 +772,10 @@ export function inspectJpegCarrier(
     return err("CANCELLED", "INSPECT_CANCELLED", "JPEG carrier inspection cancelled.");
   }
 
-  const dctRes = decodeJpegDct(jpegBytes, options);
+  const dctRes = decodeJpegDct(jpegBytes, {
+    ...options,
+    tolerantExif: options?.tolerantExif ?? true,
+  });
   if (!dctRes.ok) return dctRes;
   const dct = dctRes.value;
   try {

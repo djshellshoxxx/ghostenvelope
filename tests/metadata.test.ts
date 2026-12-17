@@ -1980,4 +1980,131 @@ describe("Metadata Inspector, Scrubber & Anti-Fabrication Guards (src/metadata/i
       (globalThis as unknown as { document: Document | undefined }).document = prevDocument;
     }
   });
+
+  it("MEDIUM-4: catches uppercase compat-folded obfuscation, default-namespace RDF/C2PA JSON, EXIF smuggled XMP/C2PA, and reconciles duplicate case-insensitive PNG text diff entries", () => {
+    // 1. Uppercase COMPAT_FOLD_MAP characters fold identically to lowercase before pattern matching
+    const uppercaseObfuscatedSamples = [
+      "ns.adØbe.com/xap",
+      '"cŁaim_generator"',
+      "ADØBE:ns:meta",
+      "ns.aĐobe.com/xap",
+      "ns.aÐobe.com/xap",
+    ];
+    for (const sample of uppercaseObfuscatedSamples) {
+      expect(containsForbiddenMetadataValue(sample), `expected forbidden: ${sample}`).toBe(true);
+      const valRes = validateCustomMetadataEntry({ key: "Description", value: sample });
+      expect(valRes.ok).toBe(false);
+      if (!valRes.ok) {
+        expect(valRes.error.reason).toBe("FORBIDDEN_FABRICATION_FIELD");
+      }
+    }
+
+    // 2. Default-namespace <RDF>/<xmpmeta> and C2PA JSON/delimiter forms are blocked without false positives
+    const newlyBlockedPatterns = [
+      '<RDF xmlns="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><Description/></RDF>',
+      '<xmpmeta xmlns="adobe:ns:meta/">hidden</xmpmeta>',
+      "<myns:xmpmeta>smuggled</myns:xmpmeta>",
+      '{"c2pa":{"manifest":1}}',
+      "{'c2pa': {'claim': true}}",
+      "c2pa_manifest=1",
+      "c2pa:assertions",
+      "c2pa/manifest",
+    ];
+    for (const sample of newlyBlockedPatterns) {
+      expect(containsForbiddenMetadataValue(sample), `expected blocked: ${sample}`).toBe(true);
+      const valRes = validateCustomMetadataEntry({ key: "Comment", value: sample });
+      expect(valRes.ok).toBe(false);
+      if (!valRes.ok) {
+        expect(valRes.error.reason).toBe("FORBIDDEN_FABRICATION_FIELD");
+      }
+    }
+    expect(containsForbiddenMetadataValue("Golden hour landscape over northern mountains")).toBe(false);
+    expect(containsForbiddenMetadataValue("Exported 50mm f/1.8 camera photo")).toBe(false);
+
+    // 3. parseExifTiff flags smuggled XMP/C2PA in EXIF text tags as sensitive + identifier-sensitive
+    const smuggledExif = buildExifTiff(
+      {
+        imageDescription: '<RDF xmlns="http://www.w3.org/1999/02/22-rdf-syntax-ns#">',
+        software: '{"c2pa":{"manifest":1}}',
+        make: '"claim_generator":"FakeCam"',
+        model: "Benign Model 100",
+      },
+      { outputWidth: 64, outputHeight: 64 },
+    );
+    expect(smuggledExif.ok).toBe(true);
+    if (!smuggledExif.ok) return;
+    const parsedExif = parseExifTiff(smuggledExif.value);
+    expect(parsedExif.ok).toBe(true);
+    if (!parsedExif.ok) return;
+    expect(parsedExif.value.hasSensitiveFields).toBe(true);
+
+    for (const key of ["EXIF:ImageDescription", "EXIF:Software", "EXIF:Make"] as const) {
+      const f = parsedExif.value.fields.find((field) => field.key === key);
+      expect(f, `expected field ${key}`).toBeDefined();
+      expect(f?.sensitive).toBe(true);
+      expect(f?.category).toBe("identifier-sensitive");
+    }
+    const safeModel = parsedExif.value.fields.find((field) => field.key === "EXIF:Model");
+    expect(safeModel?.sensitive).toBe(false);
+    expect(safeModel?.category).toBe("camera");
+
+    // 4. Duplicate case-insensitive PNG text keys reconcile superseded prior diff entries to "removed"
+    const duplicateSourceFields: readonly MetadataField[] = [
+      {
+        key: "PNG:tEXt:Comment",
+        category: "descriptive",
+        sensitive: false,
+        value: "first comment",
+        rawValue: "first comment",
+        container: "png-text",
+      },
+      {
+        key: "PNG:tEXt:comment",
+        category: "descriptive",
+        sensitive: false,
+        value: "second comment",
+        rawValue: "second comment",
+        container: "png-text",
+      },
+      {
+        key: "PNG:iTXt:COMMENT",
+        category: "descriptive",
+        sensitive: false,
+        value: "third winning comment",
+        rawValue: "third winning comment",
+        container: "png-itxt",
+      },
+    ];
+
+    for (const mode of ["preserve-safe", "preserve-genuine-raw"] as const) {
+      const plan = planMetadataExport(duplicateSourceFields, {
+        mode,
+        targetFormat: "png",
+        outputWidth: 64,
+        outputHeight: 64,
+      });
+      expect(plan.ok).toBe(true);
+      if (!plan.ok) continue;
+
+      const commentDiffs = plan.value.diff.filter(
+        (d) => d.key.toLowerCase().endsWith(":comment"),
+      );
+      expect(commentDiffs).toHaveLength(3);
+      expect(commentDiffs[0]?.status).toBe("removed");
+      expect(commentDiffs[0]?.outputValue).toBeUndefined();
+      expect(commentDiffs[0]?.sourceValue).toBe("first comment");
+      expect(commentDiffs[1]?.status).toBe("removed");
+      expect(commentDiffs[1]?.outputValue).toBeUndefined();
+      expect(commentDiffs[1]?.sourceValue).toBe("second comment");
+      expect(commentDiffs[2]?.status).toBe("preserved");
+      expect(commentDiffs[2]?.outputValue).toBe("third winning comment");
+
+      const commentOutputs = plan.value.outputFields.filter(
+        (f) => f.key.toLowerCase().endsWith(":comment"),
+      );
+      expect(commentOutputs).toHaveLength(1);
+      expect(commentOutputs[0]?.value).toBe("third winning comment");
+      expect(plan.value.pngAncillaryChunks).toHaveLength(1);
+    }
+  });
 });

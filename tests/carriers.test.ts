@@ -838,6 +838,41 @@ describe("Unified CarrierAdapter registry, PNG/BMP/JPEG adapters, cross-format, 
     smartphoneJpeg.set(app1Payload, 6);
     smartphoneJpeg.set(sampleJpeg.subarray(2), 6 + app1Payload.length);
 
+    // Inspect succeeds end-to-end on >4-IFD JPEG, flags sensitive JPEG:MalformedAPP1Exif, and disables direct path
+    const inspSmart = inspectCarrier(smartphoneJpeg);
+    expect(inspSmart.ok).toBe(true);
+    if (inspSmart.ok) {
+      expect(inspSmart.value.format).toBe("jpeg");
+      expect(inspSmart.value.directPathEligible).toBe(false);
+      const malField = inspSmart.value.metadataSummary.find(
+        (f) => f.key === "JPEG:MalformedAPP1Exif",
+      );
+      expect(malField).toBeDefined();
+      expect(malField?.sensitive).toBe(true);
+    }
+
+    // decodeCarrierToRgba8 also tolerates >4-IFD JPEG and wipes intermediate DCT blocks on success
+    const origFill = Int16Array.prototype.fill;
+    let wipedDctBlocksCount = 0;
+    Int16Array.prototype.fill = function (value: number, start?: number, end?: number) {
+      if (value === 0 && this.length >= 64) {
+        wipedDctBlocksCount++;
+      }
+      return origFill.call(this, value, start, end);
+    };
+    let decSmart;
+    try {
+      decSmart = decodeCarrierToRgba8(smartphoneJpeg);
+    } finally {
+      Int16Array.prototype.fill = origFill;
+    }
+    expect(decSmart.ok).toBe(true);
+    expect(wipedDctBlocksCount).toBeGreaterThanOrEqual(3);
+    if (decSmart.ok) {
+      expect(decSmart.value.sourceFormat).toBe("jpeg");
+      expect(decSmart.value.rgba.length).toBe(decSmart.value.width * decSmart.value.height * 4);
+    }
+
     const embRes = embedEnvelopeInCarrier(smartphoneJpeg, genvV1Bytes, {
       format: "jpeg",
       maxDurationMs: 90_000,
@@ -848,6 +883,24 @@ describe("Unified CarrierAdapter registry, PNG/BMP/JPEG adapters, cross-format, 
       const extRes = extractEnvelopeFromCarrier(embRes.value.outputBytes);
       expect(extRes.ok).toBe(true);
       if (extRes.ok) expect(extRes.value.envelopeBytes).toEqual(genvV1Bytes);
+
+      // Extract also succeeds when malformed >4-IFD APP1 is re-injected onto an embedded JPEG
+      const embeddedWithMalformedExif = new Uint8Array(
+        embRes.value.outputBytes.length + 4 + app1Payload.length,
+      );
+      embeddedWithMalformedExif.set(embRes.value.outputBytes.subarray(0, 2), 0);
+      embeddedWithMalformedExif[2] = 0xff;
+      embeddedWithMalformedExif[3] = 0xe1;
+      embeddedWithMalformedExif[4] = (segLen >>> 8) & 0xff;
+      embeddedWithMalformedExif[5] = segLen & 0xff;
+      embeddedWithMalformedExif.set(app1Payload, 6);
+      embeddedWithMalformedExif.set(
+        embRes.value.outputBytes.subarray(2),
+        6 + app1Payload.length,
+      );
+      const extMalRes = extractEnvelopeFromCarrier(embeddedWithMalformedExif);
+      expect(extMalRes.ok).toBe(true);
+      if (extMalRes.ok) expect(extMalRes.value.envelopeBytes).toEqual(genvV1Bytes);
     }
   });
 });

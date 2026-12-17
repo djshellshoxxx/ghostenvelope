@@ -5,8 +5,9 @@ import { openEnvelope, sealEnvelope } from "../src/envelope/index.js";
 import { decodePngToRgba8, encodeRgba8ToPng } from "../src/png/index.js";
 import { type Result } from "../src/shared/index.js";
 import {
+  ELIGIBLE_PIXEL_BLOCK_SIZE,
   SparsePixelPermutation,
-  buildEligiblePixelRowPrefixSums,
+  buildEligiblePixelBlockPrefixSums,
   calculateStegoCapacityBytes,
   collectEligiblePixelIndices,
   countEligibleOpaquePixels,
@@ -293,7 +294,7 @@ describe("PNG steganography seeded fast-check fuzzing (2,700 runs)", () => {
     );
   });
 
-  it("enforces SparsePixelPermutation bijection, determinism, and compact row prefix-sum equivalence invariants (400 runs)", () => {
+  it("enforces SparsePixelPermutation bijection, determinism, and compact 64-pixel block prefix-sum equivalence invariants (400 runs)", () => {
     fc.assert(
       fc.property(
         fc.uint8Array({ minLength: 32, maxLength: 32 }),
@@ -338,7 +339,7 @@ describe("PNG steganography seeded fast-check fuzzing (2,700 runs)", () => {
       { seed: 20261225, numRuns: 300 },
     );
 
-    // 3. Compact row prefix-sum index produces bit-identical pixel coordinates to flat collectEligiblePixelIndices
+    // 3. Compact 64-pixel block prefix-sum index produces bit-identical pixel coordinates to flat collectEligiblePixelIndices
     fc.assert(
       fc.property(
         fc.uint8Array({ minLength: 32, maxLength: 32 }),
@@ -358,7 +359,7 @@ describe("PNG steganography seeded fast-check fuzzing (2,700 runs)", () => {
           }
           const eligible = countEligibleOpaquePixels(rgba);
           const flat = collectEligiblePixelIndices(rgba, eligible);
-          const compact = buildEligiblePixelRowPrefixSums(rgba, w, h, eligible);
+          const compact = buildEligiblePixelBlockPrefixSums(rgba, eligible);
           const pFlat = new SparsePixelPermutation(key, nonce, eligible, flat);
           const pCompact = new SparsePixelPermutation(key, nonce, eligible, compact);
           try {
@@ -373,5 +374,87 @@ describe("PNG steganography seeded fast-check fuzzing (2,700 runs)", () => {
       ),
       { seed: 20261226, numRuns: 100 },
     );
+  });
+
+  it("HIGH-1: resolves 64-pixel block prefix-sum keyed coordinates identically on wide 4096x64 semi-transparent carriers in milliseconds and wipes owned prefix sums", () => {
+    const w = 4096;
+    const h = 64;
+    const totalPixels = w * h;
+    const rgba = makePatternedRgba(w, h, 20261227);
+    // 1-pixel transparent left border: previously defeated row-granular O(1) fast-path on every row (O(E*W)).
+    for (let y = 0; y < h; y++) {
+      rgba[y * w * 4 + 3] = 0;
+    }
+
+    const eligible = countEligibleOpaquePixels(rgba);
+    expect(eligible).toBe((w - 1) * h);
+
+    const flat = collectEligiblePixelIndices(rgba, eligible);
+    const compact = buildEligiblePixelBlockPrefixSums(rgba, eligible);
+    expect(compact).not.toBeNull();
+    expect(compact!.blockPrefixSums.length).toBe(Math.ceil(totalPixels / ELIGIBLE_PIXEL_BLOCK_SIZE));
+    expect(compact!.blockPrefixSums.byteLength).toBeLessThanOrEqual(1024 * 1024);
+
+    const key = new Uint8Array(32).fill(0x5a);
+    const nonce = new Uint8Array(12).fill(0xa5);
+    const pFlat = new SparsePixelPermutation(key, nonce, eligible, flat);
+    const pCompact = new SparsePixelPermutation(key, nonce, eligible, compact, true);
+
+    const expectedCoords = new Uint32Array(eligible);
+    const actualCoords = new Uint32Array(eligible);
+    let elapsedMs = 0;
+    try {
+      for (let i = 0; i < eligible; i++) {
+        expectedCoords[i] = pFlat.nextPixelIndex();
+      }
+      const startMs = performance.now();
+      for (let i = 0; i < eligible; i++) {
+        actualCoords[i] = pCompact.nextPixelIndex();
+      }
+      elapsedMs = performance.now() - startMs;
+    } finally {
+      pFlat.wipe();
+      pCompact.wipe();
+    }
+    let mismatches = 0;
+    for (let i = 0; i < eligible; i++) {
+      if (actualCoords[i] !== expectedCoords[i]) {
+        mismatches++;
+      }
+    }
+    expect(mismatches).toBe(0);
+    // Bounded O(log(N/64) + 64) resolution over all 262,080 pixels finishes in milliseconds (old O(E*W) took seconds).
+    expect(elapsedMs).toBeLessThan(1_000);
+    // wipe() zeroes owned blockPrefixSums buffer.
+    expect(compact!.blockPrefixSums.every((v) => v === 0)).toBe(true);
+  });
+
+  it("LOW-1: invalid PNG maxDurationMs returns typed Result error instead of throwing RangeError", () => {
+    for (const badDuration of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 90_001]) {
+      const codecOpts = { maxDurationMs: badDuration };
+      const insp = inspectPngCarrier(embeddedStd1Png, codecOpts);
+      assertWellFormedResult(insp);
+      expect(insp.ok).toBe(false);
+      if (!insp.ok) {
+        expect(insp.error.code).toBe("RESOURCE_LIMIT");
+        expect(insp.error.reason).toBe("INVALID_LIMITS");
+      }
+
+      const ext = extractEnvelopeFromPng(embeddedStd1Png, { placement: "standard" }, codecOpts);
+      assertWellFormedResult(ext);
+      expect(ext.ok).toBe(false);
+      if (!ext.ok) {
+        expect(ext.error.code).toBe("RESOURCE_LIMIT");
+        expect(ext.error.reason).toBe("INVALID_LIMITS");
+      }
+
+      const emb = embedEnvelopeInPng(embeddedStd1Png, validEnvelope, { lsbDepth: 1 }, codecOpts);
+      assertWellFormedResult(emb);
+      expect(emb.ok).toBe(false);
+      if (!emb.ok) {
+        expect(emb.error.code).toBe("RESOURCE_LIMIT");
+        expect(emb.error.reason).toBe("INVALID_LIMITS");
+      }
+    }
   });
 });

@@ -227,6 +227,9 @@ function randomNonZeroBytes(length: number): Uint8Array {
  * Uses bitmask rejection sampling (zero modulo on secret randomness) suitable for `items.length <= 256`.
  */
 function csprngShuffleInPlace<T>(items: T[]): void {
+  if (items.length > 256) {
+    throw new RangeError("csprngShuffleInPlace supports at most 256 items.");
+  }
   for (let i = items.length - 1; i > 0; i--) {
     const bound = i + 1;
     const bits = 32 - Math.clz32(bound - 1);

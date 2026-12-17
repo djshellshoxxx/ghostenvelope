@@ -250,10 +250,13 @@ const FORBIDDEN_METADATA_VALUE_PATTERNS: readonly RegExp[] = [
   /<\?xpacket\b/i,
   /<\/?x:xmpmeta\b/i,
   /<\/?rdf:RDF\b/i,
+  /<\/?(?:[a-z0-9_-]+:)?(?:xmpmeta|rdf)\b/i,
+  /1999\/02\/22-rdf-syntax-ns/i,
   /\bxmlns:(?:x|rdf|dc|c2pa|exif|tiff|photoshop|xmp[a-z0-9_-]*|iptc[a-z0-9_-]*)\b/i,
   /ns\.adobe\.com\/xap/i,
   /adobe:ns:meta/i,
   /\bc2pa\.[a-z0-9_.-]+/i,
+  /\bc2pa(?:[_.:/]|["']\s*:)/i,
   /"claim_generator"/i,
   /\burn:c2pa:/i,
   /\bapplication\/c2pa\b/i,
@@ -264,6 +267,7 @@ function normalizeMetadataValueForInspection(value: string): string {
     .normalize("NFKD")
     .replace(INVISIBLE_FORMAT_VALUE_RE, "")
     .replace(COMBINING_MARKS_VALUE_RE, "")
+    .toLowerCase()
     .replace(/[ßæœøđðłþ⁰¹²³⁴⁵⁶⁷⁸⁹]/g, (ch) => COMPAT_FOLD_MAP[ch] ?? ch);
 }
 

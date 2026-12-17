@@ -2589,7 +2589,7 @@ describe("Audit Regression Hardening (HIGH-1, HIGH F15, MEDIUM F5, LOW-3, LOW-5)
       sealed.value.bytes,
       { type: "x25519", privateKey: kp.privateKey },
       {
-        timeoutMs: 220,
+        timeoutMs: 350,
         policyHooks: {
           resolveDeviceKey: () => ({ ok: true, deviceKey: new Uint8Array(reg.deviceKey) }),
           claimPolicy: (_policy, signal) => {
@@ -2660,7 +2660,7 @@ describe("Audit Regression Hardening (HIGH-1, HIGH F15, MEDIUM F5, LOW-3, LOW-5)
       settleWindowMs: DEFAULT_LEASE_SETTLE_WINDOW_MS,
       sleep: async () => {
         await new Promise<void>((resolve) => {
-          setTimeout(resolve, 210);
+          setTimeout(resolve, 360);
         });
       },
     });
@@ -2669,7 +2669,7 @@ describe("Audit Regression Hardening (HIGH-1, HIGH F15, MEDIUM F5, LOW-3, LOW-5)
       sealed.value.bytes,
       { type: "x25519", privateKey: kp.privateKey },
       {
-        timeoutMs: 200, // >= 150ms headroom; 210ms settle completes inside bounded commit grace!
+        timeoutMs: 350, // >= 150ms headroom (< 450ms grace); 360ms settle completes inside bounded commit grace!
         policyHooks: graceHooks,
       },
     );
@@ -2705,6 +2705,48 @@ describe("Audit Regression Hardening (HIGH-1, HIGH F15, MEDIUM F5, LOW-3, LOW-5)
     if (!sabRes.ok) {
       expect(sabRes.error.code).toBe("UNSUPPORTED_FORMAT");
       expect(sabRes.error.reason).toBe("SHARED_INPUT");
+    }
+    expect(stegoWorkers).toHaveLength(0);
+
+    // 1b. MEDIUM-3: raw SharedArrayBuffer, SAB-backed DataView, and SAB-backed Int32Array all reject
+    //     pre-worker with SHARED_INPUT; plain ArrayBuffer-backed DataView and other non-Uint8Array
+    //     values reject pre-worker with NOT_BYTES (NOT SHARED_INPUT) without entering postMessage.
+    const sabBackingVariants: readonly unknown[] = [
+      new SharedArrayBuffer(4),
+      new DataView(new SharedArrayBuffer(4)),
+      new Int32Array(new SharedArrayBuffer(4)),
+    ];
+    for (const badShared of sabBackingVariants) {
+      const res = await client.embedInPng(png, sealed.value, {
+        lsbDepth: 1,
+        placement: "standard",
+        ancillaryChunks: [{ type: "sRGB", data: badShared as Uint8Array }],
+      });
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.error.code).toBe("UNSUPPORTED_FORMAT");
+        expect(res.error.reason).toBe("SHARED_INPUT");
+      }
+    }
+    const plainNonUint8Variants: readonly unknown[] = [
+      new DataView(new ArrayBuffer(4)),
+      new Int32Array(new ArrayBuffer(4)),
+      new ArrayBuffer(4),
+      "not-bytes",
+      null,
+      undefined,
+    ];
+    for (const nonBytes of plainNonUint8Variants) {
+      const res = await client.embedInPng(png, sealed.value, {
+        lsbDepth: 1,
+        placement: "standard",
+        ancillaryChunks: [{ type: "sRGB", data: nonBytes as Uint8Array }],
+      });
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.error.code).toBe("UNSUPPORTED_FORMAT");
+        expect(res.error.reason).toBe("NOT_BYTES");
+      }
     }
     expect(stegoWorkers).toHaveLength(0);
 

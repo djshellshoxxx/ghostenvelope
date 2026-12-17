@@ -2235,6 +2235,22 @@ describe("JPEG tables, DCT, codec, and GEJ1 steganography", () => {
       if (ext.ok) {
         expect(ext.value.envelopeBytes).toEqual(validGenvV1);
       }
+
+      // 5. inspectJpegCarrier defaults to tolerantExif: true (surfacing sensitive JPEG:MalformedAPP1Exif)
+      //    while explicit tolerantExif: false preserves strict rejection
+      const inspTol = inspectJpegCarrier(smartphoneJpeg);
+      expect(inspTol.ok).toBe(true);
+      if (inspTol.ok) {
+        expect(inspTol.value.directPathEligible).toBe(false);
+        const inspMal = inspTol.value.metadataFields.find((f) => f.key === "JPEG:MalformedAPP1Exif");
+        expect(inspMal).toBeDefined();
+        expect(inspMal?.sensitive).toBe(true);
+      }
+      const inspStrict = inspectJpegCarrier(smartphoneJpeg, { tolerantExif: false });
+      expect(inspStrict.ok).toBe(false);
+      if (!inspStrict.ok) {
+        expect(inspStrict.error.reason).toBe("EXIF_TOO_MANY_IFDS");
+      }
     });
   });
 });

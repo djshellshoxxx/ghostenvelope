@@ -1066,8 +1066,12 @@ export const jpegCarrierAdapter: CarrierAdapter = Object.freeze({
     const check = checkInputBytes(bytes, "JPEG");
     if (!check.ok) return check;
 
-    const decodeRes = decodeJpegToRgba8(bytes, callOpts);
+    const decodeRes = decodeJpegToRgba8(bytes, {
+      ...callOpts,
+      tolerantExif: true,
+    });
     if (!decodeRes.ok) return decodeRes;
+    wipeDctBlocks(decodeRes.value.dct);
 
     return ok({
       width: decodeRes.value.width,

@@ -490,6 +490,12 @@ describe("JPEG codec & GEJ1 steganography seeded fuzz suite (8,200 runs)", () =>
             return;
           }
 
+          if (!forceTranscode) {
+            expect(emb.ok).toBe(true);
+          } else if (!emb.ok) {
+            expect(emb.error.code).toBe("CAPACITY_EXCEEDED");
+          }
+
           if (emb.ok) {
             expect(emb.value.verifiedRoundTrip).toBe(true);
             expect(emb.value.pathUsed).toBe(forceTranscode ? "transcode" : "direct");

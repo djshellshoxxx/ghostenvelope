@@ -220,7 +220,7 @@ function createPixelSequence(
   if (placement === "standard") {
     return ok(new SequentialPixelSequence(rgba, eligiblePixels));
   }
-  // Omit flat eligibleIndices so createKeyedPermutation uses compact <= 32 KiB row prefix sums.
+  // Omit flat eligibleIndices so createKeyedPermutation uses compact <= 1 MiB 64-pixel block prefix sums.
   return createKeyedPermutation({
     width,
     height,

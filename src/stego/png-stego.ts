@@ -97,17 +97,22 @@ export interface PngCarrierInspection {
   readonly ancillaryChunks: readonly AncillaryChunkInfo[];
 }
 
-function startPngDeadline(codecOpts?: PngCodecOptions): number | undefined {
+function startPngDeadline(codecOpts?: PngCodecOptions): Result<number | undefined> {
   const maxDurationMs = codecOpts?.maxDurationMs;
-  if (maxDurationMs === undefined) return undefined;
+  if (maxDurationMs === undefined) return ok(undefined);
   if (
+    typeof maxDurationMs !== "number" ||
     !Number.isSafeInteger(maxDurationMs) ||
     maxDurationMs < 1 ||
     maxDurationMs > MAX_PNG_CODEC_DURATION_MS
   ) {
-    throw new RangeError("invalid PNG codec duration");
+    return err(
+      "RESOURCE_LIMIT",
+      "INVALID_LIMITS",
+      "PNG maxDurationMs must be a positive integer within bounds.",
+    );
   }
-  return performance.now() + maxDurationMs;
+  return ok(performance.now() + maxDurationMs);
 }
 
 function remainingPngDurationMs(deadlineMs: number | undefined): number | undefined {
@@ -161,6 +166,8 @@ export function inspectPngCarrier(
   if (options?.signal?.aborted) {
     return err("CANCELLED", "INSPECT_CANCELLED", "PNG carrier inspection cancelled.");
   }
+  const deadlineRes = startPngDeadline(options);
+  if (!deadlineRes.ok) return deadlineRes;
 
   const decodeRes = decodePngToRgba8(pngBytes, options);
   if (!decodeRes.ok) {
@@ -210,7 +217,9 @@ export function extractEnvelopeFromPng(
   codecOpts?: PngCodecOptions,
   onProgress?: StegoProgressCallback,
 ): Result<StegoExtractResult> {
-  const deadlineMs = startPngDeadline(codecOpts);
+  const deadlineRes = startPngDeadline(codecOpts);
+  if (!deadlineRes.ok) return deadlineRes;
+  const deadlineMs = deadlineRes.value;
   if (extractOpts !== undefined && (extractOpts === null || typeof extractOpts !== "object")) {
     return err("MALFORMED_CARRIER", "INVALID_STEGO_OPTIONS", "Steganography options must be an object.");
   }
@@ -451,7 +460,9 @@ function runEmbedRgba8ToPng(
 ): Result<StegoEmbedResult> {
   let validatedOwnBuffer = false;
   try {
-    const deadlineMs = startPngDeadline(codecOpts);
+    const deadlineRes = startPngDeadline(codecOpts);
+    if (!deadlineRes.ok) return deadlineRes;
+    const deadlineMs = deadlineRes.value;
     // Encrypt-first invariant: reject any non-Uint8Array, shared, or non-GENV input.
     const envRes = validateGes1Envelope(envelopeBytes);
     if (!envRes.ok) return envRes;
@@ -558,7 +569,9 @@ export function embedEnvelopeInPng(
   codecOpts?: PngCodecOptions,
   onProgress?: StegoProgressCallback,
 ): Result<StegoEmbedResult> {
-  const deadlineMs = startPngDeadline(codecOpts);
+  const deadlineRes = startPngDeadline(codecOpts);
+  if (!deadlineRes.ok) return deadlineRes;
+  const deadlineMs = deadlineRes.value;
   // Encrypt-first invariant: reject any non-Uint8Array, shared, or non-GENV input.
   const envRes = validateGes1Envelope(envelopeBytes);
   if (!envRes.ok) return envRes;
