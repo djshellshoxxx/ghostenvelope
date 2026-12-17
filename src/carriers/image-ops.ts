@@ -106,6 +106,8 @@ function clampByte(value: number): number {
   return r;
 }
 
+const ORIENT_TILE_SIZE = 32;
+
 /**
  * Losslessly rotate/flip non-premultiplied RGBA8 pixels according to EXIF
  * Orientation tag values `1..8` into canonical orientation `1` (top-left).
@@ -118,10 +120,14 @@ export function applyExifOrientationRgba8(
   orientation: number,
   signal?: AbortSignal,
   limits?: ImageOpsLimits,
+  deadlineMs?: number,
 ): Result<Rgba8Image> {
   const { maxDimension, maxPixels } = resolveOpsLimits(limits);
   if (signal?.aborted) {
     return err("CANCELLED", "TRANSFORM_CANCELLED", "Image orientation transform cancelled.");
+  }
+  if (deadlineMs !== undefined && performance.now() >= deadlineMs) {
+    return err("RESOURCE_LIMIT", "TRANSFORM_TIMEOUT", "Image orientation transform time limit exceeded.");
   }
   const bufRes = validateRgba8Buffer(width, height, rgba, maxDimension, maxPixels);
   if (!bufRes.ok) return bufRes;
@@ -145,51 +151,165 @@ export function applyExifOrientationRgba8(
   const out = new Uint8Array(outWidth * outHeight * 4);
   let succeeded = false;
 
+  const checkStopped = (): Result<Rgba8Image> | undefined => {
+    if (signal?.aborted) {
+      return err("CANCELLED", "TRANSFORM_CANCELLED", "Image orientation transform cancelled.");
+    }
+    if (deadlineMs !== undefined && performance.now() >= deadlineMs) {
+      return err("RESOURCE_LIMIT", "TRANSFORM_TIMEOUT", "Image orientation transform time limit exceeded.");
+    }
+    return undefined;
+  };
+
   try {
-    for (let sy = 0; sy < height; sy++) {
-      if ((sy & ABORT_CHECK_ROW_MASK) === 0 && signal?.aborted) {
-        return err("CANCELLED", "TRANSFORM_CANCELLED", "Image orientation transform cancelled.");
-      }
-      const srcRow = sy * width;
-      for (let sx = 0; sx < width; sx++) {
-        let dx: number;
-        let dy: number;
-        switch (orientation) {
-          case 2: // Flip horizontal (Top-Right)
-            dx = width - 1 - sx;
-            dy = sy;
-            break;
-          case 3: // Rotate 180 deg (Bottom-Right)
-            dx = width - 1 - sx;
-            dy = height - 1 - sy;
-            break;
-          case 4: // Flip vertical (Bottom-Left)
-            dx = sx;
-            dy = height - 1 - sy;
-            break;
-          case 5: // Transpose (Left-Top)
-            dx = sy;
-            dy = sx;
-            break;
-          case 6: // Rotate 90 deg CW (Right-Top)
-            dx = height - 1 - sy;
-            dy = sx;
-            break;
-          case 7: // Transverse (Right-Bottom)
-            dx = height - 1 - sy;
-            dy = width - 1 - sx;
-            break;
-          default: // 8: Rotate 270 deg CW / 90 deg CCW (Left-Bottom)
-            dx = sy;
-            dy = width - 1 - sx;
-            break;
+    switch (orientation) {
+      case 2: {
+        // Flip horizontal (Top-Right)
+        for (let sy = 0; sy < height; sy++) {
+          if ((sy & ABORT_CHECK_ROW_MASK) === 0) {
+            const stopped = checkStopped();
+            if (stopped) return stopped;
+          }
+          const srcRowOff = sy * width * 4;
+          const dstRowEnd = (sy * width + (width - 1)) * 4;
+          for (let sx = 0; sx < width; sx++) {
+            const sOff = srcRowOff + sx * 4;
+            const dOff = dstRowEnd - sx * 4;
+            out[dOff] = src[sOff]!;
+            out[dOff + 1] = src[sOff + 1]!;
+            out[dOff + 2] = src[sOff + 2]!;
+            out[dOff + 3] = src[sOff + 3]!;
+          }
         }
-        const sOff = (srcRow + sx) * 4;
-        const dOff = (dy * outWidth + dx) * 4;
-        out[dOff] = src[sOff]!;
-        out[dOff + 1] = src[sOff + 1]!;
-        out[dOff + 2] = src[sOff + 2]!;
-        out[dOff + 3] = src[sOff + 3]!;
+        break;
+      }
+      case 3: {
+        // Rotate 180 deg (Bottom-Right)
+        for (let sy = 0; sy < height; sy++) {
+          if ((sy & ABORT_CHECK_ROW_MASK) === 0) {
+            const stopped = checkStopped();
+            if (stopped) return stopped;
+          }
+          const srcRowOff = sy * width * 4;
+          const dstRowEnd = ((height - 1 - sy) * width + (width - 1)) * 4;
+          for (let sx = 0; sx < width; sx++) {
+            const sOff = srcRowOff + sx * 4;
+            const dOff = dstRowEnd - sx * 4;
+            out[dOff] = src[sOff]!;
+            out[dOff + 1] = src[sOff + 1]!;
+            out[dOff + 2] = src[sOff + 2]!;
+            out[dOff + 3] = src[sOff + 3]!;
+          }
+        }
+        break;
+      }
+      case 4: {
+        // Flip vertical (Bottom-Left): row-level memcpy
+        const rowBytes = width * 4;
+        for (let sy = 0; sy < height; sy++) {
+          if ((sy & ABORT_CHECK_ROW_MASK) === 0) {
+            const stopped = checkStopped();
+            if (stopped) return stopped;
+          }
+          const srcOff = sy * rowBytes;
+          const dstOff = (height - 1 - sy) * rowBytes;
+          out.set(src.subarray(srcOff, srcOff + rowBytes), dstOff);
+        }
+        break;
+      }
+      case 5: {
+        // Transpose (Left-Top): 32x32 tiled for L1 cache locality
+        for (let by = 0; by < height; by += ORIENT_TILE_SIZE) {
+          const stopped = checkStopped();
+          if (stopped) return stopped;
+          const yEnd = Math.min(by + ORIENT_TILE_SIZE, height);
+          for (let bx = 0; bx < width; bx += ORIENT_TILE_SIZE) {
+            const xEnd = Math.min(bx + ORIENT_TILE_SIZE, width);
+            for (let sy = by; sy < yEnd; sy++) {
+              const srcRow = sy * width;
+              for (let sx = bx; sx < xEnd; sx++) {
+                const sOff = (srcRow + sx) * 4;
+                const dOff = (sx * outWidth + sy) * 4;
+                out[dOff] = src[sOff]!;
+                out[dOff + 1] = src[sOff + 1]!;
+                out[dOff + 2] = src[sOff + 2]!;
+                out[dOff + 3] = src[sOff + 3]!;
+              }
+            }
+          }
+        }
+        break;
+      }
+      case 6: {
+        // Rotate 90 deg CW (Right-Top): 32x32 tiled
+        for (let by = 0; by < height; by += ORIENT_TILE_SIZE) {
+          const stopped = checkStopped();
+          if (stopped) return stopped;
+          const yEnd = Math.min(by + ORIENT_TILE_SIZE, height);
+          for (let bx = 0; bx < width; bx += ORIENT_TILE_SIZE) {
+            const xEnd = Math.min(bx + ORIENT_TILE_SIZE, width);
+            for (let sy = by; sy < yEnd; sy++) {
+              const srcRow = sy * width;
+              const dx = height - 1 - sy;
+              for (let sx = bx; sx < xEnd; sx++) {
+                const sOff = (srcRow + sx) * 4;
+                const dOff = (sx * outWidth + dx) * 4;
+                out[dOff] = src[sOff]!;
+                out[dOff + 1] = src[sOff + 1]!;
+                out[dOff + 2] = src[sOff + 2]!;
+                out[dOff + 3] = src[sOff + 3]!;
+              }
+            }
+          }
+        }
+        break;
+      }
+      case 7: {
+        // Transverse (Right-Bottom): 32x32 tiled
+        for (let by = 0; by < height; by += ORIENT_TILE_SIZE) {
+          const stopped = checkStopped();
+          if (stopped) return stopped;
+          const yEnd = Math.min(by + ORIENT_TILE_SIZE, height);
+          for (let bx = 0; bx < width; bx += ORIENT_TILE_SIZE) {
+            const xEnd = Math.min(bx + ORIENT_TILE_SIZE, width);
+            for (let sy = by; sy < yEnd; sy++) {
+              const srcRow = sy * width;
+              const dx = height - 1 - sy;
+              for (let sx = bx; sx < xEnd; sx++) {
+                const sOff = (srcRow + sx) * 4;
+                const dOff = ((width - 1 - sx) * outWidth + dx) * 4;
+                out[dOff] = src[sOff]!;
+                out[dOff + 1] = src[sOff + 1]!;
+                out[dOff + 2] = src[sOff + 2]!;
+                out[dOff + 3] = src[sOff + 3]!;
+              }
+            }
+          }
+        }
+        break;
+      }
+      default: {
+        // 8: Rotate 270 deg CW / 90 deg CCW (Left-Bottom): 32x32 tiled
+        for (let by = 0; by < height; by += ORIENT_TILE_SIZE) {
+          const stopped = checkStopped();
+          if (stopped) return stopped;
+          const yEnd = Math.min(by + ORIENT_TILE_SIZE, height);
+          for (let bx = 0; bx < width; bx += ORIENT_TILE_SIZE) {
+            const xEnd = Math.min(bx + ORIENT_TILE_SIZE, width);
+            for (let sy = by; sy < yEnd; sy++) {
+              const srcRow = sy * width;
+              for (let sx = bx; sx < xEnd; sx++) {
+                const sOff = (srcRow + sx) * 4;
+                const dOff = ((width - 1 - sx) * outWidth + sy) * 4;
+                out[dOff] = src[sOff]!;
+                out[dOff + 1] = src[sOff + 1]!;
+                out[dOff + 2] = src[sOff + 2]!;
+                out[dOff + 3] = src[sOff + 3]!;
+              }
+            }
+          }
+        }
+        break;
       }
     }
     succeeded = true;
@@ -211,10 +331,14 @@ export function cropRgba8(
   crop: ImageCropRect,
   signal?: AbortSignal,
   limits?: ImageOpsLimits,
+  deadlineMs?: number,
 ): Result<Rgba8Image> {
   const { maxDimension, maxPixels } = resolveOpsLimits(limits);
   if (signal?.aborted) {
     return err("CANCELLED", "TRANSFORM_CANCELLED", "Image crop cancelled.");
+  }
+  if (deadlineMs !== undefined && performance.now() >= deadlineMs) {
+    return err("RESOURCE_LIMIT", "TRANSFORM_TIMEOUT", "Image crop time limit exceeded.");
   }
   const bufRes = validateRgba8Buffer(width, height, rgba, maxDimension, maxPixels);
   if (!bufRes.ok) return bufRes;
@@ -257,8 +381,13 @@ export function cropRgba8(
 
   try {
     for (let row = 0; row < cropH; row++) {
-      if ((row & ABORT_CHECK_ROW_MASK) === 0 && signal?.aborted) {
-        return err("CANCELLED", "TRANSFORM_CANCELLED", "Image crop cancelled.");
+      if ((row & ABORT_CHECK_ROW_MASK) === 0) {
+        if (signal?.aborted) {
+          return err("CANCELLED", "TRANSFORM_CANCELLED", "Image crop cancelled.");
+        }
+        if (deadlineMs !== undefined && performance.now() >= deadlineMs) {
+          return err("RESOURCE_LIMIT", "TRANSFORM_TIMEOUT", "Image crop time limit exceeded.");
+        }
       }
       const srcStart = (y + row) * srcRowStride + xByteOffset;
       out.set(src.subarray(srcStart, srcStart + dstRowStride), row * dstRowStride);
@@ -434,10 +563,14 @@ export function resizeRgba8(
   targetHeight: number,
   signal?: AbortSignal,
   limits?: ImageOpsLimits,
+  deadlineMs?: number,
 ): Result<Rgba8Image> {
   const { maxDimension, maxPixels } = resolveOpsLimits(limits);
   if (signal?.aborted) {
     return err("CANCELLED", "TRANSFORM_CANCELLED", "Image resize cancelled.");
+  }
+  if (deadlineMs !== undefined && performance.now() >= deadlineMs) {
+    return err("RESOURCE_LIMIT", "TRANSFORM_TIMEOUT", "Image resize time limit exceeded.");
   }
   const bufRes = validateRgba8Buffer(width, height, rgba, maxDimension, maxPixels);
   if (!bufRes.ok) return bufRes;
@@ -517,21 +650,49 @@ export function resizeRgba8(
           const sx1 = end[dx]!;
           const xLo = lo[dx]!;
           const xHi = hi[dx]!;
+          const d = dx * 3;
+          if (sx0 === sx1) {
+            const s = srcRow + sx0 * 4;
+            target[d] = src[s]!;
+            target[d + 1] = src[s + 1]!;
+            target[d + 2] = src[s + 2]!;
+            continue;
+          }
           let sr = 0;
           let sg = 0;
           let sb = 0;
           let sw = 0;
-          for (let sx = sx0; sx <= sx1; sx++) {
-            const w = Math.min(sx + 1, xHi) - Math.max(sx, xLo);
-            if (w <= WEIGHT_EPSILON) continue;
-            const s = srcRow + sx * 4;
-            sr += src[s]! * w;
-            sg += src[s + 1]! * w;
-            sb += src[s + 2]! * w;
-            sw += w;
+          // Left boundary pixel
+          const w0 = Math.min(sx0 + 1, xHi) - Math.max(sx0, xLo);
+          if (w0 > WEIGHT_EPSILON) {
+            const s0 = srcRow + sx0 * 4;
+            sr += src[s0]! * w0;
+            sg += src[s0 + 1]! * w0;
+            sb += src[s0 + 2]! * w0;
+            sw += w0;
+          }
+          // Strict interior pixels: exact weight === 1.0 (no Math.min/Math.max/multiply)
+          const interiorCount = sx1 - sx0 - 1;
+          if (interiorCount > 0) {
+            let s = srcRow + (sx0 + 1) * 4;
+            const sEnd = srcRow + sx1 * 4;
+            for (; s < sEnd; s += 4) {
+              sr += src[s]!;
+              sg += src[s + 1]!;
+              sb += src[s + 2]!;
+            }
+            sw += interiorCount;
+          }
+          // Right boundary pixel
+          const w1 = Math.min(sx1 + 1, xHi) - Math.max(sx1, xLo);
+          if (w1 > WEIGHT_EPSILON) {
+            const s1 = srcRow + sx1 * 4;
+            sr += src[s1]! * w1;
+            sg += src[s1 + 1]! * w1;
+            sb += src[s1 + 2]! * w1;
+            sw += w1;
           }
           const inv = sw > 0 ? 1 / sw : 0;
-          const d = dx * 3;
           target[d] = sr * inv;
           target[d + 1] = sg * inv;
           target[d + 2] = sb * inv;
@@ -542,25 +703,56 @@ export function resizeRgba8(
           const sx1 = end[dx]!;
           const xLo = lo[dx]!;
           const xHi = hi[dx]!;
+          const d = dx * 4;
+          if (sx0 === sx1) {
+            const s = srcRow + sx0 * 4;
+            const a = src[s + 3]!;
+            target[d] = src[s]! * a;
+            target[d + 1] = src[s + 1]! * a;
+            target[d + 2] = src[s + 2]! * a;
+            target[d + 3] = a;
+            continue;
+          }
           let sra = 0;
           let sga = 0;
           let sba = 0;
           let sa = 0;
           let sw = 0;
-          for (let sx = sx0; sx <= sx1; sx++) {
-            const w = Math.min(sx + 1, xHi) - Math.max(sx, xLo);
-            if (w <= WEIGHT_EPSILON) continue;
-            const s = srcRow + sx * 4;
-            const a = src[s + 3]!;
-            const wa = w * a;
-            sra += src[s]! * wa;
-            sga += src[s + 1]! * wa;
-            sba += src[s + 2]! * wa;
+          const w0 = Math.min(sx0 + 1, xHi) - Math.max(sx0, xLo);
+          if (w0 > WEIGHT_EPSILON) {
+            const s0 = srcRow + sx0 * 4;
+            const wa = w0 * src[s0 + 3]!;
+            sra += src[s0]! * wa;
+            sga += src[s0 + 1]! * wa;
+            sba += src[s0 + 2]! * wa;
             sa += wa;
-            sw += w;
+            sw += w0;
+          }
+          // Strict interior pixels: exact weight === 1.0
+          const interiorCount = sx1 - sx0 - 1;
+          if (interiorCount > 0) {
+            let s = srcRow + (sx0 + 1) * 4;
+            const sEnd = srcRow + sx1 * 4;
+            for (; s < sEnd; s += 4) {
+              const a = src[s + 3]!;
+              sra += src[s]! * a;
+              sga += src[s + 1]! * a;
+              sba += src[s + 2]! * a;
+              sa += a;
+            }
+            sw += interiorCount;
+          }
+          const w1 = Math.min(sx1 + 1, xHi) - Math.max(sx1, xLo);
+          if (w1 > WEIGHT_EPSILON) {
+            const s1 = srcRow + sx1 * 4;
+            const wa = w1 * src[s1 + 3]!;
+            sra += src[s1]! * wa;
+            sga += src[s1 + 1]! * wa;
+            sba += src[s1 + 2]! * wa;
+            sa += wa;
+            sw += w1;
           }
           const inv = sw > 0 ? 1 / sw : 0;
-          const d = dx * 4;
           target[d] = sra * inv;
           target[d + 1] = sga * inv;
           target[d + 2] = sba * inv;
@@ -653,8 +845,13 @@ export function resizeRgba8(
   try {
     const rowLen = dstW * channels;
     for (let dy = 0; dy < dstH; dy++) {
-      if ((dy & ABORT_CHECK_ROW_MASK) === 0 && signal?.aborted) {
-        return err("CANCELLED", "TRANSFORM_CANCELLED", "Image resize cancelled.");
+      if ((dy & ABORT_CHECK_ROW_MASK) === 0) {
+        if (signal?.aborted) {
+          return err("CANCELLED", "TRANSFORM_CANCELLED", "Image resize cancelled.");
+        }
+        if (deadlineMs !== undefined && performance.now() >= deadlineMs) {
+          return err("RESOURCE_LIMIT", "TRANSFORM_TIMEOUT", "Image resize time limit exceeded.");
+        }
       }
 
       if (dstH === height) {
@@ -665,18 +862,40 @@ export function resizeRgba8(
         const sy1 = yBox.end[dy]!;
         const yLo = yBox.lo[dy]!;
         const yHi = yBox.hi[dy]!;
-        accRow.fill(0);
-        let totalWy = 0;
-        for (let sy = sy0; sy <= sy1; sy++) {
-          const wy = Math.min(sy + 1, yHi) - Math.max(sy, yLo);
-          if (wy <= WEIGHT_EPSILON) continue;
-          const row = getHorizontalRow(sy);
-          for (let i = 0; i < rowLen; i++) {
-            accRow[i] = accRow[i]! + row[i]! * wy;
+        if (sy0 === sy1) {
+          const row = getHorizontalRow(sy0);
+          flushOutputRow(dy, row, 1);
+        } else {
+          accRow.fill(0);
+          let totalWy = 0;
+          // Top boundary row
+          const wy0 = Math.min(sy0 + 1, yHi) - Math.max(sy0, yLo);
+          if (wy0 > WEIGHT_EPSILON) {
+            const row = getHorizontalRow(sy0);
+            for (let i = 0; i < rowLen; i++) {
+              accRow[i] = accRow[i]! + row[i]! * wy0;
+            }
+            totalWy += wy0;
           }
-          totalWy += wy;
+          // Strict interior rows: exact weight === 1.0 (no weight multiply)
+          for (let sy = sy0 + 1; sy < sy1; sy++) {
+            const row = getHorizontalRow(sy);
+            for (let i = 0; i < rowLen; i++) {
+              accRow[i] = accRow[i]! + row[i]!;
+            }
+            totalWy += 1;
+          }
+          // Bottom boundary row
+          const wy1 = Math.min(sy1 + 1, yHi) - Math.max(sy1, yLo);
+          if (wy1 > WEIGHT_EPSILON) {
+            const row = getHorizontalRow(sy1);
+            for (let i = 0; i < rowLen; i++) {
+              accRow[i] = accRow[i]! + row[i]! * wy1;
+            }
+            totalWy += wy1;
+          }
+          flushOutputRow(dy, accRow, totalWy > 0 ? 1 / totalWy : 0);
         }
-        flushOutputRow(dy, accRow, totalWy > 0 ? 1 / totalWy : 0);
       } else {
         // Vertical bilinear upscale (yLin !== null)
         const sy0 = yLin!.x0[dy]!;
@@ -725,10 +944,14 @@ export function transformRgba8(
   exifOrientation?: number,
   signal?: AbortSignal,
   limits?: ImageOpsLimits,
+  deadlineMs?: number,
 ): Result<Rgba8Image> {
   const { maxDimension, maxPixels } = resolveOpsLimits(limits);
   if (signal?.aborted) {
     return err("CANCELLED", "TRANSFORM_CANCELLED", "Image transform cancelled.");
+  }
+  if (deadlineMs !== undefined && performance.now() >= deadlineMs) {
+    return err("RESOURCE_LIMIT", "TRANSFORM_TIMEOUT", "Image transform time limit exceeded.");
   }
   const bufRes = validateRgba8Buffer(width, height, rgba, maxDimension, maxPixels);
   if (!bufRes.ok) return bufRes;
@@ -765,6 +988,7 @@ export function transformRgba8(
           exifOrientation,
           signal,
           { maxDimension, maxPixels },
+          deadlineMs,
         );
         if (!rotRes.ok) return rotRes;
         curW = rotRes.value.width;
@@ -776,10 +1000,15 @@ export function transformRgba8(
 
     // Step 2: Bounded crop.
     if (options?.crop !== undefined) {
-      const cropRes = cropRgba8(curW, curH, curRgba, options.crop, signal, {
-        maxDimension,
-        maxPixels,
-      });
+      const cropRes = cropRgba8(
+        curW,
+        curH,
+        curRgba,
+        options.crop,
+        signal,
+        { maxDimension, maxPixels },
+        deadlineMs,
+      );
       if (ownsCur) wipeBytes(curRgba);
       ownsCur = false;
       if (!cropRes.ok) return cropRes;
@@ -814,6 +1043,7 @@ export function transformRgba8(
           dimRes.value.height,
           signal,
           { maxDimension, maxPixels },
+          deadlineMs,
         );
         if (ownsCur) wipeBytes(curRgba);
         ownsCur = false;

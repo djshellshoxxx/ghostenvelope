@@ -3,6 +3,7 @@ import {
   ZStream, Z_OK, Z_STREAM_END, Z_BUF_ERROR, Z_NO_FLUSH,
   zlibInflateInit2, zlibInflate, zlibInflateEnd,
 } from "pako";
+import { isSharedBuffer, isUint8Array } from "../shared/index.js";
 import {
   resolveLimits, validatePngPreflight,
   type PngInfo, type PngLimits, type PreflightError,
@@ -69,12 +70,7 @@ export function isSharedPngInput(input: Uint8Array): boolean {
   // An instanceof SharedArrayBuffer check misses shared buffers from other
   // realms. The ordinary ArrayBuffer getter checks the actual internal brand,
   // including when this realm does not expose a SharedArrayBuffer constructor.
-  try {
-    Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength")!.get!.call(input.buffer);
-    return false;
-  } catch {
-    return true;
-  }
+  return isSharedBuffer(input);
 }
 
 interface Pass { rowBytes: number; rows: number }
@@ -126,7 +122,11 @@ export function validatePngDecode(input: Uint8Array, options: PngDecodeOptions =
   };
   const before = stopped();
   if (before) return before;
-  if (input instanceof Uint8Array && isSharedPngInput(input)) return pngDecodeFailure("SHARED_INPUT");
+  if (!isUint8Array(input)) {
+    const preflight = validatePngPreflight(input, limits);
+    return preflight.ok ? pngDecodeFailure("DECODE_FAILED") : preflight;
+  }
+  if (isSharedPngInput(input)) return pngDecodeFailure("SHARED_INPUT");
   const preflight = validatePngPreflight(input, limits);
   if (!preflight.ok) return preflight;
   const afterPreflight = stopped();
@@ -140,8 +140,11 @@ export function validatePngDecode(input: Uint8Array, options: PngDecodeOptions =
   if (zlibInflateInit2(strm, 15) !== Z_OK) return pngDecodeFailure("DECODE_FAILED");
   let output: Uint8Array<ArrayBuffer> | undefined;
   try {
+    const raw: ArrayBufferView = input;
+    const bytes =
+      raw instanceof Uint8Array ? raw : new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
     output = new Uint8Array(PNG_INFLATE_BUFFER_BYTES);
-    for (const inputSlice of idatSlices(input)) {
+    for (const inputSlice of idatSlices(bytes)) {
       strm.input = inputSlice;
       strm.next_in = 0;
       strm.avail_in = inputSlice.length;

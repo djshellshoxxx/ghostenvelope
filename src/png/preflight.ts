@@ -7,6 +7,8 @@
  * Error messages are static strings: never include file bytes or metadata.
  */
 
+import { isSharedBuffer, isUint8Array } from "../shared/index.js";
+
 export type PreflightErrorCode =
   | "UNSUPPORTED_FORMAT"
   | "MALFORMED_CARRIER"
@@ -14,6 +16,7 @@ export type PreflightErrorCode =
 
 export type PreflightReason =
   | "NOT_BYTES"
+  | "SHARED_INPUT"
   | "BAD_SIGNATURE"
   | "TRUNCATED"
   | "MISSING_IHDR"
@@ -103,6 +106,7 @@ const MAX_CHUNK_LEN = 0x7fffffff;
 
 const MESSAGES: Record<PreflightReason, string> = {
   NOT_BYTES: "input is not a Uint8Array",
+  SHARED_INPUT: "shared input memory is not supported",
   BAD_SIGNATURE: "PNG signature mismatch",
   TRUNCATED: "file truncated",
   MISSING_IHDR: "first chunk is not IHDR",
@@ -214,7 +218,8 @@ export function validatePngPreflight(
 ): PreflightResult {
   const limits = resolveLimits(overrides);
   const skipCrc = options?.skipCrc === true;
-  if (!(input instanceof Uint8Array)) return fail("UNSUPPORTED_FORMAT", "NOT_BYTES");
+  if (!isUint8Array(input)) return fail("UNSUPPORTED_FORMAT", "NOT_BYTES");
+  if (isSharedBuffer(input)) return fail("UNSUPPORTED_FORMAT", "SHARED_INPUT");
   const len = input.length;
   if (len > limits.maxFileBytes) return fail("RESOURCE_LIMIT", "FILE_TOO_LARGE");
   if (len < 8) return fail(len === 0 ? "UNSUPPORTED_FORMAT" : "MALFORMED_CARRIER", len === 0 ? "BAD_SIGNATURE" : "TRUNCATED", 0);

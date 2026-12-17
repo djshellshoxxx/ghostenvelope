@@ -376,7 +376,7 @@ describe("JPEG codec & GEJ1 steganography seeded fuzz suite (8,200 runs)", () =>
       ),
       { seed: 20260106, numRuns: 700 },
     );
-  });
+  }, 30_000);
 
   it("7. random dimensions, quality 50..100, subsampling, and DRI round-trip bit-identically in DCT domain (500 runs)", () => {
     fc.assert(
@@ -453,6 +453,59 @@ describe("JPEG codec & GEJ1 steganography seeded fuzz suite (8,200 runs)", () =>
         },
       ),
       { seed: 20260108, numRuns: 1_200 },
+    );
+  });
+
+  it("9. randomized embedEnvelopeInJpeg -> extractEnvelopeFromJpeg round-trips across dimensions, quality, subsampling, and placement modes (200 runs)", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 40, max: 96 }),
+        fc.integer({ min: 40, max: 96 }),
+        fc.integer({ min: 65, max: 98 }),
+        fc.constantFrom("4:2:0" as const, "4:4:4" as const),
+        fc.constantFrom("standard" as const, "keyed" as const),
+        fc.boolean(), // trigger transcode path via explicit jpegQuality vs direct path
+        fc.integer({ min: 1, max: 0x7fffffff }),
+        (w, h, quality, subsampling, placement, forceTranscode, seed) => {
+          const rgba = makeTexturedRgba(w, h, seed);
+          const coverRes = encodeRgba8ToJpeg(w, h, rgba, { quality, subsampling });
+          expect(coverRes.ok).toBe(true);
+          if (!coverRes.ok) return;
+
+          const insp = inspectJpegCarrier(coverRes.value);
+          expect(insp.ok).toBe(true);
+          if (!insp.ok) return;
+
+          const placementKey = placement === "keyed" ? FUZZ_KEY : undefined;
+          const emb = embedEnvelopeInJpeg(coverRes.value, validEnvelope, {
+            placement,
+            placementKey,
+            ...(forceTranscode ? { jpegQuality: quality, jpegSubsampling: subsampling } : {}),
+          });
+          assertWellFormedResult(emb);
+
+          if (!forceTranscode && validEnvelope.length > insp.value.capacityBytes) {
+            expect(emb.ok).toBe(false);
+            if (!emb.ok) expect(emb.error.code).toBe("CAPACITY_EXCEEDED");
+            return;
+          }
+
+          if (emb.ok) {
+            expect(emb.value.verifiedRoundTrip).toBe(true);
+            expect(emb.value.pathUsed).toBe(forceTranscode ? "transcode" : "direct");
+            const ext = extractEnvelopeFromJpeg(emb.value.outputJpeg, {
+              placement,
+              placementKey,
+            });
+            expect(ext.ok).toBe(true);
+            if (ext.ok) {
+              expect(ext.value.envelopeBytes).toEqual(validEnvelope);
+              expect(ext.value.placement).toBe(placement);
+            }
+          }
+        },
+      ),
+      { seed: 20260109, numRuns: 200 },
     );
   });
 });

@@ -116,14 +116,15 @@ describe("PNG codec & metadata seeded fast-check fuzzing (2,500+ runs)", () => {
     );
   });
 
-  it("preserves exact RGBA8 round-trip identity & canonical encoding (500 runs)", () => {
+  it("preserves exact RGBA8 round-trip identity & canonical encoding across compression levels (500 runs)", () => {
     fc.assert(
       fc.property(
         fc.integer({ min: 1, max: 24 }),
         fc.integer({ min: 1, max: 24 }),
         fc.constantFrom("opaque", "mixed", "transparent"),
+        fc.constantFrom(0 as const, 3 as const, 6 as const, 9 as const),
         fc.integer({ min: 0, max: 0xffffffff }),
-        (width, height, alphaMode, prngSeed) => {
+        (width, height, alphaMode, compressionLevel, prngSeed) => {
           const rgba = new Uint8Array(width * height * 4);
           const expected = new Uint8Array(width * height * 4);
           let s = prngSeed >>> 0;
@@ -166,7 +167,7 @@ describe("PNG codec & metadata seeded fast-check fuzzing (2,500+ runs)", () => {
           }
 
           const inputCopy = rgba.slice();
-          const enc = encodeRgba8ToPng(width, height, rgba);
+          const enc = encodeRgba8ToPng(width, height, rgba, { compressionLevel });
           expect(enc.ok).toBe(true);
           if (!enc.ok) return;
 

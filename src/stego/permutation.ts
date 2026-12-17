@@ -14,6 +14,11 @@ import {
   validatePasswordBytes,
 } from "../crypto/index.js";
 import { err, ok, wipeBytes, type Result } from "../shared/index.js";
+import {
+  buildEligiblePixelRowPrefixSums,
+  resolveEligiblePixelIndexFromRowPrefixSums,
+  type EligiblePixelRowIndex,
+} from "./capacity.js";
 
 const utf8Encoder = new TextEncoder();
 
@@ -92,15 +97,30 @@ const TOP6_HASH_SCRATCH_BYTES = 65_536; // 64 KiB (multiple of 4)
  * Streams through a single 64 KiB scratch buffer (docs/STEGANOGRAPHY.md §3.4) to avoid
  * duplicating up to 64 MiB RGBA images in memory. 100% invariant across both 1-bit and
  * 2-bit RGB LSB embedding (alpha is never modified), preventing coordinate reuse across
- * distinct same-dimension covers. Scratch buffer and hasher state are wiped in `finally`.
+ * distinct same-dimension covers. Checks optional `signal?.aborted` every 64 KiB chunk
+ * (returning `null` if cancelled). Scratch buffer and hasher state are wiped in `finally`.
  */
-export function computeLsbInvariantTop6Hash(rgba: Uint8Array): Uint8Array {
+export function computeLsbInvariantTop6Hash(rgba: Uint8Array): Uint8Array;
+export function computeLsbInvariantTop6Hash(
+  rgba: Uint8Array,
+  signal: AbortSignal | undefined,
+): Uint8Array | null;
+export function computeLsbInvariantTop6Hash(
+  rgba: Uint8Array,
+  signal?: AbortSignal,
+): Uint8Array | null {
+  if (signal?.aborted) {
+    return null;
+  }
   const len = rgba.length;
   const scratch = new Uint8Array(Math.min(len, TOP6_HASH_SCRATCH_BYTES));
   const hasher = createSha256Hasher();
   try {
     let offset = 0;
     while (offset < len) {
+      if (signal?.aborted) {
+        return null;
+      }
       const chunkLen = Math.min(scratch.length, len - offset);
       let j = 0;
       for (; j + 3 < chunkLen; j += 4) {
@@ -134,6 +154,8 @@ export class SparsePixelPermutation implements PixelSequence {
   private readonly chachaNonce: Uint8Array;
   private readonly eligiblePixels: number;
   private readonly eligibleIndices: Uint32Array | null;
+  private readonly eligibleRowIndex: EligiblePixelRowIndex | null;
+  private readonly ownsRowIndex: boolean;
   private swapKeys: Uint32Array = new Uint32Array(0);
   private swapVals: Uint32Array = new Uint32Array(0);
   private swapUsed: Uint8Array = new Uint8Array(0);
@@ -150,7 +172,8 @@ export class SparsePixelPermutation implements PixelSequence {
     chachaKey: Uint8Array,
     chachaNonce: Uint8Array,
     eligiblePixels: number,
-    eligibleIndices: Uint32Array | null = null,
+    eligibleIndices: Uint32Array | EligiblePixelRowIndex | null = null,
+    ownsRowIndex = false,
   ) {
     if (chachaKey.length !== 32) {
       throw new RangeError("ChaCha20 permutation key must be 32 bytes.");
@@ -165,13 +188,31 @@ export class SparsePixelPermutation implements PixelSequence {
     ) {
       throw new RangeError("eligiblePixels must be an integer in [0, 2^32 - 1].");
     }
-    if (eligibleIndices !== null && eligibleIndices.length !== eligiblePixels) {
-      throw new RangeError("eligibleIndices length must match eligiblePixels.");
+    if (eligibleIndices instanceof Uint32Array) {
+      if (eligibleIndices.length !== eligiblePixels) {
+        throw new RangeError("eligibleIndices length must match eligiblePixels.");
+      }
+      this.eligibleIndices = eligibleIndices;
+      this.eligibleRowIndex = null;
+      this.ownsRowIndex = false;
+    } else if (eligibleIndices !== null) {
+      if (
+        eligibleIndices.eligiblePixels !== eligiblePixels ||
+        eligibleIndices.rowPrefixSums.length !== eligibleIndices.height
+      ) {
+        throw new RangeError("eligibleRowIndex metadata must match eligiblePixels.");
+      }
+      this.eligibleIndices = null;
+      this.eligibleRowIndex = eligibleIndices;
+      this.ownsRowIndex = ownsRowIndex;
+    } else {
+      this.eligibleIndices = null;
+      this.eligibleRowIndex = null;
+      this.ownsRowIndex = false;
     }
     this.chachaKey = new Uint8Array(chachaKey);
     this.chachaNonce = new Uint8Array(chachaNonce);
     this.eligiblePixels = eligiblePixels;
-    this.eligibleIndices = eligibleIndices;
   }
 
   private hashKey(k: number, mask: number): number {
@@ -383,11 +424,18 @@ export class SparsePixelPermutation implements PixelSequence {
 
   /**
    * Yield the next permuted RGBA8 pixel index in `[0, width * height)`,
-   * using the identity fast-path when `eligibleIndices === null`.
+   * using the identity fast-path when `eligibleIndices === null` and
+   * `eligibleRowIndex === null`, or compact row prefix-sum binary search.
    */
   nextPixelIndex(): number {
     const ord = this.nextEligibleOrdinal();
-    return this.eligibleIndices === null ? ord : this.eligibleIndices[ord]!;
+    if (this.eligibleIndices !== null) {
+      return this.eligibleIndices[ord]!;
+    }
+    if (this.eligibleRowIndex !== null) {
+      return resolveEligiblePixelIndexFromRowPrefixSums(this.eligibleRowIndex, ord);
+    }
+    return ord;
   }
 
   /** Best-effort zeroization of ChaCha20 key, nonce, active keystream slice, and swap table. */
@@ -405,6 +453,9 @@ export class SparsePixelPermutation implements PixelSequence {
     this.swapCount = 0;
     this.densePerm?.fill(0);
     this.densePerm = null;
+    if (this.ownsRowIndex && this.eligibleRowIndex !== null) {
+      this.eligibleRowIndex.rowPrefixSums.fill(0);
+    }
     this.wiped = true;
   }
 }
@@ -414,17 +465,23 @@ export interface KeyedPermutationParams {
   readonly height: number;
   readonly eligiblePixels: number;
   readonly rgba: Uint8Array;
-  readonly eligibleIndices: Uint32Array | null;
+  readonly eligibleIndices?: Uint32Array | EligiblePixelRowIndex | null;
   readonly placementKey: string;
+  readonly signal?: AbortSignal;
 }
 
 /**
  * Validate `placementKey` and derive a `SparsePixelPermutation` bound to the
  * cover's dimensions, eligible pixel count `E`, and LSB-invariant `top6Hash`.
+ * When `eligibleIndices` is omitted, builds a compact `Uint32Array(height)`
+ * (`<= 32 KiB`) row prefix-sum table (or `null` identity fast-path when all opaque).
  */
 export function createKeyedPermutation(
   params: KeyedPermutationParams,
 ): Result<SparsePixelPermutation> {
+  if (params.signal?.aborted) {
+    return err("CANCELLED", "PERM_CANCELLED", "Keyed permutation derivation cancelled.");
+  }
   const keyRes = validatePasswordBytes(params.placementKey);
   if (!keyRes.ok) {
     return err(
@@ -441,7 +498,11 @@ export function createKeyedPermutation(
   let prngSeed: Uint8Array | undefined;
 
   try {
-    top6Hash = computeLsbInvariantTop6Hash(params.rgba);
+    const hashRes = computeLsbInvariantTop6Hash(params.rgba, params.signal);
+    if (hashRes === null) {
+      return err("CANCELLED", "PERM_CANCELLED", "Keyed permutation derivation cancelled.");
+    }
+    top6Hash = hashRes;
 
     salt = new Uint8Array(PERM_SALT_BYTES);
     salt.set(GES1_PERM_SALT_DOMAIN, 0);
@@ -456,12 +517,27 @@ export function createKeyedPermutation(
     const chachaKey = prngSeed.subarray(0, 32);
     const chachaNonce = prngSeed.subarray(32, 44);
 
+    let indexMap: Uint32Array | EligiblePixelRowIndex | null;
+    let ownsRowIndex = false;
+    if (params.eligibleIndices !== undefined) {
+      indexMap = params.eligibleIndices;
+    } else {
+      indexMap = buildEligiblePixelRowPrefixSums(
+        params.rgba,
+        params.width,
+        params.height,
+        params.eligiblePixels,
+      );
+      ownsRowIndex = indexMap !== null;
+    }
+
     return ok(
       new SparsePixelPermutation(
         chachaKey,
         chachaNonce,
         params.eligiblePixels,
-        params.eligibleIndices,
+        indexMap,
+        ownsRowIndex,
       ),
     );
   } finally {

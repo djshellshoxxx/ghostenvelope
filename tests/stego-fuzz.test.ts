@@ -5,7 +5,10 @@ import { openEnvelope, sealEnvelope } from "../src/envelope/index.js";
 import { decodePngToRgba8, encodeRgba8ToPng } from "../src/png/index.js";
 import { type Result } from "../src/shared/index.js";
 import {
+  SparsePixelPermutation,
+  buildEligiblePixelRowPrefixSums,
   calculateStegoCapacityBytes,
+  collectEligiblePixelIndices,
   countEligibleOpaquePixels,
   embedEnvelopeInPng,
   extractEnvelopeFromPng,
@@ -287,6 +290,88 @@ describe("PNG steganography seeded fast-check fuzzing (2,700 runs)", () => {
         },
       ),
       { seed: 20261224, numRuns: 500 },
+    );
+  });
+
+  it("enforces SparsePixelPermutation bijection, determinism, and compact row prefix-sum equivalence invariants (400 runs)", () => {
+    fc.assert(
+      fc.property(
+        fc.uint8Array({ minLength: 32, maxLength: 32 }),
+        fc.uint8Array({ minLength: 12, maxLength: 12 }),
+        fc.integer({ min: 1, max: 300 }),
+        fc.integer({ min: 1, max: 300 }),
+        (key, nonce, total, rawCount) => {
+          const count = Math.min(rawCount, total);
+
+          // 1. Strict uniqueness in [0, total) and determinism across two instances
+          const permA = new SparsePixelPermutation(key, nonce, total, null);
+          const permB = new SparsePixelPermutation(key, nonce, total, null);
+          try {
+            const seen = new Set<number>();
+            for (let i = 0; i < count; i++) {
+              const a = permA.nextPixelIndex();
+              const b = permB.nextPixelIndex();
+              expect(a).toBe(b);
+              expect(Number.isInteger(a)).toBe(true);
+              expect(a).toBeGreaterThanOrEqual(0);
+              expect(a).toBeLessThan(total);
+              expect(seen.has(a)).toBe(false);
+              seen.add(a);
+            }
+            expect(seen.size).toBe(count);
+
+            // 2. Full bijection over {0, ..., total - 1} when drawing all elements
+            for (let i = count; i < total; i++) {
+              const a = permA.nextPixelIndex();
+              expect(a).toBeGreaterThanOrEqual(0);
+              expect(a).toBeLessThan(total);
+              expect(seen.has(a)).toBe(false);
+              seen.add(a);
+            }
+            expect(seen.size).toBe(total);
+          } finally {
+            permA.wipe();
+            permB.wipe();
+          }
+        },
+      ),
+      { seed: 20261225, numRuns: 300 },
+    );
+
+    // 3. Compact row prefix-sum index produces bit-identical pixel coordinates to flat collectEligiblePixelIndices
+    fc.assert(
+      fc.property(
+        fc.uint8Array({ minLength: 32, maxLength: 32 }),
+        fc.uint8Array({ minLength: 12, maxLength: 12 }),
+        fc.integer({ min: 1, max: 24 }),
+        fc.integer({ min: 1, max: 24 }),
+        fc.integer({ min: 1, max: 99 }),
+        fc.integer({ min: 1, max: 0x7fffffff }),
+        (key, nonce, w, h, transparentPct, seed) => {
+          const rgba = makePatternedRgba(w, h, seed);
+          let s = seed >>> 0;
+          for (let p = 0; p < w * h; p++) {
+            s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+            if (s % 100 < transparentPct) {
+              rgba[p * 4 + 3] = (s >>> 8) % 2 === 0 ? 0 : 128;
+            }
+          }
+          const eligible = countEligibleOpaquePixels(rgba);
+          const flat = collectEligiblePixelIndices(rgba, eligible);
+          const compact = buildEligiblePixelRowPrefixSums(rgba, w, h, eligible);
+          const pFlat = new SparsePixelPermutation(key, nonce, eligible, flat);
+          const pCompact = new SparsePixelPermutation(key, nonce, eligible, compact);
+          try {
+            for (let i = 0; i < eligible; i++) {
+              expect(pCompact.nextPixelIndex()).toBe(pFlat.nextPixelIndex());
+            }
+          } finally {
+            pFlat.wipe();
+            pCompact.wipe();
+          }
+        },
+      ),
+      { seed: 20261226, numRuns: 100 },
     );
   });
 });

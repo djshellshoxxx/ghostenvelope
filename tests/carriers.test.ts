@@ -772,4 +772,82 @@ describe("Unified CarrierAdapter registry, PNG/BMP/JPEG adapters, cross-format, 
     const exifRes = buildExifTiff({ make: "Test" }, { outputWidth: 100, outputHeight: 100 });
     expect(exifRes.ok).toBe(true);
   });
+
+  it("exposes hasStandardStegoHeader, directPathEligible, and eligibleUnits on CarrierInspection (MEDIUM F9) and supports strip-all on >4-IFD JPEGs (MEDIUM F10)", () => {
+    // Clean covers: hasStandardStegoHeader === false, eligibleUnits > 0
+    for (const [carrier, expectDirect] of [
+      [samplePng, undefined],
+      [sampleBmp, undefined],
+      [sampleJpeg, true],
+    ] as const) {
+      const insp = inspectCarrier(carrier);
+      expect(insp.ok).toBe(true);
+      if (!insp.ok) continue;
+      expect(insp.value.hasStandardStegoHeader).toBe(false);
+      expect(insp.value.eligibleUnits).toBeGreaterThan(0);
+      expect(insp.value.directPathEligible).toBe(expectDirect);
+    }
+
+    // Embedded Mode 0 (standard): hasStandardStegoHeader === true across PNG, BMP, JPEG
+    for (const [src, fmt] of [
+      [samplePng, "png"],
+      [sampleBmp, "bmp"],
+      [sampleJpeg, "jpeg"],
+    ] as const) {
+      const embStd = embedEnvelopeInCarrier(src, genvV1Bytes, { format: fmt });
+      expect(embStd.ok).toBe(true);
+      if (!embStd.ok) continue;
+      const inspStd = inspectCarrier(embStd.value.outputBytes);
+      expect(inspStd.ok).toBe(true);
+      if (inspStd.ok) {
+        expect(inspStd.value.hasStandardStegoHeader).toBe(true);
+        expect(inspStd.value.eligibleUnits).toBeGreaterThan(0);
+      }
+
+      // Embedded Mode 1 (keyed): hasStandardStegoHeader === false (plausibly indistinguishable from clean cover)
+      const embKeyed = embedEnvelopeInCarrier(src, genvV1Bytes, {
+        format: fmt,
+        placementKey: "carrier-inspect-key",
+      });
+      expect(embKeyed.ok).toBe(true);
+      if (!embKeyed.ok) continue;
+      const inspKeyed = inspectCarrier(embKeyed.value.outputBytes);
+      expect(inspKeyed.ok).toBe(true);
+      if (inspKeyed.ok) {
+        expect(inspKeyed.value.hasStandardStegoHeader).toBe(false);
+      }
+    }
+
+    // Unified embedEnvelopeInCarrier (strip-all) succeeds on a >4-IFD JPEG and allows maxDurationMs up to 90_000
+    const tiff5Ifds = new Uint8Array(8 + 5 * 6);
+    tiff5Ifds.set([0x49, 0x49, 0x2a, 0x00, 8, 0, 0, 0], 0);
+    for (let i = 0; i < 4; i++) {
+      tiff5Ifds[8 + i * 6 + 2] = (8 + (i + 1) * 6) & 0xff;
+    }
+    const exifHeader = new TextEncoder().encode("Exif\0\0");
+    const app1Payload = new Uint8Array(exifHeader.length + tiff5Ifds.length);
+    app1Payload.set(exifHeader, 0);
+    app1Payload.set(tiff5Ifds, exifHeader.length);
+    const segLen = app1Payload.length + 2;
+    const smartphoneJpeg = new Uint8Array(sampleJpeg.length + 4 + app1Payload.length);
+    smartphoneJpeg.set(sampleJpeg.subarray(0, 2), 0);
+    smartphoneJpeg[2] = 0xff;
+    smartphoneJpeg[3] = 0xe1;
+    smartphoneJpeg[4] = (segLen >>> 8) & 0xff;
+    smartphoneJpeg[5] = segLen & 0xff;
+    smartphoneJpeg.set(app1Payload, 6);
+    smartphoneJpeg.set(sampleJpeg.subarray(2), 6 + app1Payload.length);
+
+    const embRes = embedEnvelopeInCarrier(smartphoneJpeg, genvV1Bytes, {
+      format: "jpeg",
+      maxDurationMs: 90_000,
+    });
+    expect(embRes.ok).toBe(true);
+    if (embRes.ok) {
+      expect(embRes.value.roundTripVerified).toBe(true);
+      const extRes = extractEnvelopeFromCarrier(embRes.value.outputBytes);
+      expect(extRes.ok).toBe(true);
+      if (extRes.ok) expect(extRes.value.envelopeBytes).toEqual(genvV1Bytes);
+    }
+  });
 });
