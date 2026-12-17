@@ -172,7 +172,7 @@ Decoders MUST execute all structural checks **before** running Argon2id, HPKE, o
   - `deniableFormat?: boolean` (`true` for v2)
 - **`OpenedEnvelope` (Strict Privacy Contract):**
   - Retains all v1 fields (`kind`, `payload`, `archiveEntries?`, `filename`, `mimeType`, `aead`, `padded`, `authenticated: true`).
-  - Adds optional `envelopeVersion: 1 | 2` and optional `policy?: OpenedPolicySummary` (`policyIdHex`, `expiresAtMs`, `maxExtractions`, `remainingExtractions`, `isDeviceBound`, `expireOnSessionEnd`).
+  - Adds optional `envelopeVersion: 1 | 2` and optional `policy?: OpenedPolicySummary` (`policyIdHex`, `expiresAtMs`, `maxExtractions`, `usedExtractions`, `remainingExtractions`, `isDeviceBound`, `expireOnSessionEnd`).
   - **NEVER** exposes `compartmentIndex` (`0` vs `1`) or any `"decoy"` / `"real"` classification.
 - **HPKE-Only `GENV` v2 Seal:** Sealing with X25519 recipients and no password populates `sharedArgon2` with `standard` params + CSPRNG salt and fills both 88-byte password wrap fields with CSPRNG bytes, preserving identical outer structure.
 - **Dual-KDF Seal Timeout:** Sealing a dual-password `GENV` v2 envelope runs Argon2id twice (`2 * m * t`), so `computeCryptoTimeoutMs` scales seal timeouts by `2×` when sealing v2 dual-password envelopes.
