@@ -2006,5 +2006,235 @@ describe("JPEG tables, DCT, codec, and GEJ1 steganography", () => {
         expect(ext.value.envelopeBytes).toEqual(validGenvV1);
       }
     });
+
+    it("HIGH F1 (SOF0/SOF1): rejects sequential JPEGs missing scans for declared frame components", () => {
+      const q1 = new Uint8Array(65);
+      q1.fill(2);
+      q1[0] = 0;
+
+      // Minimal DC table (code '0' -> cat 0) and AC table (code '0' -> EOB 0x00)
+      const dcDht = new Uint8Array(1 + 16 + 1);
+      dcDht[0] = 0x00;
+      dcDht[1] = 1; // 1 code of length 1
+      dcDht[17] = 0x00;
+      const acDht = new Uint8Array(1 + 16 + 1);
+      acDht[0] = 0x10;
+      acDht[1] = 1;
+      acDht[17] = 0x00;
+
+      // 3-component 8x8 frame declaring components 1, 2, 3, but SOS only scans component 1
+      for (const sofMarker of [0xc0, 0xc1] as const) {
+        const sofPayload = new Uint8Array([
+          8, // precision
+          0, 8, // height = 8
+          0, 8, // width = 8
+          3, // 3 components
+          1, 0x11, 0,
+          2, 0x11, 0,
+          3, 0x11, 0,
+        ]);
+        const sosPayload = new Uint8Array([
+          1, // only 1 component scanned
+          1, 0x00, // component 1, dc=0, ac=0
+          0, 63, 0, // ss=0, se=63, ah/al=0
+        ]);
+        const missingCompJpeg = concatBytes(
+          new Uint8Array([0xff, 0xd8]),
+          makeSegment(0xdb, q1),
+          makeSegment(sofMarker, sofPayload),
+          makeSegment(0xc4, dcDht),
+          makeSegment(0xc4, acDht),
+          makeSegment(0xda, sosPayload),
+          new Uint8Array([0x00]), // 1 block: DC=0, AC=EOB
+          new Uint8Array([0xff, 0xd9]),
+        );
+
+        const dec = decodeJpegDct(missingCompJpeg);
+        expect(dec.ok).toBe(false);
+        if (!dec.ok) {
+          expect(dec.error.code).toBe("MALFORMED_CARRIER");
+          expect(dec.error.reason).toBe("MISSING_COMPONENT_SCAN");
+        }
+      }
+    });
+
+    it("HIGH F1 (SOF2): enforces per-(component, k) bitplane state on progressive refinement scans", () => {
+      const q1 = new Uint8Array(65);
+      q1.fill(2);
+      q1[0] = 0;
+
+      // Minimal DC & AC tables: code '0' -> symbol 0x00 (DC diff 0 / AC EOB)
+      const dcDht = new Uint8Array(1 + 16 + 1);
+      dcDht[0] = 0x00;
+      dcDht[1] = 1;
+      dcDht[17] = 0x00;
+      const acDht = new Uint8Array(1 + 16 + 1);
+      acDht[0] = 0x10;
+      acDht[1] = 1;
+      acDht[17] = 0x00;
+
+      const sof2Payload = new Uint8Array([8, 0, 8, 0, 8, 1, 1, 0x11, 0]);
+      const buildProg = (scans: ReadonlyArray<[number, number, number, number]>): Uint8Array => {
+        const parts: Uint8Array[] = [
+          new Uint8Array([0xff, 0xd8]),
+          makeSegment(0xdb, q1),
+          makeSegment(0xc2, sof2Payload),
+          makeSegment(0xc4, dcDht),
+          makeSegment(0xc4, acDht),
+        ];
+        for (const [ss, se, ah, al] of scans) {
+          parts.push(
+            makeSegment(
+              0xda,
+              new Uint8Array([1, 1, 0x00, ss, se, ((ah & 0x0f) << 4) | (al & 0x0f)]),
+            ),
+          );
+          parts.push(new Uint8Array([0x00]));
+        }
+        parts.push(new Uint8Array([0xff, 0xd9]));
+        return concatBytes(...parts);
+      };
+
+      // 1. Refinement without prior ah === 0 scan -> PROGRESSIVE_REFINE_BEFORE_FIRST
+      const refineFirst = decodeJpegDct(buildProg([[0, 0, 0, 0], [1, 63, 1, 0]]));
+      expect(refineFirst.ok).toBe(false);
+      if (!refineFirst.ok) {
+        expect(refineFirst.error.code).toBe("MALFORMED_CARRIER");
+        expect(refineFirst.error.reason).toBe("PROGRESSIVE_REFINE_BEFORE_FIRST");
+      }
+
+      // 2. Skipped bitplane (al=2 followed by ah=1) -> PROGRESSIVE_SKIPPED_BITPLANE
+      const skippedPlane = decodeJpegDct(
+        buildProg([
+          [0, 0, 0, 0],
+          [1, 63, 0, 2],
+          [1, 63, 1, 0],
+        ]),
+      );
+      expect(skippedPlane.ok).toBe(false);
+      if (!skippedPlane.ok) {
+        expect(skippedPlane.error.code).toBe("MALFORMED_CARRIER");
+        expect(skippedPlane.error.reason).toBe("PROGRESSIVE_SKIPPED_BITPLANE");
+      }
+
+      // 3. Overlapping refinement scan (1..30 refined 1->0, then 10..63 tries 1->0 again) -> OVERLAPPING_PROGRESSIVE_SCAN
+      const overlappingRefine = decodeJpegDct(
+        buildProg([
+          [0, 0, 0, 0],
+          [1, 63, 0, 1],
+          [1, 30, 1, 0],
+          [10, 63, 1, 0],
+        ]),
+      );
+      expect(overlappingRefine.ok).toBe(false);
+      if (!overlappingRefine.ok) {
+        expect(overlappingRefine.error.code).toBe("MALFORMED_CARRIER");
+        expect(overlappingRefine.error.reason).toBe("OVERLAPPING_PROGRESSIVE_SCAN");
+      }
+
+      // 4. Valid monotonic refinement chain (0->2, 2->1, 1->0) succeeds cleanly
+      const validChain = decodeJpegDct(
+        buildProg([
+          [0, 0, 0, 0],
+          [1, 63, 0, 2],
+          [1, 63, 2, 1],
+          [1, 63, 1, 0],
+        ]),
+      );
+      expect(validChain.ok).toBe(true);
+    });
+
+    it("MEDIUM F8 #3: emits sensitive metadata notices for APP0:JFXX, unrecognized APP1, APP3..APP10, and APP15", () => {
+      const baseRes = encodeRgba8ToJpeg(32, 24, makeTexturedRgba(32, 24, 8803), { quality: 90 });
+      expect(baseRes.ok).toBe(true);
+      if (!baseRes.ok) return;
+
+      const enc = new TextEncoder();
+      const jfxxPayload = concatBytes(enc.encode("JFXX\0"), new Uint8Array([0x10, 0x01, 0x02]));
+      const unknownApp1Payload = enc.encode("VendorPrivateMeta\0secret");
+      const crafted = concatBytes(
+        baseRes.value.subarray(0, 2),
+        makeSegment(0xe0, jfxxPayload),
+        makeSegment(0xe1, unknownApp1Payload),
+        makeSegment(0xe3, new Uint8Array([1, 2, 3])), // APP3
+        makeSegment(0xe7, new Uint8Array([4, 5, 6])), // APP7
+        makeSegment(0xea, new Uint8Array([7, 8, 9])), // APP10
+        makeSegment(0xef, new Uint8Array([10, 11, 12])), // APP15
+        baseRes.value.subarray(2),
+      );
+
+      const dec = decodeJpegDct(crafted);
+      expect(dec.ok).toBe(true);
+      if (!dec.ok) return;
+
+      const expectedKeys = [
+        "JPEG:APP0:JFXX",
+        "JPEG:APP1",
+        "JPEG:APP3",
+        "JPEG:APP7",
+        "JPEG:APP10",
+        "JPEG:APP15",
+      ];
+      for (const key of expectedKeys) {
+        const field = dec.value.metadataFields.find((f) => f.key === key);
+        expect(field, `expected metadata field ${key}`).toBeDefined();
+        expect(field?.sensitive).toBe(true);
+      }
+    });
+
+    it("MEDIUM F10: tolerantExif handles real-world >4-IFD EXIF JPEGs while strict default rejects and direct path is conservatively disabled", () => {
+      const baseRes = encodeRgba8ToJpeg(96, 64, makeTexturedRgba(96, 64, 10101), { quality: 92 });
+      expect(baseRes.ok).toBe(true);
+      if (!baseRes.ok) return;
+
+      // Build synthetic 5-IFD little-endian TIFF (exceeds EXIF_MAX_IFDS = 4):
+      // Header (8B) + 5 empty IFDs (each 2B count=0 + 4B nextIfdOffset = 6B -> offsets 8, 14, 20, 26, 32)
+      const tiff5Ifds = new Uint8Array(8 + 5 * 6);
+      tiff5Ifds.set([0x49, 0x49, 0x2a, 0x00, 8, 0, 0, 0], 0);
+      for (let i = 0; i < 4; i++) {
+        const off = 8 + i * 6;
+        const nextOff = 8 + (i + 1) * 6;
+        tiff5Ifds[off + 2] = nextOff & 0xff;
+      }
+      const app1Payload = concatBytes(new TextEncoder().encode("Exif\0\0"), tiff5Ifds);
+      const smartphoneJpeg = injectSegmentAfterSoi(baseRes.value, 0xe1, app1Payload);
+
+      // 1. Strict default (tolerantExif: false) rejects >4 IFDs
+      const strictDec = decodeJpegDct(smartphoneJpeg);
+      expect(strictDec.ok).toBe(false);
+      if (!strictDec.ok) {
+        expect(strictDec.error.reason).toBe("EXIF_TOO_MANY_IFDS");
+      }
+
+      // 2. tolerantExif: true succeeds, flags hasMalformedExif, emits sensitive notice, and disables direct path
+      const tolDec = decodeJpegDct(smartphoneJpeg, { tolerantExif: true });
+      expect(tolDec.ok).toBe(true);
+      if (!tolDec.ok) return;
+      expect(tolDec.value.hasMalformedExif).toBe(true);
+      const malField = tolDec.value.metadataFields.find((f) => f.key === "JPEG:MalformedAPP1Exif");
+      expect(malField).toBeDefined();
+      expect(malField?.sensitive).toBe(true);
+      expect(isDirectJpegPathEligible(tolDec.value)).toBe(false);
+      expect(isDirectJpegPathEligible(tolDec.value, { applyExifOrientation: false })).toBe(true);
+
+      // 3. strip-all embedEnvelopeInJpeg succeeds cleanly via transcode path and strips malformed EXIF
+      const emb = embedEnvelopeInJpeg(smartphoneJpeg, validGenvV1);
+      expect(emb.ok).toBe(true);
+      if (!emb.ok) return;
+      expect(emb.value.pathUsed).toBe("transcode");
+      expect(emb.value.verifiedRoundTrip).toBe(true);
+
+      // Output JPEG is strictly valid even under strict EXIF mode
+      const outStrict = decodeJpegDct(emb.value.outputJpeg);
+      expect(outStrict.ok).toBe(true);
+
+      // 4. extractEnvelopeFromJpeg succeeds even when malformed >4-IFD APP1 is present on a GEJ1 JPEG
+      const embeddedWithMalformedExif = injectSegmentAfterSoi(emb.value.outputJpeg, 0xe1, app1Payload);
+      const ext = extractEnvelopeFromJpeg(embeddedWithMalformedExif);
+      expect(ext.ok).toBe(true);
+      if (ext.ok) {
+        expect(ext.value.envelopeBytes).toEqual(validGenvV1);
+      }
+    });
   });
 });

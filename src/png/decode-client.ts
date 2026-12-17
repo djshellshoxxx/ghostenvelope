@@ -67,11 +67,15 @@ export async function validatePngDecodeInWorker(
   const started = performance.now();
   if (options.signal?.aborted) return pngDecodeFailure("DECODE_CANCELLED");
   // These preflight cases return before examining contents or allocating.
-  if (!isUint8Array(input) || input.byteLength > limits.maxFileBytes) {
+  if (!isUint8Array(input)) {
     const preflight = validatePngPreflight(input, limits);
     return preflight.ok ? pngDecodeFailure("DECODE_FAILED") : preflight;
   }
   if (isSharedPngInput(input)) return pngDecodeFailure("SHARED_INPUT");
+  if (input.byteLength > limits.maxFileBytes) {
+    const preflight = validatePngPreflight(input, limits);
+    return preflight.ok ? pngDecodeFailure("DECODE_FAILED") : preflight;
+  }
   const fileBytes = input.byteLength;
   if (active) return pngDecodeFailure("DECODE_BUSY");
   if (typeof Worker === "undefined") return pngDecodeFailure("DECODER_UNAVAILABLE");

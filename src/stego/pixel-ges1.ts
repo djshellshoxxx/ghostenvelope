@@ -29,7 +29,6 @@ import {
 } from "../shared/index.js";
 import {
   calculateStegoCapacityBytes,
-  collectEligiblePixelIndices,
   countEligibleOpaquePixels,
 } from "./capacity.js";
 import {
@@ -72,7 +71,7 @@ interface EmbedMetrics {
   modifiedChannels: number;
 }
 
-const ABORT_CHECK_BYTE_MASK = 0xfff; // Check AbortSignal every 4096 bytes.
+const ABORT_CHECK_BYTE_MASK = 0xfff; // Check AbortSignal / deadline every 4096 bytes.
 
 function readU32BE(bytes: Uint8Array, offset: number): number {
   return (
@@ -216,20 +215,23 @@ function createPixelSequence(
   height: number,
   eligiblePixels: number,
   rgba: Uint8Array,
+  signal?: AbortSignal,
 ): Result<PixelSequence> {
   if (placement === "standard") {
     return ok(new SequentialPixelSequence(rgba, eligiblePixels));
   }
-  const eligibleIndices = collectEligiblePixelIndices(rgba, eligiblePixels);
+  // Omit flat eligibleIndices so createKeyedPermutation uses compact <= 32 KiB row prefix sums.
   return createKeyedPermutation({
     width,
     height,
     eligiblePixels,
     rgba,
-    eligibleIndices,
     placementKey: placementKey!,
+    signal,
   });
 }
+
+type ByteLoopStopReason = "ok" | "cancelled" | "timeout";
 
 function embedBytesInPlace(
   rgba: Uint8Array,
@@ -238,7 +240,8 @@ function embedBytesInPlace(
   lsbDepth: 1 | 2,
   metrics: EmbedMetrics,
   signal?: AbortSignal,
-): boolean {
+  deadlineMs?: number,
+): ByteLoopStopReason {
   let ch = 3;
   let pixelOffset = 0;
   let sse = metrics.sse;
@@ -247,8 +250,9 @@ function embedBytesInPlace(
 
   if (lsbDepth === 1) {
     for (let i = 0; i < len; i++) {
-      if ((i & ABORT_CHECK_BYTE_MASK) === 0 && signal?.aborted) {
-        return false;
+      if ((i & ABORT_CHECK_BYTE_MASK) === 0) {
+        if (signal?.aborted) return "cancelled";
+        if (deadlineMs !== undefined && performance.now() >= deadlineMs) return "timeout";
       }
       const byteVal = data[i]!;
       for (let shift = 7; shift >= 0; shift--) {
@@ -270,8 +274,9 @@ function embedBytesInPlace(
     }
   } else {
     for (let i = 0; i < len; i++) {
-      if ((i & ABORT_CHECK_BYTE_MASK) === 0 && signal?.aborted) {
-        return false;
+      if ((i & ABORT_CHECK_BYTE_MASK) === 0) {
+        if (signal?.aborted) return "cancelled";
+        if (deadlineMs !== undefined && performance.now() >= deadlineMs) return "timeout";
       }
       const byteVal = data[i]!;
       for (let shift = 6; shift >= 0; shift -= 2) {
@@ -295,7 +300,7 @@ function embedBytesInPlace(
 
   metrics.sse = sse;
   metrics.modifiedChannels = modifiedChannels;
-  return true;
+  return "ok";
 }
 
 function extractBytesFromSequence(
@@ -304,16 +309,26 @@ function extractBytesFromSequence(
   byteLength: number,
   lsbDepth: 1 | 2,
   signal?: AbortSignal,
-): Uint8Array | null {
+  deadlineMs?: number,
+):
+  | { readonly status: "ok"; readonly bytes: Uint8Array }
+  | { readonly status: "cancelled" }
+  | { readonly status: "timeout" } {
   const out = new Uint8Array(byteLength);
   let ch = 3;
   let pixelOffset = 0;
 
   if (lsbDepth === 1) {
     for (let i = 0; i < byteLength; i++) {
-      if ((i & ABORT_CHECK_BYTE_MASK) === 0 && signal?.aborted) {
-        wipeBytes(out);
-        return null;
+      if ((i & ABORT_CHECK_BYTE_MASK) === 0) {
+        if (signal?.aborted) {
+          wipeBytes(out);
+          return { status: "cancelled" };
+        }
+        if (deadlineMs !== undefined && performance.now() >= deadlineMs) {
+          wipeBytes(out);
+          return { status: "timeout" };
+        }
       }
       let byteVal = 0;
       for (let bit = 0; bit < 8; bit++) {
@@ -328,9 +343,15 @@ function extractBytesFromSequence(
     }
   } else {
     for (let i = 0; i < byteLength; i++) {
-      if ((i & ABORT_CHECK_BYTE_MASK) === 0 && signal?.aborted) {
-        wipeBytes(out);
-        return null;
+      if ((i & ABORT_CHECK_BYTE_MASK) === 0) {
+        if (signal?.aborted) {
+          wipeBytes(out);
+          return { status: "cancelled" };
+        }
+        if (deadlineMs !== undefined && performance.now() >= deadlineMs) {
+          wipeBytes(out);
+          return { status: "timeout" };
+        }
       }
       let byteVal = 0;
       for (let pair = 0; pair < 4; pair++) {
@@ -345,7 +366,7 @@ function extractBytesFromSequence(
     }
   }
 
-  return out;
+  return { status: "ok", bytes: out };
 }
 
 function buildGes1Header(
@@ -400,8 +421,12 @@ export function hasValidStandardGes1Header(rgba: Uint8Array, eligiblePixels: num
   const seq = new SequentialPixelSequence(rgba, eligiblePixels);
   let header: Uint8Array | null = null;
   try {
-    header = extractBytesFromSequence(rgba, seq, GES1_HEADER_BYTES, 1);
-    if (header === null || !hasGes1Magic(header)) {
+    const headerRes = extractBytesFromSequence(rgba, seq, GES1_HEADER_BYTES, 1);
+    if (headerRes.status !== "ok") {
+      return false;
+    }
+    header = headerRes.bytes;
+    if (!hasGes1Magic(header)) {
       return false;
     }
     const storedCrc24 = (header[9]! << 16) | (header[10]! << 8) | header[11]!;
@@ -439,7 +464,14 @@ export function embedGes1InRgba8InPlace(
   placement: PlacementMode,
   placementKey: string | undefined,
   signal?: AbortSignal,
+  deadlineMs?: number,
 ): Result<Ges1EmbedPixelResult> {
+  if (signal?.aborted) {
+    return err("CANCELLED", "EMBED_CANCELLED", "Steganographic embedding cancelled.");
+  }
+  if (deadlineMs !== undefined && performance.now() >= deadlineMs) {
+    return err("RESOURCE_LIMIT", "ENCODE_TIMEOUT", "Steganographic embedding time limit exceeded.");
+  }
   if (rgba.length !== width * height * 4) {
     return err(
       "MALFORMED_CARRIER",
@@ -466,23 +498,45 @@ export function embedGes1InRgba8InPlace(
     normalizeInvisibleTransparentRgbInPlace(rgba, width * height, eligiblePixels);
 
     header = buildGes1Header(lsbDepth, placement, envelope.length);
-    const seqRes = createPixelSequence(placement, placementKey, width, height, eligiblePixels, rgba);
+    const seqRes = createPixelSequence(
+      placement,
+      placementKey,
+      width,
+      height,
+      eligiblePixels,
+      rgba,
+      signal,
+    );
     if (!seqRes.ok) {
+      if (seqRes.error.code === "CANCELLED") {
+        return err("CANCELLED", "EMBED_CANCELLED", "Steganographic embedding cancelled.");
+      }
       return seqRes;
     }
     seq = seqRes.value;
 
     // Embed 12-byte header at 1 LSB/channel into seq[0, 32).
-    if (!embedBytesInPlace(rgba, seq, header, 1, metrics, signal)) {
+    const hdrStatus = embedBytesInPlace(rgba, seq, header, 1, metrics, signal, deadlineMs);
+    if (hdrStatus === "cancelled") {
       return err("CANCELLED", "EMBED_CANCELLED", "Steganographic embedding cancelled.");
     }
+    if (hdrStatus === "timeout") {
+      return err("RESOURCE_LIMIT", "ENCODE_TIMEOUT", "Steganographic embedding time limit exceeded.");
+    }
     // Embed GENV v1/v2 body at lsbDepth bits/channel into seq[32, 32 + bodyPixels).
-    if (!embedBytesInPlace(rgba, seq, envelope, lsbDepth, metrics, signal)) {
+    const bodyStatus = embedBytesInPlace(rgba, seq, envelope, lsbDepth, metrics, signal, deadlineMs);
+    if (bodyStatus === "cancelled") {
       return err("CANCELLED", "EMBED_CANCELLED", "Steganographic embedding cancelled.");
+    }
+    if (bodyStatus === "timeout") {
+      return err("RESOURCE_LIMIT", "ENCODE_TIMEOUT", "Steganographic embedding time limit exceeded.");
     }
 
     if (signal?.aborted) {
       return err("CANCELLED", "EMBED_CANCELLED", "Steganographic embedding cancelled.");
+    }
+    if (deadlineMs !== undefined && performance.now() >= deadlineMs) {
+      return err("RESOURCE_LIMIT", "ENCODE_TIMEOUT", "Steganographic embedding time limit exceeded.");
     }
 
     const totalEligibleChannels = eligiblePixels * 3;
@@ -521,7 +575,14 @@ export function extractGes1FromRgba8(
   placement: PlacementMode,
   placementKey: string | undefined,
   signal?: AbortSignal,
+  deadlineMs?: number,
 ): Result<Ges1ExtractPixelResult> {
+  if (signal?.aborted) {
+    return err("CANCELLED", "EXTRACT_CANCELLED", "Steganographic extraction cancelled.");
+  }
+  if (deadlineMs !== undefined && performance.now() >= deadlineMs) {
+    return err("RESOURCE_LIMIT", "DECODE_TIMEOUT", "Steganographic extraction time limit exceeded.");
+  }
   if (rgba.length !== width * height * 4) {
     return err(
       "MALFORMED_CARRIER",
@@ -546,17 +607,32 @@ export function extractGes1FromRgba8(
 
     normalizeInvisibleTransparentRgbInPlace(rgba, width * height, eligiblePixels);
 
-    const seqRes = createPixelSequence(placement, placementKey, width, height, eligiblePixels, rgba);
+    const seqRes = createPixelSequence(
+      placement,
+      placementKey,
+      width,
+      height,
+      eligiblePixels,
+      rgba,
+      signal,
+    );
     if (!seqRes.ok) {
+      if (seqRes.error.code === "CANCELLED") {
+        return err("CANCELLED", "EXTRACT_CANCELLED", "Steganographic extraction cancelled.");
+      }
       return seqRes;
     }
     seq = seqRes.value;
 
     // Step 3: Extract 12-byte header from seq[0, 32) at 1 LSB/channel.
-    header = extractBytesFromSequence(rgba, seq, GES1_HEADER_BYTES, 1, signal);
-    if (header === null) {
+    const headerRes = extractBytesFromSequence(rgba, seq, GES1_HEADER_BYTES, 1, signal, deadlineMs);
+    if (headerRes.status === "cancelled") {
       return err("CANCELLED", "EXTRACT_CANCELLED", "Steganographic extraction cancelled.");
     }
+    if (headerRes.status === "timeout") {
+      return err("RESOURCE_LIMIT", "DECODE_TIMEOUT", "Steganographic extraction time limit exceeded.");
+    }
+    header = headerRes.bytes;
 
     // Step 4: Check "GES1" magic.
     if (!hasGes1Magic(header)) {
@@ -612,10 +688,14 @@ export function extractGes1FromRgba8(
     }
 
     // Step 9: Extract payloadLength bytes from seq[32, 32 + bodyPixels) at lsbDepth.
-    const envelopeBytes = extractBytesFromSequence(rgba, seq, payloadLength, lsbDepth, signal);
-    if (envelopeBytes === null) {
+    const bodyRes = extractBytesFromSequence(rgba, seq, payloadLength, lsbDepth, signal, deadlineMs);
+    if (bodyRes.status === "cancelled") {
       return err("CANCELLED", "EXTRACT_CANCELLED", "Steganographic extraction cancelled.");
     }
+    if (bodyRes.status === "timeout") {
+      return err("RESOURCE_LIMIT", "DECODE_TIMEOUT", "Steganographic extraction time limit exceeded.");
+    }
+    const envelopeBytes = bodyRes.bytes;
 
     // Step 10: Verify extracted bytes pass GENV v1 or v2 outer framing inspection.
     const envCheck = inspectEnvelope(envelopeBytes);

@@ -51,8 +51,8 @@ import {
   countEligibleOpaquePixels,
   embedEnvelopeInOwnedJpegDct,
   embedEnvelopeInOwnedRgba8ToBmp,
+  embedEnvelopeInOwnedRgba8ToJpeg,
   embedEnvelopeInOwnedRgba8ToPng,
-  embedEnvelopeInRgba8ToJpeg,
   extractEnvelopeFromBmp,
   extractEnvelopeFromJpeg,
   extractEnvelopeFromPng,
@@ -65,7 +65,7 @@ import {
   validateGes1PlacementOptions,
   type StegoProgressCallback,
 } from "../stego/index.js";
-import { transformRgba8 } from "./image-ops.js";
+import { resolveTargetDimensions, transformRgba8 } from "./image-ops.js";
 import type {
   CarrierAdapter,
   CarrierCodecCallOptions,
@@ -80,6 +80,13 @@ import type {
 const DEFAULT_STRIP_ALL_PLAN: MetadataExportPlan = Object.freeze({ mode: "strip-all" });
 
 const VALID_PNG_COMPRESSION_LEVELS: ReadonlySet<number> = new Set([0, 3, 6, 9]);
+const MAX_CARRIER_DURATION_MS = 90_000;
+
+function remainingCarrierDurationMs(deadlineMs: number | undefined): number | undefined {
+  if (deadlineMs === undefined) return undefined;
+  const rem = Math.floor(deadlineMs - performance.now());
+  return rem < 1 ? 0 : Math.min(MAX_CARRIER_DURATION_MS, rem);
+}
 
 function resolveCodecCallOpts(
   signalOrOpts?: AbortSignal | CarrierCodecCallOptions,
@@ -308,7 +315,7 @@ function runUnifiedCarrierEmbed(
     (typeof options.maxDurationMs !== "number" ||
       !Number.isSafeInteger(options.maxDurationMs) ||
       options.maxDurationMs < 1 ||
-      options.maxDurationMs > 60_000)
+      options.maxDurationMs > MAX_CARRIER_DURATION_MS)
   ) {
     return err(
       "RESOURCE_LIMIT",
@@ -316,6 +323,10 @@ function runUnifiedCarrierEmbed(
       "Codec maxDurationMs must be a positive integer within bounds.",
     );
   }
+
+  // Single cumulative monotonic deadline shared across decode / transform / embed / encode / verify.
+  const deadlineMs =
+    options.maxDurationMs !== undefined ? performance.now() + options.maxDurationMs : undefined;
 
   const sourceFormat = detectCarrierFormat(sourceBytes);
   if (sourceFormat === null) {
@@ -346,9 +357,14 @@ function runUnifiedCarrierEmbed(
 
     if (sourceFormat === "jpeg") {
       onProgress?.(0.05, "decoding");
+      const decodeBudget = remainingCarrierDurationMs(deadlineMs);
+      if (decodeBudget !== undefined && decodeBudget < 1) {
+        return err("RESOURCE_LIMIT", "DECODE_TIMEOUT", "Carrier decoding time limit exceeded.");
+      }
       const dctRes = decodeJpegDct(sourceBytes, {
         signal,
-        maxDurationMs: options.maxDurationMs,
+        maxDurationMs: decodeBudget,
+        tolerantExif: metadataPlanInput.mode === "strip-all",
       });
       if (!dctRes.ok) return dctRes;
       let dct: DecodedJpegDct | undefined = dctRes.value;
@@ -376,6 +392,11 @@ function runUnifiedCarrierEmbed(
           if (!planRes.ok) return planRes;
           const planned = planRes.value;
 
+          const directBudget = remainingCarrierDurationMs(deadlineMs);
+          if (directBudget !== undefined && directBudget < 1) {
+            return err("RESOURCE_LIMIT", "ENCODE_TIMEOUT", "Carrier embedding time limit exceeded.");
+          }
+
           const embedRes = embedEnvelopeInOwnedJpegDct(
             dct,
             envelope,
@@ -385,7 +406,7 @@ function runUnifiedCarrierEmbed(
               dpi: planned.exifApp1Bytes ? undefined : planned.dpi,
               exifApp1Bytes: planned.exifApp1Bytes,
             },
-            { signal, maxDurationMs: options.maxDurationMs },
+            { signal, maxDurationMs: directBudget },
             stegoProgress,
           );
           if (embedRes.ok) {
@@ -411,10 +432,15 @@ function runUnifiedCarrierEmbed(
           });
         }
 
+        const idctBudget = remainingCarrierDurationMs(deadlineMs);
+        if (idctBudget !== undefined && idctBudget < 1) {
+          return err("RESOURCE_LIMIT", "DECODE_TIMEOUT", "Carrier decoding time limit exceeded.");
+        }
+
         // General / Cross-Format / Transform Path starting from decoded JPEG DCT grid.
         const rgbaRes = dctToRgba8(dct, {
           signal,
-          maxDurationMs: options.maxDurationMs,
+          maxDurationMs: idctBudget,
         });
         if (!rgbaRes.ok) return rgbaRes;
         srcWidth = rgbaRes.value.width;
@@ -428,9 +454,13 @@ function runUnifiedCarrierEmbed(
       }
     } else if (sourceFormat === "png") {
       onProgress?.(0.05, "decoding");
+      const decodeBudget = remainingCarrierDurationMs(deadlineMs);
+      if (decodeBudget !== undefined && decodeBudget < 1) {
+        return err("RESOURCE_LIMIT", "DECODE_TIMEOUT", "Carrier decoding time limit exceeded.");
+      }
       const decodeRes = decodePngToRgba8(sourceBytes, {
         signal,
-        maxDurationMs: options.maxDurationMs,
+        maxDurationMs: decodeBudget,
       });
       if (!decodeRes.ok) return decodeRes;
 
@@ -466,6 +496,9 @@ function runUnifiedCarrierEmbed(
     } else {
       // sourceFormat === "bmp"
       onProgress?.(0.05, "decoding");
+      if (deadlineMs !== undefined && performance.now() >= deadlineMs) {
+        return err("RESOURCE_LIMIT", "DECODE_TIMEOUT", "Carrier decoding time limit exceeded.");
+      }
       const decodeRes = decodeBmpToRgba8(sourceBytes, { signal });
       if (!decodeRes.ok) return decodeRes;
 
@@ -479,15 +512,65 @@ function runUnifiedCarrierEmbed(
     onProgress?.(0.15, "decoding");
 
     // Step 1: Apply pre-embed RGBA8 transforms (EXIF orientation + optional crop + optional resize).
+    // Skip transformRgba8 entirely when the requested transform is a validated no-op (avoids a 64 MiB copy).
     let outWidth = srcWidth;
     let outHeight = srcHeight;
     let workingRgba = decodedRgba;
 
+    if (options.transform !== undefined && (options.transform === null || typeof options.transform !== "object")) {
+      return err(
+        "MALFORMED_CARRIER",
+        "INVALID_TRANSFORM_OPTIONS",
+        "Image transform options must be an object.",
+      );
+    }
+
+    const applyOrientation = options.transform?.applyExifOrientation !== false;
+    if (applyOrientation && sourceExifOrientation !== undefined) {
+      if (
+        !Number.isSafeInteger(sourceExifOrientation) ||
+        sourceExifOrientation < 1 ||
+        sourceExifOrientation > 8
+      ) {
+        return err(
+          "MALFORMED_CARRIER",
+          "INVALID_EXIF_ORIENTATION",
+          "EXIF orientation must be an integer between 1 and 8.",
+        );
+      }
+    }
     const needsOrientation =
-      options.transform?.applyExifOrientation !== false &&
-      sourceExifOrientation !== undefined &&
-      sourceExifOrientation !== 1;
-    const needsTransformPass = options.transform !== undefined || needsOrientation;
+      applyOrientation && sourceExifOrientation !== undefined && sourceExifOrientation !== 1;
+
+    const cropOpt = options.transform?.crop;
+    const isFullFrameNoOpCrop =
+      cropOpt !== undefined &&
+      cropOpt !== null &&
+      typeof cropOpt === "object" &&
+      cropOpt.x === 0 &&
+      cropOpt.y === 0 &&
+      cropOpt.width === srcWidth &&
+      cropOpt.height === srcHeight;
+    const needsCrop = cropOpt !== undefined && !isFullFrameNoOpCrop;
+
+    let needsResize = false;
+    if (
+      !needsOrientation &&
+      !needsCrop &&
+      (options.transform?.targetWidth !== undefined || options.transform?.targetHeight !== undefined)
+    ) {
+      const dimRes = resolveTargetDimensions(
+        srcWidth,
+        srcHeight,
+        options.transform.targetWidth,
+        options.transform.targetHeight,
+        options.transform.preserveAspectRatio !== false,
+      );
+      if (!dimRes.ok) return dimRes;
+      needsResize = dimRes.value.width !== srcWidth || dimRes.value.height !== srcHeight;
+    }
+
+    const needsTransformPass = needsOrientation || needsCrop || needsResize;
 
     if (needsTransformPass) {
       const txRes = transformRgba8(
@@ -497,6 +580,8 @@ function runUnifiedCarrierEmbed(
         options.transform,
         sourceExifOrientation,
         signal,
+        undefined,
+        deadlineMs,
       );
       // Wipe original decoded buffer immediately before checking transform result.
       wipeBytes(decodedRgba);
@@ -511,6 +596,9 @@ function runUnifiedCarrierEmbed(
     if (signal?.aborted) {
       return err("CANCELLED", "EMBED_CANCELLED", "Carrier embedding cancelled.");
     }
+    if (deadlineMs !== undefined && performance.now() >= deadlineMs) {
+      return err("RESOURCE_LIMIT", "ENCODE_TIMEOUT", "Carrier embedding time limit exceeded.");
+    }
 
     // Step 2: Plan metadata export against post-transform dimensions & target format.
     const planRes = planMetadataExport(sourceFields, {
@@ -524,12 +612,21 @@ function runUnifiedCarrierEmbed(
     if (!planRes.ok) return planRes;
     const planned = planRes.value;
 
+    const embedBudget = remainingCarrierDurationMs(deadlineMs);
+    if (embedBudget !== undefined && embedBudget < 1) {
+      return err("RESOURCE_LIMIT", "ENCODE_TIMEOUT", "Carrier embedding time limit exceeded.");
+    }
+
     // Step 3: Dispatch to target format stego encoder (+ mandatory local round-trip verify).
     if (options.format === "png") {
+      const owned = workingRgba;
+      if (owned === decodedRgba) decodedRgba = undefined;
+      if (owned === transformedRgba) transformedRgba = undefined;
+
       const embedRes = embedEnvelopeInOwnedRgba8ToPng(
         outWidth,
         outHeight,
-        workingRgba,
+        owned,
         envelope,
         {
           lsbDepth,
@@ -540,13 +637,9 @@ function runUnifiedCarrierEmbed(
               ? planned.pngAncillaryChunks
               : undefined,
         },
-        { signal, maxDurationMs: options.maxDurationMs },
+        { signal, maxDurationMs: embedBudget },
         stegoProgress,
       );
-      if (embedRes.ok) {
-        if (workingRgba === decodedRgba) decodedRgba = undefined;
-        if (workingRgba === transformedRgba) transformedRgba = undefined;
-      }
       if (!embedRes.ok) return embedRes;
 
       return ok({
@@ -568,10 +661,14 @@ function runUnifiedCarrierEmbed(
     }
 
     if (options.format === "bmp") {
+      const owned = workingRgba;
+      if (owned === decodedRgba) decodedRgba = undefined;
+      if (owned === transformedRgba) transformedRgba = undefined;
+
       const embedRes = embedEnvelopeInOwnedRgba8ToBmp(
         outWidth,
         outHeight,
-        workingRgba,
+        owned,
         envelope,
         {
           lsbDepth,
@@ -579,13 +676,9 @@ function runUnifiedCarrierEmbed(
           pixelsPerMeterX: planned.pixelsPerMeterX ?? planned.pixelsPerMeter,
           pixelsPerMeterY: planned.pixelsPerMeterY ?? planned.pixelsPerMeter,
         },
-        { signal },
+        { signal, maxDurationMs: embedBudget },
         stegoProgress,
       );
-      if (embedRes.ok) {
-        if (workingRgba === decodedRgba) decodedRgba = undefined;
-        if (workingRgba === transformedRgba) transformedRgba = undefined;
-      }
       if (!embedRes.ok) return embedRes;
 
       return ok({
@@ -607,10 +700,14 @@ function runUnifiedCarrierEmbed(
     }
 
     // options.format === "jpeg" (transcode path: PNG/BMP source, or transformed/oriented/re-quality JPEG)
-    const embedRes = embedEnvelopeInRgba8ToJpeg(
+    const owned = workingRgba;
+    if (owned === decodedRgba) decodedRgba = undefined;
+    if (owned === transformedRgba) transformedRgba = undefined;
+
+    const embedRes = embedEnvelopeInOwnedRgba8ToJpeg(
       outWidth,
       outHeight,
-      workingRgba,
+      owned,
       envelope,
       {
         placementKey: options.placementKey,
@@ -619,7 +716,7 @@ function runUnifiedCarrierEmbed(
         dpi: planned.exifApp1Bytes ? undefined : planned.dpi,
         exifApp1Bytes: planned.exifApp1Bytes,
       },
-      { signal, maxDurationMs: options.maxDurationMs },
+      { signal, maxDurationMs: embedBudget },
       stegoProgress,
     );
     if (!embedRes.ok) return embedRes;
@@ -704,6 +801,8 @@ export const pngCarrierAdapter: CarrierAdapter = Object.freeze({
       },
       metadataSummary,
       ...(exifOrientation !== undefined ? { exifOrientation } : {}),
+      hasStandardStegoHeader: insp.hasStandardStegoHeader,
+      eligibleUnits: insp.eligiblePixels,
     });
   },
 
@@ -817,7 +916,10 @@ export const bmpCarrierAdapter: CarrierAdapter = Object.freeze({
     const check = checkInputBytes(bytes, "BMP");
     if (!check.ok) return check;
 
-    const inspRes = inspectBmpCarrier(bytes, { signal: callOpts.signal });
+    const inspRes = inspectBmpCarrier(bytes, {
+      signal: callOpts.signal,
+      maxDurationMs: callOpts.maxDurationMs,
+    });
     if (!inspRes.ok) return inspRes;
     const insp = inspRes.value;
 
@@ -834,6 +936,8 @@ export const bmpCarrierAdapter: CarrierAdapter = Object.freeze({
         extended: insp.capacity2BitBytes,
       },
       metadataSummary: extractBmpMetadataFields(insp),
+      hasStandardStegoHeader: insp.hasStandardStegoHeader,
+      eligibleUnits: insp.eligiblePixels,
     });
   },
 
@@ -895,7 +999,7 @@ export const bmpCarrierAdapter: CarrierAdapter = Object.freeze({
     const extractRes = extractEnvelopeFromBmp(
       carrierBytes,
       options?.placementKey !== undefined ? { placementKey: options.placementKey } : undefined,
-      { signal: options?.signal },
+      { signal: options?.signal, maxDurationMs: options?.maxDurationMs },
       adaptStegoProgress(onProgress),
     );
     if (!extractRes.ok) return extractRes;
@@ -945,6 +1049,9 @@ export const jpegCarrierAdapter: CarrierAdapter = Object.freeze({
       },
       metadataSummary: insp.metadataFields,
       ...(insp.exifOrientation !== undefined ? { exifOrientation: insp.exifOrientation } : {}),
+      hasStandardStegoHeader: insp.hasStandardStegoHeader,
+      directPathEligible: insp.directPathEligible,
+      eligibleUnits: insp.eligibleCoeffs,
     });
   },
 

@@ -12,12 +12,12 @@
  */
 
 import {
+  Deflate,
   ZStream,
   Z_BUF_ERROR,
   Z_NO_FLUSH,
   Z_OK,
   Z_STREAM_END,
-  deflate,
   zlibInflate,
   zlibInflateEnd,
   zlibInflateInit2,
@@ -26,6 +26,7 @@ import {
   APP_PNG_LIMITS,
   PNG_MAGIC,
   crc32,
+  decodeUtf8Strict,
   err,
   isSharedBuffer,
   isUint8Array,
@@ -42,7 +43,7 @@ import {
 } from "./preflight.js";
 
 export const DEFAULT_PNG_CODEC_DURATION_MS = 15_000;
-export const MAX_PNG_CODEC_DURATION_MS = 60_000;
+export const MAX_PNG_CODEC_DURATION_MS = 90_000;
 export const IDAT_CHUNK_BYTES = 65_536;
 
 export interface DecodedRgba8Image {
@@ -758,6 +759,8 @@ export interface PngAncillaryChunk {
 export interface PngEncodeOptions {
   readonly compressionLevel?: PngCompressionLevel;
   readonly ancillaryChunks?: readonly PngAncillaryChunk[];
+  readonly maxDurationMs?: number;
+  readonly signal?: AbortSignal;
 }
 
 interface ValidatedAncillaryChunk {
@@ -770,9 +773,30 @@ interface ValidatedAncillaryChunk {
 
 const ALLOWED_ANCILLARY_INJECT_CHUNKS = new Set<string>(["sRGB", "gAMA", "pHYs", "eXIf", "tEXt", "iTXt"]);
 const SINGLETON_ANCILLARY_CHUNKS = new Set<string>(["sRGB", "gAMA", "pHYs", "eXIf"]);
+const EMPTY_U8 = new Uint8Array(0);
 
 function isAsciiLetterByte(code: number): boolean {
   return (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
+}
+
+/**
+ * Pure byte-level PNG tEXt/iTXt keyword check (ISO/IEC 15948 §11.3.4.2):
+ * 1..79 printable Latin-1 bytes (0x20..0x7E or 0xA1..0xFF), no leading/trailing
+ * space (0x20), and no consecutive spaces.
+ */
+function isValidPngKeywordBytes(data: Uint8Array, end: number): boolean {
+  if (end < 1 || end > 79) return false;
+  if (data[0] === 0x20 || data[end - 1] === 0x20) return false;
+  for (let i = 0; i < end; i++) {
+    const b = data[i]!;
+    if (!((b >= 0x20 && b <= 0x7e) || (b >= 0xa1 && b <= 0xff))) {
+      return false;
+    }
+    if (b === 0x20 && i > 0 && data[i - 1] === 0x20) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function validateInjectedAncillaryPayload(type: string, data: Uint8Array): Result<void> {
@@ -796,6 +820,13 @@ function validateInjectedAncillaryPayload(type: string, data: Uint8Array): Resul
     if (data.length !== 9 || (data[8] !== 0 && data[8] !== 1)) {
       return err("MALFORMED_CARRIER", "INVALID_ANCILLARY_CHUNK", "PNG pHYs chunk must be 9 bytes with unit 0 or 1");
     }
+    if (readU32BE(data, 0) > 0x7fffffff || readU32BE(data, 4) > 0x7fffffff) {
+      return err(
+        "MALFORMED_CARRIER",
+        "INVALID_ANCILLARY_CHUNK",
+        "PNG pHYs pixel-per-unit axes must not exceed 0x7fffffff",
+      );
+    }
     return ok(undefined);
   }
   if (type === "eXIf") {
@@ -811,19 +842,62 @@ function validateInjectedAncillaryPayload(type: string, data: Uint8Array): Resul
   }
   if (type === "tEXt") {
     const nul = data.indexOf(0);
-    if (nul < 1 || nul > 79) {
+    if (nul < 1 || !isValidPngKeywordBytes(data, nul)) {
       return err("MALFORMED_CARRIER", "INVALID_ANCILLARY_CHUNK", "PNG tEXt chunk keyword is malformed");
+    }
+    if (data.indexOf(0, nul + 1) !== -1) {
+      return err("MALFORMED_CARRIER", "INVALID_ANCILLARY_CHUNK", "PNG tEXt chunk text must not contain NUL bytes");
     }
     return ok(undefined);
   }
   if (type === "iTXt") {
-    const nul = data.indexOf(0);
-    if (nul < 1 || nul > 79 || nul + 2 >= data.length || data[nul + 1] !== 0) {
+    const nul1 = data.indexOf(0);
+    if (nul1 < 1 || !isValidPngKeywordBytes(data, nul1)) {
+      return err("MALFORMED_CARRIER", "INVALID_ANCILLARY_CHUNK", "PNG iTXt chunk keyword is malformed");
+    }
+    if (nul1 + 2 >= data.length) {
+      return err("MALFORMED_CARRIER", "INVALID_ANCILLARY_CHUNK", "PNG iTXt chunk header is truncated");
+    }
+    if (data[nul1 + 1] !== 0) {
       return err(
         "MALFORMED_CARRIER",
         "COMPRESSED_ITXT_FORBIDDEN",
         "PNG iTXt ancillary injection only permits valid uncompressed UTF-8 iTXt chunks",
       );
+    }
+    if (data[nul1 + 2] !== 0) {
+      return err("MALFORMED_CARRIER", "INVALID_ANCILLARY_CHUNK", "PNG iTXt compression method must be 0");
+    }
+    const nul2 = data.indexOf(0, nul1 + 3);
+    if (nul2 === -1) {
+      return err("MALFORMED_CARRIER", "INVALID_ANCILLARY_CHUNK", "PNG iTXt chunk is missing language tag terminator");
+    }
+    for (let i = nul1 + 3; i < nul2; i++) {
+      const b = data[i]!;
+      if (b < 0x20 || b > 0x7e) {
+        return err("MALFORMED_CARRIER", "INVALID_ANCILLARY_CHUNK", "PNG iTXt language tag contains invalid bytes");
+      }
+    }
+    const nul3 = data.indexOf(0, nul2 + 1);
+    if (nul3 === -1) {
+      return err(
+        "MALFORMED_CARRIER",
+        "INVALID_ANCILLARY_CHUNK",
+        "PNG iTXt chunk is missing translated keyword terminator",
+      );
+    }
+    if (nul3 > nul2 + 1 && decodeUtf8Strict(data.subarray(nul2 + 1, nul3)) === null) {
+      return err(
+        "MALFORMED_CARRIER",
+        "INVALID_ANCILLARY_CHUNK",
+        "PNG iTXt translated keyword is not valid UTF-8",
+      );
+    }
+    if (data.indexOf(0, nul3 + 1) !== -1) {
+      return err("MALFORMED_CARRIER", "INVALID_ANCILLARY_CHUNK", "PNG iTXt text must not contain NUL bytes");
+    }
+    if (nul3 + 1 < data.length && decodeUtf8Strict(data.subarray(nul3 + 1)) === null) {
+      return err("MALFORMED_CARRIER", "INVALID_ANCILLARY_CHUNK", "PNG iTXt text is not valid UTF-8");
     }
     return ok(undefined);
   }
@@ -834,9 +908,15 @@ function validateEncodeOptions(options?: PngEncodeOptions): Result<{
   readonly compressionLevel: PngCompressionLevel;
   readonly ancillaryChunks: readonly ValidatedAncillaryChunk[];
   readonly ancillaryTotalBytes: number;
+  readonly maxDurationMs: number;
 }> {
   if (options === undefined) {
-    return ok({ compressionLevel: 6, ancillaryChunks: [], ancillaryTotalBytes: 0 });
+    return ok({
+      compressionLevel: 6,
+      ancillaryChunks: [],
+      ancillaryTotalBytes: 0,
+      maxDurationMs: MAX_PNG_CODEC_DURATION_MS,
+    });
   }
   if (options === null || typeof options !== "object") {
     return err("MALFORMED_CARRIER", "INVALID_ENCODE_OPTIONS", "PNG encode options must be an object");
@@ -852,8 +932,17 @@ function validateEncodeOptions(options?: PngEncodeOptions): Result<{
   }
   const compressionLevel: PngCompressionLevel = levelRaw;
 
+  const maxDurationMs = options.maxDurationMs ?? MAX_PNG_CODEC_DURATION_MS;
+  if (
+    !Number.isSafeInteger(maxDurationMs) ||
+    maxDurationMs < 1 ||
+    maxDurationMs > MAX_PNG_CODEC_DURATION_MS
+  ) {
+    return err("RESOURCE_LIMIT", "INVALID_LIMITS", "PNG encode duration is out of range");
+  }
+
   if (options.ancillaryChunks === undefined) {
-    return ok({ compressionLevel, ancillaryChunks: [], ancillaryTotalBytes: 0 });
+    return ok({ compressionLevel, ancillaryChunks: [], ancillaryTotalBytes: 0, maxDurationMs });
   }
   if (!Array.isArray(options.ancillaryChunks)) {
     return err(
@@ -951,7 +1040,7 @@ function validateEncodeOptions(options?: PngEncodeOptions): Result<{
     validated.push({ t0, t1, t2, t3, data });
   }
 
-  return ok({ compressionLevel, ancillaryChunks: validated, ancillaryTotalBytes });
+  return ok({ compressionLevel, ancillaryChunks: validated, ancillaryTotalBytes, maxDurationMs });
 }
 
 /**
@@ -962,6 +1051,9 @@ function validateEncodeOptions(options?: PngEncodeOptions): Result<{
  * - Optional `options.compressionLevel` (`0 | 3 | 6 | 9`) configures deflate level.
  * - Optional `options.ancillaryChunks` injects strictly validated ancillary chunks
  *   right after IHDR and before IDAT with exact IEEE 802.3 CRC-32.
+ * - Optional `options.signal` and `options.maxDurationMs` cooperatively bound encoding.
+ * - Streams filtered rows directly into `pako.Deflate` emitting 64 KiB `IDAT` blocks
+ *   (avoiding full-image `filtered` and concatenated `compressed` memory spikes).
  * - Uses colorType 2 (RGB8) when every pixel has alpha === 255.
  * - Uses colorType 6 (RGBA8) otherwise, zeroing (R, G, B) on pixels where alpha === 0.
  * - Selects per-row filter deterministically among {0: None, 1: Sub, 2: Up, 4: Paeth}
@@ -1005,7 +1097,22 @@ export function encodeRgba8ToPng(
   if (!optRes.ok) {
     return optRes;
   }
-  const { compressionLevel, ancillaryChunks, ancillaryTotalBytes } = optRes.value;
+  const { compressionLevel, ancillaryChunks, ancillaryTotalBytes, maxDurationMs } = optRes.value;
+  const signal = options?.signal;
+  const deadlineMs = performance.now() + maxDurationMs;
+
+  const checkStopped = (): Result<Uint8Array> | undefined => {
+    if (signal?.aborted) {
+      return err("CANCELLED", "ENCODE_CANCELLED", "PNG encoding cancelled");
+    }
+    if (performance.now() >= deadlineMs) {
+      return err("RESOURCE_LIMIT", "ENCODE_TIMEOUT", "PNG encoding time limit exceeded");
+    }
+    return undefined;
+  };
+
+  const before = checkStopped();
+  if (before) return before;
 
   const raw: ArrayBufferView = rgba;
   const pixels =
@@ -1024,17 +1131,86 @@ export function encodeRgba8ToPng(
   const rowBytes = width * bpp;
 
   const scratch: Uint8Array[] = [];
+  const idatBlocks: Uint8Array[] = [];
+  let pendingBlock: Uint8Array | undefined;
+  let pendingOffset = 0;
 
   try {
-    const filtered = new Uint8Array(height * (1 + rowBytes));
     let prevRow = new Uint8Array(rowBytes);
     let currRow = new Uint8Array(rowBytes);
-    let candBuf = new Uint8Array(rowBytes);
-    let bestBuf = new Uint8Array(rowBytes);
-    scratch.push(filtered, prevRow, currRow, candBuf, bestBuf);
+    let candBuf = new Uint8Array(1 + rowBytes);
+    let bestBuf = new Uint8Array(1 + rowBytes);
+    scratch.push(prevRow, currRow, candBuf, bestBuf);
 
-    let outOffset = 0;
+    let totalCompressedBytes = 0;
+    let streamLimitError: Result<Uint8Array> | undefined;
+    const maxIdatChunks = APP_PNG_LIMITS.maxChunks - (1 + ancillaryChunks.length + 1);
+    // PNG_MAGIC (8) + IHDR (25) + ancillary + IEND (12)
+    const fixedOverheadBytes = 8 + 25 + ancillaryTotalBytes + 12;
+
+    const deflator = new Deflate({
+      level: compressionLevel,
+      chunkSize: IDAT_CHUNK_BYTES,
+    });
+    deflator.onData = (chunk: Uint8Array<ArrayBuffer>): void => {
+      if (chunk.length === 0 || streamLimitError) return;
+      if (pendingOffset === 0 && chunk.length === IDAT_CHUNK_BYTES) {
+        idatBlocks.push(chunk);
+        totalCompressedBytes += IDAT_CHUNK_BYTES;
+      } else {
+        let offset = 0;
+        while (offset < chunk.length) {
+          if (pendingOffset === 0 && chunk.length - offset >= IDAT_CHUNK_BYTES) {
+            const full = new Uint8Array(IDAT_CHUNK_BYTES);
+            full.set(chunk.subarray(offset, offset + IDAT_CHUNK_BYTES), 0);
+            idatBlocks.push(full);
+            offset += IDAT_CHUNK_BYTES;
+            totalCompressedBytes += IDAT_CHUNK_BYTES;
+          } else {
+            if (!pendingBlock) pendingBlock = new Uint8Array(IDAT_CHUNK_BYTES);
+            const take = Math.min(IDAT_CHUNK_BYTES - pendingOffset, chunk.length - offset);
+            pendingBlock.set(chunk.subarray(offset, offset + take), pendingOffset);
+            pendingOffset += take;
+            offset += take;
+            totalCompressedBytes += take;
+            if (pendingOffset === IDAT_CHUNK_BYTES) {
+              idatBlocks.push(pendingBlock);
+              pendingBlock = undefined;
+              pendingOffset = 0;
+            }
+          }
+        }
+        chunk.fill(0);
+      }
+
+      const currentChunks = idatBlocks.length + (pendingOffset > 0 ? 1 : 0);
+      if (currentChunks > maxIdatChunks) {
+        streamLimitError = err(
+          "RESOURCE_LIMIT",
+          "TOO_MANY_CHUNKS",
+          "encoded PNG exceeds maximum chunk count",
+        );
+        return;
+      }
+      const projectedBytes = fixedOverheadBytes + currentChunks * 12 + totalCompressedBytes;
+      if (projectedBytes > APP_PNG_LIMITS.maxFileBytes) {
+        streamLimitError = err(
+          "RESOURCE_LIMIT",
+          "FILE_TOO_LARGE",
+          "encoded PNG exceeds maximum file size limit",
+        );
+      }
+    };
+    deflator.onEnd = (): void => {
+      // Streaming output is already captured in idatBlocks; prevent pako from concatenating chunks.
+    };
+
     for (let y = 0; y < height; y++) {
+      if ((y & 63) === 0) {
+        const stopped = checkStopped();
+        if (stopped) return stopped;
+      }
+
       const srcRowOffset = y * width * 4;
       if (allOpaque) {
         for (let x = 0; x < width; x++) {
@@ -1064,30 +1240,30 @@ export function encodeRgba8ToPng(
       }
 
       // Filter 0 (None)
-      let bestFilter = 0;
+      bestBuf[0] = 0;
       let bestScore = 0;
       for (let i = 0; i < rowBytes; i++) {
         const v = currRow[i]!;
-        bestBuf[i] = v;
+        bestBuf[i + 1] = v;
         bestScore += v < 128 ? v : 256 - v;
       }
 
       // Filter 1 (Sub)
       {
+        candBuf[0] = 1;
         let score = 0;
         for (let i = 0; i < bpp; i++) {
           const v = currRow[i]!;
-          candBuf[i] = v;
+          candBuf[i + 1] = v;
           score += v < 128 ? v : 256 - v;
         }
         for (let i = bpp; i < rowBytes; i++) {
           const v = (currRow[i]! - currRow[i - bpp]!) & 0xff;
-          candBuf[i] = v;
+          candBuf[i + 1] = v;
           score += v < 128 ? v : 256 - v;
         }
         if (score < bestScore) {
           bestScore = score;
-          bestFilter = 1;
           const swap = bestBuf;
           bestBuf = candBuf;
           candBuf = swap;
@@ -1096,15 +1272,15 @@ export function encodeRgba8ToPng(
 
       // Filter 2 (Up) — on row 0, prevRow is all zeros so Up is identical to None (ties break to 0).
       if (y > 0) {
+        candBuf[0] = 2;
         let score = 0;
         for (let i = 0; i < rowBytes; i++) {
           const v = (currRow[i]! - prevRow[i]!) & 0xff;
-          candBuf[i] = v;
+          candBuf[i + 1] = v;
           score += v < 128 ? v : 256 - v;
         }
         if (score < bestScore) {
           bestScore = score;
-          bestFilter = 2;
           const swap = bestBuf;
           bestBuf = candBuf;
           candBuf = swap;
@@ -1113,49 +1289,63 @@ export function encodeRgba8ToPng(
 
       // Filter 4 (Paeth)
       {
+        candBuf[0] = 4;
         let score = 0;
         for (let i = 0; i < bpp; i++) {
           const v = (currRow[i]! - prevRow[i]!) & 0xff;
-          candBuf[i] = v;
+          candBuf[i + 1] = v;
           score += v < 128 ? v : 256 - v;
         }
         for (let i = bpp; i < rowBytes; i++) {
           const pred = paethPredictor(currRow[i - bpp]!, prevRow[i]!, prevRow[i - bpp]!);
           const v = (currRow[i]! - pred) & 0xff;
-          candBuf[i] = v;
+          candBuf[i + 1] = v;
           score += v < 128 ? v : 256 - v;
         }
         if (score < bestScore) {
           bestScore = score;
-          bestFilter = 4;
           const swap = bestBuf;
           bestBuf = candBuf;
           candBuf = swap;
         }
       }
 
-      filtered[outOffset] = bestFilter;
-      filtered.set(bestBuf, outOffset + 1);
-      outOffset += 1 + rowBytes;
+      const pushed = deflator.push(bestBuf, false);
+      if (streamLimitError) return streamLimitError;
+      if (!pushed || deflator.err !== Z_OK) {
+        return err("MALFORMED_CARRIER", "ENCODE_FAILED", "PNG encoding failed");
+      }
 
       const swapRow = prevRow;
       prevRow = currRow;
       currRow = swapRow;
     }
 
-    const compressed = deflate(filtered, { level: compressionLevel });
-    scratch.push(compressed);
+    const beforeFinish = checkStopped();
+    if (beforeFinish) return beforeFinish;
 
-    const idatChunkCount = Math.max(1, Math.ceil(compressed.length / IDAT_CHUNK_BYTES));
+    const finished = deflator.push(EMPTY_U8, true);
+    if (streamLimitError) return streamLimitError;
+    if (!finished || deflator.err !== Z_OK) {
+      return err("MALFORMED_CARRIER", "ENCODE_FAILED", "PNG encoding failed");
+    }
+
+    const finalBlock =
+      pendingBlock !== undefined && pendingOffset > 0
+        ? pendingBlock.subarray(0, pendingOffset)
+        : undefined;
+    const idatChunkCount = Math.max(1, idatBlocks.length + (finalBlock ? 1 : 0));
     const totalChunkCount = 1 + ancillaryChunks.length + idatChunkCount + 1;
     if (totalChunkCount > APP_PNG_LIMITS.maxChunks) {
       return err("RESOURCE_LIMIT", "TOO_MANY_CHUNKS", "encoded PNG exceeds maximum chunk count");
     }
-    // PNG_MAGIC (8) + IHDR (25) + ancillary + IDATs (idatChunkCount * 12 + compressed.length) + IEND (12)
-    const totalBytes = 8 + 25 + ancillaryTotalBytes + idatChunkCount * 12 + compressed.length + 12;
+    const totalBytes = fixedOverheadBytes + idatChunkCount * 12 + totalCompressedBytes;
     if (totalBytes > APP_PNG_LIMITS.maxFileBytes) {
       return err("RESOURCE_LIMIT", "FILE_TOO_LARGE", "encoded PNG exceeds maximum file size limit");
     }
+
+    const beforeAlloc = checkStopped();
+    if (beforeAlloc) return beforeAlloc;
 
     const out = new Uint8Array(totalBytes);
     out.set(PNG_MAGIC, 0);
@@ -1175,12 +1365,17 @@ export function encodeRgba8ToPng(
       cursor = writeChunk(out, cursor, chunk.t0, chunk.t1, chunk.t2, chunk.t3, chunk.data);
     }
 
-    for (let offset = 0; offset < compressed.length; offset += IDAT_CHUNK_BYTES) {
-      const slice = compressed.subarray(
-        offset,
-        Math.min(offset + IDAT_CHUNK_BYTES, compressed.length),
-      );
-      cursor = writeChunk(out, cursor, 0x49, 0x44, 0x41, 0x54, slice); // IDAT
+    if (idatBlocks.length === 0 && !finalBlock) {
+      cursor = writeChunk(out, cursor, 0x49, 0x44, 0x41, 0x54, EMPTY_U8); // IDAT
+    } else {
+      for (let i = 0; i < idatBlocks.length; i++) {
+        const blk = idatBlocks[i]!;
+        cursor = writeChunk(out, cursor, 0x49, 0x44, 0x41, 0x54, blk); // IDAT
+        blk.fill(0);
+      }
+      if (finalBlock) {
+        cursor = writeChunk(out, cursor, 0x49, 0x44, 0x41, 0x54, finalBlock); // IDAT
+      }
     }
 
     writeChunk(out, cursor, 0x49, 0x45, 0x4e, 0x44); // IEND
@@ -1189,6 +1384,9 @@ export function encodeRgba8ToPng(
   } catch {
     return err("MALFORMED_CARRIER", "ENCODE_FAILED", "PNG encoding failed");
   } finally {
-    wipeBytes(...scratch);
+    wipeBytes(...scratch, pendingBlock);
+    for (let i = 0; i < idatBlocks.length; i++) {
+      idatBlocks[i]!.fill(0);
+    }
   }
 }

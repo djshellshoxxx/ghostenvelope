@@ -2,6 +2,8 @@ import { deflateSync, inflateSync, constants } from "node:zlib";
 import { runInNewContext } from "node:vm";
 import { describe, expect, it, vi } from "vitest";
 import { PNG_INFLATE_BUFFER_BYTES, validatePngDecode } from "../src/png/decode.js";
+import { validatePngDecodeInWorker } from "../src/png/decode-client.js";
+import { validatePngPreflight } from "../src/png/preflight.js";
 import { cat, chunk, ihdr, SIG } from "./fixtures.js";
 import { pngWithIdat, scanlineFixture, type ScanlineSpec } from "./decode-fixtures.js";
 
@@ -30,13 +32,42 @@ function reset() {
 }
 
 describe("actual inflater resource boundaries", () => {
-  it("rejects shared backing memory created in a different JavaScript realm", () => {
+  it("rejects shared backing memory created in a different JavaScript realm", async () => {
     const bytes = pngWithIdat({ width: 1, height: 1, colorType: 2, depth: 8 }, deflateSync(new Uint8Array(4)));
     const foreignShared = runInNewContext("new SharedArrayBuffer(size)", { size: bytes.length });
     expect(foreignShared instanceof SharedArrayBuffer).toBe(false);
     const input = new Uint8Array(foreignShared);
     input.set(bytes);
     expect(validatePngDecode(input)).toMatchObject({ ok: false, error: { reason: "SHARED_INPUT" } });
+
+    // Cross-realm Uint8Array wrapping cross-realm SharedArrayBuffer (both normal and oversized > maxFileBytes)
+    // MUST return SHARED_INPUT rather than NOT_BYTES or FILE_TOO_LARGE across preflight, decode, and worker client.
+    const crossRealmSharedView = runInNewContext(
+      "(() => { const v = new Uint8Array(new SharedArrayBuffer(arr.length)); v.set(arr); return v; })()",
+      { arr: Array.from(bytes) },
+    ) as Uint8Array;
+    expect(crossRealmSharedView instanceof Uint8Array).toBe(false);
+
+    expect(validatePngPreflight(crossRealmSharedView)).toMatchObject({
+      ok: false,
+      error: { code: "UNSUPPORTED_FORMAT", reason: "SHARED_INPUT" },
+    });
+    expect(validatePngPreflight(crossRealmSharedView, { maxFileBytes: 1 })).toMatchObject({
+      ok: false,
+      error: { code: "UNSUPPORTED_FORMAT", reason: "SHARED_INPUT" },
+    });
+    expect(validatePngDecode(crossRealmSharedView)).toMatchObject({
+      ok: false,
+      error: { code: "UNSUPPORTED_FORMAT", reason: "SHARED_INPUT" },
+    });
+    expect(validatePngDecode(crossRealmSharedView, { limits: { maxFileBytes: 1 } })).toMatchObject({
+      ok: false,
+      error: { code: "UNSUPPORTED_FORMAT", reason: "SHARED_INPUT" },
+    });
+    expect(await validatePngDecodeInWorker(crossRealmSharedView, { limits: { maxFileBytes: 1 } })).toMatchObject({
+      ok: false,
+      error: { code: "UNSUPPORTED_FORMAT", reason: "SHARED_INPUT" },
+    });
   });
   it("never expands a 16 MiB bomb beyond the expected 4 bytes plus one sentinel", () => {
     const compressed = deflateSync(new Uint8Array(16 * 1024 * 1024));

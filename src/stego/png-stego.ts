@@ -14,6 +14,7 @@
 
 import { constantTimeEqual } from "../crypto/index.js";
 import {
+  MAX_PNG_CODEC_DURATION_MS,
   decodePngToRgba8,
   encodeRgba8ToPng,
   inspectPngMetadata,
@@ -96,16 +97,56 @@ export interface PngCarrierInspection {
   readonly ancillaryChunks: readonly AncillaryChunkInfo[];
 }
 
-function resolvePngEncodeOptions(embedOpts?: StegoEmbedOptions): PngEncodeOptions | undefined {
+function startPngDeadline(codecOpts?: PngCodecOptions): number | undefined {
+  const maxDurationMs = codecOpts?.maxDurationMs;
+  if (maxDurationMs === undefined) return undefined;
+  if (
+    !Number.isSafeInteger(maxDurationMs) ||
+    maxDurationMs < 1 ||
+    maxDurationMs > MAX_PNG_CODEC_DURATION_MS
+  ) {
+    throw new RangeError("invalid PNG codec duration");
+  }
+  return performance.now() + maxDurationMs;
+}
+
+function remainingPngDurationMs(deadlineMs: number | undefined): number | undefined {
+  if (deadlineMs === undefined) return undefined;
+  const rem = Math.floor(deadlineMs - performance.now());
+  return rem < 1 ? 0 : Math.min(MAX_PNG_CODEC_DURATION_MS, rem);
+}
+
+function withRemainingPngCodecOpts(
+  codecOpts: PngCodecOptions | undefined,
+  deadlineMs: number | undefined,
+): { readonly opts: PngCodecOptions | undefined; readonly timedOut: boolean } {
+  const rem = remainingPngDurationMs(deadlineMs);
+  if (rem === undefined) return { opts: codecOpts, timedOut: false };
+  if (rem < 1) return { opts: codecOpts, timedOut: true };
+  return {
+    opts: { ...codecOpts, maxDurationMs: rem },
+    timedOut: false,
+  };
+}
+
+function resolvePngEncodeOptions(
+  embedOpts?: StegoEmbedOptions,
+  signal?: AbortSignal,
+  maxDurationMs?: number,
+): PngEncodeOptions | undefined {
   if (
     embedOpts?.compressionLevel === undefined &&
-    embedOpts?.ancillaryChunks === undefined
+    embedOpts?.ancillaryChunks === undefined &&
+    signal === undefined &&
+    maxDurationMs === undefined
   ) {
     return undefined;
   }
   return {
-    compressionLevel: embedOpts.compressionLevel,
-    ancillaryChunks: embedOpts.ancillaryChunks,
+    compressionLevel: embedOpts?.compressionLevel,
+    ancillaryChunks: embedOpts?.ancillaryChunks,
+    signal,
+    maxDurationMs,
   };
 }
 
@@ -169,6 +210,7 @@ export function extractEnvelopeFromPng(
   codecOpts?: PngCodecOptions,
   onProgress?: StegoProgressCallback,
 ): Result<StegoExtractResult> {
+  const deadlineMs = startPngDeadline(codecOpts);
   if (extractOpts !== undefined && (extractOpts === null || typeof extractOpts !== "object")) {
     return err("MALFORMED_CARRIER", "INVALID_STEGO_OPTIONS", "Steganography options must be an object.");
   }
@@ -184,8 +226,13 @@ export function extractEnvelopeFromPng(
 
   onProgress?.(10, "decoding");
 
+  const decodeBudget = withRemainingPngCodecOpts(codecOpts, deadlineMs);
+  if (decodeBudget.timedOut) {
+    return err("RESOURCE_LIMIT", "DECODE_TIMEOUT", "PNG decoding time limit exceeded");
+  }
+
   // Step 1: Single-pass bounded RGBA8 decode under APP_PNG_LIMITS.
-  const decodeRes = decodePngToRgba8(pngBytes, codecOpts);
+  const decodeRes = decodePngToRgba8(pngBytes, decodeBudget.opts);
   if (!decodeRes.ok) {
     return decodeRes;
   }
@@ -194,7 +241,15 @@ export function extractEnvelopeFromPng(
 
   const { width, height, rgba } = decodeRes.value;
   try {
-    return extractGes1FromRgba8(width, height, rgba, placement, placementKey, codecOpts?.signal);
+    return extractGes1FromRgba8(
+      width,
+      height,
+      rgba,
+      placement,
+      placementKey,
+      codecOpts?.signal,
+      deadlineMs,
+    );
   } finally {
     wipeBytes(rgba);
   }
@@ -208,9 +263,10 @@ function embedIntoOwnedRgba8ToPng(
   lsbDepth: 1 | 2,
   placement: PlacementMode,
   placementKey: string | undefined,
-  encodeOpts: PngEncodeOptions | undefined,
+  embedOpts: StegoEmbedOptions | undefined,
   strippedChunks: readonly string[],
-  codecOpts?: PngCodecOptions,
+  codecOpts: PngCodecOptions | undefined,
+  deadlineMs: number | undefined,
   onProgress?: StegoProgressCallback,
 ): Result<StegoEmbedResult> {
   let rgba: Uint8Array | undefined = ownedRgba;
@@ -229,6 +285,7 @@ function embedIntoOwnedRgba8ToPng(
       placement,
       placementKey,
       codecOpts?.signal,
+      deadlineMs,
     );
     if (!embedMetrics.ok) {
       return embedMetrics;
@@ -236,7 +293,17 @@ function embedIntoOwnedRgba8ToPng(
 
     onProgress?.(60, "embedding");
 
-    const encodedRes = encodeRgba8ToPng(width, height, rgba, encodeOpts);
+    const encRemaining = remainingPngDurationMs(deadlineMs);
+    if (encRemaining !== undefined && encRemaining < 1) {
+      return err("RESOURCE_LIMIT", "ENCODE_TIMEOUT", "PNG encoding time limit exceeded");
+    }
+
+    const encodedRes = encodeRgba8ToPng(
+      width,
+      height,
+      rgba,
+      resolvePngEncodeOptions(embedOpts, codecOpts?.signal, encRemaining),
+    );
     // Release and wipe the RGBA working buffer before mandatory round-trip verify.
     wipeBytes(rgba);
     rgba = undefined;
@@ -264,12 +331,18 @@ function embedIntoOwnedRgba8ToPng(
 
   onProgress?.(80, "verifying");
 
+  const verifyBudget = withRemainingPngCodecOpts(codecOpts, deadlineMs);
+  if (verifyBudget.timedOut) {
+    wipeBytes(outputPng);
+    return err("RESOURCE_LIMIT", "DECODE_TIMEOUT", "PNG verification time limit exceeded");
+  }
+
   // Mandatory local round-trip verification (docs/STEGANOGRAPHY.md §3.6).
   const verifyExtractOpts: StegoExtractOptions =
     placement === "keyed"
       ? { placement: "keyed", placementKey }
       : { placement: "standard" };
-  const verifyRes = extractEnvelopeFromPng(outputPng, verifyExtractOpts, codecOpts);
+  const verifyRes = extractEnvelopeFromPng(outputPng, verifyExtractOpts, verifyBudget.opts);
   if (!verifyRes.ok) {
     wipeBytes(outputPng);
     if (verifyRes.error.code === "CANCELLED" || verifyRes.error.code === "RESOURCE_LIMIT") {
@@ -378,6 +451,7 @@ function runEmbedRgba8ToPng(
 ): Result<StegoEmbedResult> {
   let validatedOwnBuffer = false;
   try {
+    const deadlineMs = startPngDeadline(codecOpts);
     // Encrypt-first invariant: reject any non-Uint8Array, shared, or non-GENV input.
     const envRes = validateGes1Envelope(envelopeBytes);
     if (!envRes.ok) return envRes;
@@ -458,9 +532,10 @@ function runEmbedRgba8ToPng(
       lsbDepth,
       placement,
       placementKey,
-      resolvePngEncodeOptions(embedOpts),
+      embedOpts,
       [],
       codecOpts,
+      deadlineMs,
       onProgress,
     );
   } finally {
@@ -483,6 +558,7 @@ export function embedEnvelopeInPng(
   codecOpts?: PngCodecOptions,
   onProgress?: StegoProgressCallback,
 ): Result<StegoEmbedResult> {
+  const deadlineMs = startPngDeadline(codecOpts);
   // Encrypt-first invariant: reject any non-Uint8Array, shared, or non-GENV input.
   const envRes = validateGes1Envelope(envelopeBytes);
   if (!envRes.ok) return envRes;
@@ -505,8 +581,13 @@ export function embedEnvelopeInPng(
 
   onProgress?.(10, "decoding");
 
+  const decodeBudget = withRemainingPngCodecOpts(codecOpts, deadlineMs);
+  if (decodeBudget.timedOut) {
+    return err("RESOURCE_LIMIT", "DECODE_TIMEOUT", "PNG decoding time limit exceeded");
+  }
+
   // Single-pass bounded RGBA8 decode under APP_PNG_LIMITS.
-  const decodeRes = decodePngToRgba8(pngBytes, codecOpts);
+  const decodeRes = decodePngToRgba8(pngBytes, decodeBudget.opts);
   if (!decodeRes.ok) {
     return decodeRes;
   }
@@ -520,9 +601,10 @@ export function embedEnvelopeInPng(
     lsbDepth,
     placement,
     placementKey,
-    resolvePngEncodeOptions(embedOpts),
+    embedOpts,
     ancillaryChunkTypes,
     codecOpts,
+    deadlineMs,
     onProgress,
   );
 }

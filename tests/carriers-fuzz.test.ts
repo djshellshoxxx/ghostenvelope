@@ -99,7 +99,7 @@ describe("Unified carriers & transformRgba8 seeded fast-check fuzzing (4,000 run
     embeddedJpeg = eJpeg.value.outputBytes;
   });
 
-  it("fuzzes detectCarrierFormat across 1,000 arbitrary and magic-prefixed inputs", () => {
+  it("fuzzes detectCarrierFormat across 1,000 arbitrary and magic-prefixed inputs with exact magic oracle", () => {
     const magicArb = fc.oneof(
       fc.uint8Array({ minLength: 0, maxLength: 64 }),
       fc.uint8Array({ minLength: 0, maxLength: 32 }).map((tail) => {
@@ -122,10 +122,25 @@ describe("Unified carriers & transformRgba8 seeded fast-check fuzzing (4,000 run
       }),
     );
 
+    const expectedFormat = (bytes: Uint8Array): "png" | "bmp" | "jpeg" | null => {
+      if (bytes.length >= PNG_MAGIC.length && PNG_MAGIC.every((b, i) => bytes[i] === b)) {
+        return "png";
+      }
+      if (bytes.length >= BMP_MAGIC.length && BMP_MAGIC.every((b, i) => bytes[i] === b)) {
+        return "bmp";
+      }
+      if (
+        bytes.length >= JPEG_SOI_MAGIC.length &&
+        JPEG_SOI_MAGIC.every((b, i) => bytes[i] === b)
+      ) {
+        return "jpeg";
+      }
+      return null;
+    };
+
     fc.assert(
       fc.property(magicArb, (bytes) => {
-        const fmt = detectCarrierFormat(bytes);
-        expect(fmt === null || fmt === "png" || fmt === "bmp" || fmt === "jpeg").toBe(true);
+        expect(detectCarrierFormat(bytes)).toBe(expectedFormat(bytes));
       }),
       { seed: 20260901, numRuns: 1000 },
     );
@@ -282,6 +297,105 @@ describe("Unified carriers & transformRgba8 seeded fast-check fuzzing (4,000 run
         }
       }),
       { seed: 20260904, numRuns: 1000 },
+    );
+  });
+
+  it("verifies transformRgba8 algebraic properties: identity, EXIF orientation group laws, and constant-color preservation (300 runs)", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 1, max: 24 }),
+        fc.integer({ min: 1, max: 24 }),
+        fc.integer({ min: 1, max: 0x7fffffff }),
+        fc.integer({ min: 0, max: 255 }),
+        fc.integer({ min: 0, max: 255 }),
+        fc.integer({ min: 0, max: 255 }),
+        fc.integer({ min: 1, max: 255 }),
+        fc.integer({ min: 1, max: 24 }),
+        fc.integer({ min: 1, max: 24 }),
+        fc.integer({ min: 1, max: 8 }),
+        (w, h, seed, r, g, b, a, dstW, dstH, randOri) => {
+          const src = makeTexturedRgba(w, h, seed);
+
+          // 1. Identity: orientation=1 with no crop/resize preserves exact bytes and dimensions
+          const idRes = transformRgba8(w, h, src, {}, 1);
+          expect(idRes.ok).toBe(true);
+          if (!idRes.ok) return;
+          expect(idRes.value.width).toBe(w);
+          expect(idRes.value.height).toBe(h);
+          expect(idRes.value.rgba).toEqual(src);
+
+          // Helper to compose orientation applications
+          const applyOri = (
+            curW: number,
+            curH: number,
+            buf: Uint8Array,
+            ori: number,
+          ): { width: number; height: number; rgba: Uint8Array } => {
+            const res = transformRgba8(curW, curH, buf, { applyExifOrientation: true }, ori);
+            expect(res.ok).toBe(true);
+            if (!res.ok) throw new Error("unexpected orientation failure");
+            return res.value;
+          };
+
+          // 2. EXIF orientation group laws:
+          // ori=6 (90° CW)^4 = id
+          let rot6 = { width: w, height: h, rgba: src };
+          for (let step = 0; step < 4; step++) {
+            rot6 = applyOri(rot6.width, rot6.height, rot6.rgba, 6);
+          }
+          expect(rot6.width).toBe(w);
+          expect(rot6.height).toBe(h);
+          expect(rot6.rgba).toEqual(src);
+
+          // ori=6 followed by ori=8 (270° CW) = id
+          const rot6Once = applyOri(w, h, src, 6);
+          const rot6Then8 = applyOri(rot6Once.width, rot6Once.height, rot6Once.rgba, 8);
+          expect(rot6Then8.width).toBe(w);
+          expect(rot6Then8.height).toBe(h);
+          expect(rot6Then8.rgba).toEqual(src);
+
+          // Involutions: ori in {2, 3, 4, 5, 7} satisfy ori^2 = id
+          for (const invOri of [2, 3, 4, 5, 7]) {
+            const once = applyOri(w, h, src, invOri);
+            const twice = applyOri(once.width, once.height, once.rgba, invOri);
+            expect(twice.width).toBe(w);
+            expect(twice.height).toBe(h);
+            expect(twice.rgba).toEqual(src);
+          }
+
+          // 3. Constant-color preservation across orientation + resize (both downscale & upscale)
+          const solid = new Uint8Array(w * h * 4);
+          for (let i = 0; i < solid.length; i += 4) {
+            solid[i] = r;
+            solid[i + 1] = g;
+            solid[i + 2] = b;
+            solid[i + 3] = a;
+          }
+          const solidTx = transformRgba8(
+            w,
+            h,
+            solid,
+            {
+              targetWidth: dstW,
+              targetHeight: dstH,
+              preserveAspectRatio: false,
+              applyExifOrientation: true,
+            },
+            randOri,
+          );
+          expect(solidTx.ok).toBe(true);
+          if (!solidTx.ok) return;
+          expect(solidTx.value.width).toBe(dstW);
+          expect(solidTx.value.height).toBe(dstH);
+          for (let i = 0; i < solidTx.value.rgba.length; i += 4) {
+            expect(solidTx.value.rgba[i]).toBe(r);
+            expect(solidTx.value.rgba[i + 1]).toBe(g);
+            expect(solidTx.value.rgba[i + 2]).toBe(b);
+            expect(solidTx.value.rgba[i + 3]).toBe(a);
+          }
+        },
+      ),
+      { seed: 20260905, numRuns: 300 },
     );
   });
 });

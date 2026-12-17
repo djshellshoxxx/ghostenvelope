@@ -81,3 +81,95 @@ export function collectEligiblePixelIndices(
   }
   return indices;
 }
+
+/**
+ * Compact per-row cumulative index of strictly opaque pixels (`alpha === 255`).
+ * Uses `Uint32Array(height)` (`<= 32 KiB` even at `height = 8,192`) instead of a
+ * flat `Uint32Array(eligiblePixels)` (up to 64 MiB), enabling O(log H + W) lookup
+ * with an O(1) fast-path for fully opaque rows.
+ */
+export interface EligiblePixelRowIndex {
+  readonly width: number;
+  readonly height: number;
+  readonly eligiblePixels: number;
+  readonly rgba: Uint8Array;
+  readonly rowPrefixSums: Uint32Array;
+}
+
+/**
+ * Build a compact `Uint32Array(height)` (`<= 32 KiB`) prefix-sum index of opaque
+ * pixels (`alpha === 255`). Returns `null` as an identity fast-path when every
+ * pixel is opaque (`eligiblePixels === width * height`).
+ */
+export function buildEligiblePixelRowPrefixSums(
+  rgba: Uint8Array,
+  width: number,
+  height: number,
+  eligiblePixels: number,
+): EligiblePixelRowIndex | null {
+  const totalPixels = width * height;
+  if (eligiblePixels === totalPixels && totalPixels * 4 === rgba.length) {
+    return null;
+  }
+  const rowPrefixSums = new Uint32Array(height);
+  let running = 0;
+  for (let y = 0; y < height; y++) {
+    const rowEnd = (y + 1) * width * 4;
+    for (let i = y * width * 4 + 3; i < rowEnd; i += 4) {
+      if (rgba[i] === 255) {
+        running++;
+      }
+    }
+    rowPrefixSums[y] = running;
+  }
+  return {
+    width,
+    height,
+    eligiblePixels,
+    rgba,
+    rowPrefixSums,
+  };
+}
+
+/**
+ * Resolve the `ordinal`-th strictly opaque pixel (`0 <= ordinal < eligiblePixels`)
+ * to its row-major pixel index in `[0, width * height)` using binary search on
+ * `rowPrefixSums` plus an O(1) fast-path on fully opaque rows.
+ */
+export function resolveEligiblePixelIndexFromRowPrefixSums(
+  index: EligiblePixelRowIndex,
+  ordinal: number,
+): number {
+  const { width, height, rgba, rowPrefixSums } = index;
+  if (ordinal < 0 || ordinal >= index.eligiblePixels || height <= 0) {
+    throw new RangeError("Eligible pixel ordinal out of bounds.");
+  }
+  let lo = 0;
+  let hi = height - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (rowPrefixSums[mid]! > ordinal) {
+      hi = mid;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  const prev = lo > 0 ? rowPrefixSums[lo - 1]! : 0;
+  const inRowOrd = ordinal - prev;
+  const rowEligible = rowPrefixSums[lo]! - prev;
+  const rowStart = lo * width;
+  // O(1) fast-path when the entire row is opaque.
+  if (rowEligible === width) {
+    return rowStart + inRowOrd;
+  }
+  let remaining = inRowOrd;
+  for (let x = 0; x < width; x++) {
+    if (rgba[(rowStart + x) * 4 + 3] === 255) {
+      if (remaining === 0) {
+        return rowStart + x;
+      }
+      remaining--;
+    }
+  }
+  throw new RangeError("Eligible pixel ordinal out of bounds.");
+}

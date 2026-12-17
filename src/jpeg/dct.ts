@@ -456,6 +456,9 @@ export function applyExifOrientationRgba8(
   orientation: number,
   signal?: AbortSignal,
 ): { readonly width: number; readonly height: number; readonly rgba: Uint8Array } | null {
+  if (signal?.aborted) {
+    return null;
+  }
   if (orientation <= 1 || orientation > 8) {
     return { width, height, rgba: new Uint8Array(rgba) };
   }
@@ -464,57 +467,152 @@ export function applyExifOrientationRgba8(
   const outWidth = swapDims ? height : width;
   const outHeight = swapDims ? width : height;
   const out = new Uint8Array(outWidth * outHeight * 4);
+  const TILE = 32;
+  let succeeded = false;
 
-  for (let y = 0; y < height; y++) {
-    if ((y & 0x3f) === 0 && signal?.aborted) {
-      return null;
-    }
-    const srcRow = y * width * 4;
-    for (let x = 0; x < width; x++) {
-      let dx: number;
-      let dy: number;
-      switch (orientation) {
-        case 2: // Mirror horizontal
-          dx = width - 1 - x;
-          dy = y;
-          break;
-        case 3: // Rotate 180
-          dx = width - 1 - x;
-          dy = height - 1 - y;
-          break;
-        case 4: // Mirror vertical
-          dx = x;
-          dy = height - 1 - y;
-          break;
-        case 5: // Transpose
-          dx = y;
-          dy = x;
-          break;
-        case 6: // Rotate 90 CW
-          dx = height - 1 - y;
-          dy = x;
-          break;
-        case 7: // Transverse
-          dx = height - 1 - y;
-          dy = width - 1 - x;
-          break;
-        case 8: // Rotate 270 CW (90 CCW)
-          dx = y;
-          dy = width - 1 - x;
-          break;
-        default:
-          dx = x;
-          dy = y;
-          break;
+  try {
+    switch (orientation) {
+      case 2: {
+        // Mirror horizontal
+        for (let y = 0; y < height; y++) {
+          if ((y & 0x3f) === 0 && signal?.aborted) return null;
+          const srcRow = y * width * 4;
+          const dstRow = y * outWidth * 4;
+          for (let x = 0; x < width; x++) {
+            const srcOff = srcRow + x * 4;
+            const dstOff = dstRow + (width - 1 - x) * 4;
+            out[dstOff] = rgba[srcOff]!;
+            out[dstOff + 1] = rgba[srcOff + 1]!;
+            out[dstOff + 2] = rgba[srcOff + 2]!;
+            out[dstOff + 3] = rgba[srcOff + 3]!;
+          }
+        }
+        break;
       }
-      const srcOff = srcRow + x * 4;
-      const dstOff = (dy * outWidth + dx) * 4;
-      out[dstOff] = rgba[srcOff]!;
-      out[dstOff + 1] = rgba[srcOff + 1]!;
-      out[dstOff + 2] = rgba[srcOff + 2]!;
-      out[dstOff + 3] = rgba[srcOff + 3]!;
+      case 3: {
+        // Rotate 180
+        for (let y = 0; y < height; y++) {
+          if ((y & 0x3f) === 0 && signal?.aborted) return null;
+          const srcRow = y * width * 4;
+          const dstRow = (height - 1 - y) * outWidth * 4;
+          for (let x = 0; x < width; x++) {
+            const srcOff = srcRow + x * 4;
+            const dstOff = dstRow + (width - 1 - x) * 4;
+            out[dstOff] = rgba[srcOff]!;
+            out[dstOff + 1] = rgba[srcOff + 1]!;
+            out[dstOff + 2] = rgba[srcOff + 2]!;
+            out[dstOff + 3] = rgba[srcOff + 3]!;
+          }
+        }
+        break;
+      }
+      case 4: {
+        // Mirror vertical
+        const rowStride = width * 4;
+        for (let y = 0; y < height; y++) {
+          if ((y & 0x3f) === 0 && signal?.aborted) return null;
+          const srcStart = y * rowStride;
+          out.set(rgba.subarray(srcStart, srcStart + rowStride), (height - 1 - y) * rowStride);
+        }
+        break;
+      }
+      case 5: {
+        // Transpose (dx = y, dy = x)
+        for (let ty = 0; ty < height; ty += TILE) {
+          if (signal?.aborted) return null;
+          const yEnd = Math.min(height, ty + TILE);
+          for (let tx = 0; tx < width; tx += TILE) {
+            const xEnd = Math.min(width, tx + TILE);
+            for (let y = ty; y < yEnd; y++) {
+              const srcRow = y * width * 4;
+              for (let x = tx; x < xEnd; x++) {
+                const srcOff = srcRow + x * 4;
+                const dstOff = (x * outWidth + y) * 4;
+                out[dstOff] = rgba[srcOff]!;
+                out[dstOff + 1] = rgba[srcOff + 1]!;
+                out[dstOff + 2] = rgba[srcOff + 2]!;
+                out[dstOff + 3] = rgba[srcOff + 3]!;
+              }
+            }
+          }
+        }
+        break;
+      }
+      case 6: {
+        // Rotate 90 CW (dx = height - 1 - y, dy = x)
+        for (let ty = 0; ty < height; ty += TILE) {
+          if (signal?.aborted) return null;
+          const yEnd = Math.min(height, ty + TILE);
+          for (let tx = 0; tx < width; tx += TILE) {
+            const xEnd = Math.min(width, tx + TILE);
+            for (let y = ty; y < yEnd; y++) {
+              const srcRow = y * width * 4;
+              const dx = height - 1 - y;
+              for (let x = tx; x < xEnd; x++) {
+                const srcOff = srcRow + x * 4;
+                const dstOff = (x * outWidth + dx) * 4;
+                out[dstOff] = rgba[srcOff]!;
+                out[dstOff + 1] = rgba[srcOff + 1]!;
+                out[dstOff + 2] = rgba[srcOff + 2]!;
+                out[dstOff + 3] = rgba[srcOff + 3]!;
+              }
+            }
+          }
+        }
+        break;
+      }
+      case 7: {
+        // Transverse (dx = height - 1 - y, dy = width - 1 - x)
+        for (let ty = 0; ty < height; ty += TILE) {
+          if (signal?.aborted) return null;
+          const yEnd = Math.min(height, ty + TILE);
+          for (let tx = 0; tx < width; tx += TILE) {
+            const xEnd = Math.min(width, tx + TILE);
+            for (let y = ty; y < yEnd; y++) {
+              const srcRow = y * width * 4;
+              const dx = height - 1 - y;
+              for (let x = tx; x < xEnd; x++) {
+                const srcOff = srcRow + x * 4;
+                const dstOff = ((width - 1 - x) * outWidth + dx) * 4;
+                out[dstOff] = rgba[srcOff]!;
+                out[dstOff + 1] = rgba[srcOff + 1]!;
+                out[dstOff + 2] = rgba[srcOff + 2]!;
+                out[dstOff + 3] = rgba[srcOff + 3]!;
+              }
+            }
+          }
+        }
+        break;
+      }
+      case 8: {
+        // Rotate 270 CW / 90 CCW (dx = y, dy = width - 1 - x)
+        for (let ty = 0; ty < height; ty += TILE) {
+          if (signal?.aborted) return null;
+          const yEnd = Math.min(height, ty + TILE);
+          for (let tx = 0; tx < width; tx += TILE) {
+            const xEnd = Math.min(width, tx + TILE);
+            for (let y = ty; y < yEnd; y++) {
+              const srcRow = y * width * 4;
+              for (let x = tx; x < xEnd; x++) {
+                const srcOff = srcRow + x * 4;
+                const dstOff = ((width - 1 - x) * outWidth + y) * 4;
+                out[dstOff] = rgba[srcOff]!;
+                out[dstOff + 1] = rgba[srcOff + 1]!;
+                out[dstOff + 2] = rgba[srcOff + 2]!;
+                out[dstOff + 3] = rgba[srcOff + 3]!;
+              }
+            }
+          }
+        }
+        break;
+      }
+    }
+
+    succeeded = true;
+    return { width: outWidth, height: outHeight, rgba: out };
+  } finally {
+    if (!succeeded) {
+      out.fill(0);
     }
   }
-
-  return { width: outWidth, height: outHeight, rgba: out };
 }
