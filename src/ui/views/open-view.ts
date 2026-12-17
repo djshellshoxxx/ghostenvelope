@@ -217,13 +217,23 @@ function summarizeCarrierMetadata(info: CarrierInspection): string {
     : `${info.metadataSummary.length} field(s) detected`;
 }
 
+function sliceUtf8Prefix(bytes: Uint8Array, maxBytes: number): Uint8Array {
+  if (bytes.byteLength <= maxBytes) return bytes;
+  let end = maxBytes;
+  // Walk back past any UTF-8 continuation bytes (10xxxxxx) so we land on a character boundary
+  while (end > 0 && (bytes[end]! & 0xc0) === 0x80) {
+    end--;
+  }
+  return bytes.subarray(0, end);
+}
+
 export function renderOpenView(session: AppSession, options: OpenViewOptions = {}): HTMLElement {
   const standalone = options.standalone === true;
-  const onHelp = (anchor: string): void => {
-    if (!standalone) {
-      session.navigateToHelp(anchor);
-    }
-  };
+  const onHelp: ((anchor: string) => void) | undefined = standalone
+    ? undefined
+    : (anchor: string): void => {
+        session.navigateToHelp(anchor);
+      };
 
   // --- Ephemeral local view state (all wiped on Clear Session or file replacement) ---
   let jobSeq = 0;
@@ -307,7 +317,7 @@ export function renderOpenView(session: AppSession, options: OpenViewOptions = {
         "Inspect and decrypt a .genv (v1/v2) container or extract and decrypt a concealed PNG, JPEG, or BMP carrier locally.",
       ),
     ),
-    !standalone
+    onHelp
       ? el(
           "div",
           { class: "row" },
@@ -395,6 +405,12 @@ export function renderOpenView(session: AppSession, options: OpenViewOptions = {
 
   keyedToggle.addEventListener("change", syncKeyedControls);
   placementKeyInput.addEventListener("input", syncKeyedControls);
+  placementKeyInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.isComposing && !extractKeyedBtn.disabled) {
+      event.preventDefault();
+      extractKeyedBtn.click();
+    }
+  });
 
   const importProgress = createProgressController();
 
@@ -449,7 +465,7 @@ export function renderOpenView(session: AppSession, options: OpenViewOptions = {
       "div",
       { class: "card-title-row" },
       el("h3", undefined, "1. Import Protected File"),
-      !standalone
+      onHelp
         ? el(
             "div",
             { class: "row" },
@@ -470,7 +486,7 @@ export function renderOpenView(session: AppSession, options: OpenViewOptions = {
         "div",
         { class: "row" },
         keyedToggleRow,
-        !standalone ? helpButton("help-extract-image", "Keyed carrier placement help", onHelp) : null,
+        onHelp ? helpButton("help-extract-image", "Keyed carrier placement help", onHelp) : null,
       ),
       keyedControlsWrap,
     ),
@@ -518,7 +534,10 @@ export function renderOpenView(session: AppSession, options: OpenViewOptions = {
     placeholder: "Enter the exact password used to seal this envelope...",
     showStrength: false,
     showGenerator: false,
-    ...(standalone ? {} : { helpAnchor: "help-passwords", onHelp }),
+    ...(onHelp ? { helpAnchor: "help-passwords", onHelp } : {}),
+    onSubmit: () => {
+      if (!decryptBtn.disabled) decryptBtn.click();
+    },
   });
   const passwordPanel = el(
     "div",
@@ -596,6 +615,12 @@ export function renderOpenView(session: AppSession, options: OpenViewOptions = {
   };
 
   privKeyInput.addEventListener("input", syncPrivateKeyPreview);
+  privKeyInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.isComposing && !decryptBtn.disabled) {
+      event.preventDefault();
+      decryptBtn.click();
+    }
+  });
 
   // Encrypted Key Backup (.gekey) sub-panel inside Private Key panel
   const gekeyFileInput = el("input", {
@@ -604,6 +629,7 @@ export function renderOpenView(session: AppSession, options: OpenViewOptions = {
     class: "dropzone-input",
     accept: ".gekey,*/*",
     tabindex: "-1",
+    "aria-hidden": "true",
   });
   const gekeyPickBtn = el(
     "button",
@@ -626,6 +652,9 @@ export function renderOpenView(session: AppSession, options: OpenViewOptions = {
     placeholder: "Enter password that protects this .gekey backup...",
     showStrength: false,
     showGenerator: false,
+    onSubmit: () => {
+      if (!unlockBackupBtn.disabled) unlockBackupBtn.click();
+    },
   });
 
   const unlockBackupBtn = el(
@@ -712,7 +741,7 @@ export function renderOpenView(session: AppSession, options: OpenViewOptions = {
       "div",
       { class: "row" },
       el("strong", undefined, "Encrypted Private Key Backup (.gekey)"),
-      !standalone ? helpButton("help-recovery", "Encrypted private key backups and recovery", onHelp) : null,
+      onHelp ? helpButton("help-recovery", "Encrypted private key backups and recovery", onHelp) : null,
     ),
     el("div", { class: "row" }, gekeyFileInput, gekeyPickBtn, gekeySelectedText),
     gekeyUnlockArea,
@@ -729,7 +758,7 @@ export function renderOpenView(session: AppSession, options: OpenViewOptions = {
         "div",
         { class: "row" },
         el("label", { for: "open-private-key" }, "Recipient Private Key (gesec1...)"),
-        !standalone ? helpButton("help-recipient-keys", "Recipient public and private keys", onHelp) : null,
+        onHelp ? helpButton("help-recipient-keys", "Recipient public and private keys", onHelp) : null,
       ),
       privKeyInput,
       el("div", { class: "row" }, privKeyShowBtn),
@@ -778,7 +807,7 @@ export function renderOpenView(session: AppSession, options: OpenViewOptions = {
       "div",
       { class: "card-title-row" },
       el("h3", undefined, "2. Envelope Structure & Unlock"),
-      !standalone ? helpButton("help-decrypt-envelope", "Unlocking a GhostEnvelope", onHelp) : null,
+      onHelp ? helpButton("help-decrypt-envelope", "Unlocking a GhostEnvelope", onHelp) : null,
     ),
     structureSummaryWrap,
     el(
@@ -1048,7 +1077,7 @@ export function renderOpenView(session: AppSession, options: OpenViewOptions = {
       });
       actionButtons.push(revokeBtn);
 
-      if (policy.isDeviceBound) {
+      if (policy.isDeviceBound && policy.remainingExtractions !== 0) {
         const deleteKeyBtn = el(
           "button",
           {
@@ -1103,9 +1132,53 @@ export function renderOpenView(session: AppSession, options: OpenViewOptions = {
     return section;
   };
 
+  const createGhostPaySwitchAction = (
+    opened: OpenedEnvelope,
+    safeFilename: string,
+    primary: boolean,
+  ): HTMLElement => {
+    if (standalone) {
+      return el(
+        "a",
+        { href: "./index.html", class: primary ? "btn btn-primary" : "btn" },
+        "Open Full App (GhostPay Tab)",
+      );
+    }
+    const btn = el(
+      "button",
+      { type: "button", class: primary ? "btn btn-primary" : "btn" },
+      "Switch to GhostPay Tab",
+    );
+    btn.addEventListener("click", () => {
+      if (!checkNotExpiredBeforeDownload(opened)) return;
+      if (
+        opened.kind === "ghostpay-payment-request" ||
+        opened.kind === "ghostpay-receipt"
+      ) {
+        session.handoffToGhostPay({
+          payloadBytes: opened.payload,
+          kind: opened.kind,
+          filename: safeFilename,
+          aead: opened.aead,
+          padded: opened.padded,
+          ...(opened.envelopeVersion !== undefined
+            ? { envelopeVersion: opened.envelopeVersion }
+            : {}),
+          ...(opened.policy ? { policy: opened.policy } : {}),
+          ...(extractedMeta ? { extractedFromCarrier: extractedMeta } : {}),
+        });
+      } else {
+        session.setView("ghostpay");
+      }
+    });
+    return btn;
+  };
+
   const renderGhostPaySummary = (
     container: HTMLElement,
     gp: GhostPayInspection,
+    opened: OpenedEnvelope,
+    safeFilename: string,
   ): void => {
     clearChildren(container);
     const badgeSpec = GHOSTPAY_TRUST_BADGES[gp.trustStatus];
@@ -1115,13 +1188,14 @@ export function renderOpenView(session: AppSession, options: OpenViewOptions = {
       "div",
       { class: "row" },
       createBadge(badgeKind, badgeSpec.label),
-      !standalone ? helpButton("help-ghostpay-open", "GhostPay envelope verification", onHelp) : null,
+      onHelp ? helpButton("help-ghostpay-open", "GhostPay envelope verification", onHelp) : null,
     );
 
     const disclosure = createNotice(
       "warn",
       "Mandatory GhostPay Trust Disclosure",
       GHOSTPAY_TRUST_DISCLOSURE,
+      { live: false },
     );
 
     const rows: HTMLTableRowElement[] = [];
@@ -1181,15 +1255,7 @@ export function renderOpenView(session: AppSession, options: OpenViewOptions = {
       }
     }
 
-    const switchAction = standalone
-      ? el("a", { href: "./index.html", class: "btn btn-primary" }, "Open Full App (GhostPay Tab)")
-      : (() => {
-          const btn = el("button", { type: "button", class: "btn btn-primary" }, "Switch to GhostPay Tab");
-          btn.addEventListener("click", () => {
-            session.setView("ghostpay");
-          });
-          return btn;
-        })();
+    const switchAction = createGhostPaySwitchAction(opened, safeFilename, true);
 
     container.appendChild(
       el(
@@ -1274,19 +1340,15 @@ export function renderOpenView(session: AppSession, options: OpenViewOptions = {
 
       const applyGhostPayFailure = (code: string, message: string, noticeNode: HTMLElement): void => {
         clearChildren(gpContainer);
-        const switchAction = standalone
-          ? el("a", { href: "./index.html", class: "btn" }, "Open Full App (GhostPay Tab)")
-          : (() => {
-              const btn = el("button", { type: "button", class: "btn" }, "Switch to GhostPay Tab");
-              btn.addEventListener("click", () => session.setView("ghostpay"));
-              return btn;
-            })();
+        const switchAction = createGhostPaySwitchAction(opened, safeFilename, false);
         gpContainer.appendChild(
           el(
             "div",
             { class: "card stack" },
             noticeNode,
-            createNotice("warn", "Mandatory GhostPay Trust Disclosure", GHOSTPAY_TRUST_DISCLOSURE),
+            createNotice("warn", "Mandatory GhostPay Trust Disclosure", GHOSTPAY_TRUST_DISCLOSURE, {
+              live: false,
+            }),
             el("div", { class: "row" }, switchAction),
           ),
         );
@@ -1316,7 +1378,7 @@ export function renderOpenView(session: AppSession, options: OpenViewOptions = {
           if (currentGhostPayRaw) session.releaseSecretBuffer(currentGhostPayRaw);
           currentGhostPayRaw = gpRes.value.rawCanonicalBytes;
           session.trackSecretBuffer(currentGhostPayRaw);
-          renderGhostPaySummary(gpContainer, gpRes.value);
+          renderGhostPaySummary(gpContainer, gpRes.value, opened, safeFilename);
           ghostPayResolution = { status: "ok", inspection: gpRes.value };
           onGhostPayResolved?.(ghostPayResolution);
         })
@@ -1347,8 +1409,35 @@ export function renderOpenView(session: AppSession, options: OpenViewOptions = {
       });
 
       if (noteText !== null) {
+        const isLargeNote = opened.payload.byteLength > MAX_SAFE_TEXT_PREVIEW_BYTES;
+        const previewText = isLargeNote
+          ? (decodeUtf8Strict(sliceUtf8Prefix(opened.payload, MAX_SAFE_TEXT_PREVIEW_BYTES)) ??
+            noteText.slice(0, MAX_SAFE_TEXT_PREVIEW_BYTES))
+          : noteText;
+
         const notePre = el("pre", { class: "code-block" });
-        notePre.textContent = noteText;
+        notePre.textContent = previewText;
+
+        let showingFullNote = !isLargeNote;
+        const toggleFullNoteBtn = isLargeNote
+          ? el(
+              "button",
+              { type: "button", class: "btn", "aria-expanded": "false" },
+              "Show Full Note",
+            )
+          : null;
+
+        if (toggleFullNoteBtn) {
+          toggleFullNoteBtn.addEventListener("click", () => {
+            if (!checkNotExpiredBeforeDownload(opened)) return;
+            showingFullNote = !showingFullNote;
+            notePre.textContent = showingFullNote ? noteText : previewText;
+            toggleFullNoteBtn.setAttribute("aria-expanded", showingFullNote ? "true" : "false");
+            toggleFullNoteBtn.textContent = showingFullNote
+              ? "Collapse to 64 KiB Preview"
+              : "Show Full Note";
+          });
+        }
 
         const copyBtn = el("button", { type: "button", class: "btn" }, "Copy Text");
         copyBtn.addEventListener("click", () => {
@@ -1393,8 +1482,16 @@ export function renderOpenView(session: AppSession, options: OpenViewOptions = {
             "div",
             { class: "stack" },
             el("strong", undefined, "Decrypted Note (Inert Plain Text)"),
+            isLargeNote
+              ? createNotice(
+                  "info",
+                  "Large Note Preview Capped at 64 KiB",
+                  `Showing the first 64 KiB of ${formatBytes(opened.payload.byteLength)} to keep rendering fast on mobile and low-memory devices. Use "Show Full Note" or "Save .txt" for the complete text.`,
+                  { live: false },
+                )
+              : null,
             notePre,
-            el("div", { class: "row" }, copyBtn, saveTxtBtn, copyStatus),
+            el("div", { class: "row" }, toggleFullNoteBtn, copyBtn, saveTxtBtn, copyStatus),
           ),
         );
       } else {
@@ -1753,7 +1850,7 @@ export function renderOpenView(session: AppSession, options: OpenViewOptions = {
               ? "Enter your backup password in the Private Key section below to unlock your gesec1... key into memory."
               : "Select your .genv or image carrier above first, then unlock this staged .gekey backup in the Private Key section below.",
           ),
-          ...(!standalone
+          ...(onHelp
             ? [el("div", { class: "row" }, helpButton("help-recovery", "Encrypted key backup help", onHelp))]
             : []),
         ]),
@@ -1780,7 +1877,7 @@ export function renderOpenView(session: AppSession, options: OpenViewOptions = {
             undefined,
             "WebP images (RIFF...WEBP) are not supported as GhostEnvelope carriers, and lossy WebP conversion destroys embedded steganographic data. Use the original unmodified PNG, JPEG, or BMP carrier or .genv container.",
           ),
-          ...(!standalone
+          ...(onHelp
             ? [
                 el(
                   "div",
@@ -1804,7 +1901,7 @@ export function renderOpenView(session: AppSession, options: OpenViewOptions = {
             undefined,
             "Expected a GhostEnvelope container (.genv starting with GENV) or a supported image carrier (PNG, JPEG, or BMP).",
           ),
-          ...(!standalone
+          ...(onHelp
             ? [
                 el(
                   "div",
@@ -1838,7 +1935,7 @@ export function renderOpenView(session: AppSession, options: OpenViewOptions = {
       if (!res.ok) {
         wipeBytes(bytes);
         importStatusArea.appendChild(createErrorNotice(res.error, onHelp));
-        if (!standalone) {
+        if (onHelp) {
           importStatusArea.appendChild(
             el("div", { class: "row" }, helpButton("help-troubleshooting", "Troubleshooting", onHelp)),
           );
@@ -1892,7 +1989,7 @@ export function renderOpenView(session: AppSession, options: OpenViewOptions = {
       importProgress.finish();
       wipeBytes(bytes);
       importStatusArea.appendChild(createErrorNotice(carrierRes.error, onHelp));
-      if (!standalone) {
+      if (onHelp) {
         importStatusArea.appendChild(
           el("div", { class: "row" }, helpButton("help-troubleshooting", "Troubleshooting", onHelp)),
         );
@@ -1905,6 +2002,43 @@ export function renderOpenView(session: AppSession, options: OpenViewOptions = {
     session.trackSecretBuffer(carrierBytes);
     renderCarrierSummary(carrierRes.value);
     syncKeyedControls();
+
+    const headerTag = detected === "jpeg" ? "GEJ1" : "GES1";
+    const renderNoStandardHeaderNotice = (): void => {
+      importStatusArea.appendChild(
+        createNotice("info", `${fmtLabel} Inspected — No Standard ${headerTag} Header Found`, [
+          el(
+            "p",
+            undefined,
+            `No standard ${headerTag} embedded header was found. This image may be a plain ${fmtLabel}, may have been recompressed/resized, or may use Keyed Carrier Placement.`,
+          ),
+          el(
+            "p",
+            { class: "small muted" },
+            "If this carrier was created with Keyed Placement, check \"Use Keyed Carrier Placement\" below, enter your placement key, and click Extract With Placement Key.",
+          ),
+          ...(onHelp
+            ? [
+                el(
+                  "div",
+                  { class: "row" },
+                  helpButton("help-extract-image", "Keyed carrier extraction help", onHelp),
+                  helpButton("help-recompression", "Recompression warning", onHelp),
+                ),
+              ]
+            : []),
+        ]),
+      );
+    };
+
+    // Skip redundant full-image extractCarrier decode if inspection already proved no standard header exists
+    const hasStandardHeader = (carrierRes.value as { readonly hasStandardStegoHeader?: boolean })
+      .hasStandardStegoHeader;
+    if (hasStandardHeader === false) {
+      importProgress.finish();
+      renderNoStandardHeaderNotice();
+      return;
+    }
 
     // Attempt standard extraction across PNG/BMP (GES1) or JPEG (GEJ1)
     importProgress.update(45, `Checking ${fmtLabel} carrier for standard embedded envelope...`);
@@ -1926,36 +2060,12 @@ export function renderOpenView(session: AppSession, options: OpenViewOptions = {
         extractRes.error.reason === "NO_EMBEDDED_ENVELOPE" ||
         extractRes.error.reason === "PLACEMENT_MODE_MISMATCH"
       ) {
-        const headerTag = detected === "jpeg" ? "GEJ1" : "GES1";
-        importStatusArea.appendChild(
-          createNotice("info", `${fmtLabel} Inspected — No Standard ${headerTag} Header Found`, [
-            el(
-              "p",
-              undefined,
-              `No standard ${headerTag} embedded header was found. This image may be a plain ${fmtLabel}, may have been recompressed/resized, or may use Keyed Carrier Placement.`,
-            ),
-            el(
-              "p",
-              { class: "small muted" },
-              "If this carrier was created with Keyed Placement, check \"Use Keyed Carrier Placement\" below, enter your placement key, and click Extract With Placement Key.",
-            ),
-            ...(!standalone
-              ? [
-                  el(
-                    "div",
-                    { class: "row" },
-                    helpButton("help-extract-image", "Keyed carrier extraction help", onHelp),
-                    helpButton("help-recompression", "Recompression warning", onHelp),
-                  ),
-                ]
-              : []),
-          ]),
-        );
+        renderNoStandardHeaderNotice();
         return;
       }
 
       importStatusArea.appendChild(createErrorNotice(extractRes.error, onHelp));
-      if (!standalone) {
+      if (onHelp) {
         importStatusArea.appendChild(
           el(
             "div",
@@ -2051,7 +2161,7 @@ export function renderOpenView(session: AppSession, options: OpenViewOptions = {
         if (!extractRes.ok) {
           importProgress.finish();
           importStatusArea.appendChild(createErrorNotice(extractRes.error, onHelp));
-          if (!standalone) {
+          if (onHelp) {
             importStatusArea.appendChild(
               el("div", { class: "row" }, helpButton("help-troubleshooting", "Troubleshooting", onHelp)),
             );
@@ -2247,14 +2357,45 @@ export function renderOpenView(session: AppSession, options: OpenViewOptions = {
 
         if (!res.ok) {
           decryptErrorArea.appendChild(createErrorNotice(res.error, onHelp));
-          if (!standalone) {
-            decryptErrorArea.appendChild(
-              el(
-                "div",
-                { class: "row" },
-                helpButton("help-troubleshooting", "Troubleshooting failed decryption", onHelp),
-              ),
+          const isPolicyRecoveryError =
+            res.error.code === "STORAGE_UNAVAILABLE" ||
+            res.error.reason === "POLICY_RECORD_CORRUPTED";
+          const actionRowChildren: (HTMLElement | null)[] = [];
+          if (isPolicyRecoveryError) {
+            if (standalone) {
+              const jumpBtn = el(
+                "button",
+                { type: "button", class: "btn btn-primary" },
+                "Go to Local Policy & Key Revocation",
+              );
+              jumpBtn.addEventListener("click", () => {
+                const panel = document.getElementById("extract-policy-panel");
+                if (panel) {
+                  panel.scrollIntoView({ behavior: "smooth", block: "start" });
+                  const heading = panel.querySelector<HTMLElement>("h2");
+                  if (heading) heading.focus();
+                }
+              });
+              actionRowChildren.push(jumpBtn);
+            } else {
+              const jumpBtn = el(
+                "button",
+                { type: "button", class: "btn btn-primary" },
+                "Open Local Policy Manager",
+              );
+              jumpBtn.addEventListener("click", () => {
+                session.navigateToPolicyManager();
+              });
+              actionRowChildren.push(jumpBtn);
+            }
+          }
+          if (onHelp) {
+            actionRowChildren.push(
+              helpButton("help-troubleshooting", "Troubleshooting failed decryption", onHelp),
             );
+          }
+          if (actionRowChildren.length > 0) {
+            decryptErrorArea.appendChild(el("div", { class: "row" }, ...actionRowChildren));
           }
           return;
         }

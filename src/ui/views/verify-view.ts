@@ -431,6 +431,19 @@ export function renderVerifyView(session: AppSession): HTMLElement {
     "Private Key (gesec1...)",
   );
 
+  const triggerVerifySubmit = (): void => {
+    if (!runVerifyBtn.disabled) {
+      runVerifyBtn.click();
+    }
+  };
+
+  verifyPlacementInput.addEventListener("keydown", (event: KeyboardEvent) => {
+    if (event.key === "Enter" && !event.isComposing) {
+      event.preventDefault();
+      triggerVerifySubmit();
+    }
+  });
+
   const verifyPasswordField = createPasswordField({
     id: "verify-envelope-password",
     label: "Envelope Password",
@@ -439,6 +452,7 @@ export function renderVerifyView(session: AppSession): HTMLElement {
     showGenerator: false,
     helpAnchor: "help-passwords",
     onHelp,
+    onSubmit: triggerVerifySubmit,
   });
   const verifyPwPanel = el("div", { class: "stack" }, verifyPasswordField.element);
 
@@ -451,6 +465,12 @@ export function renderVerifyView(session: AppSession): HTMLElement {
       placeholder: "gesec1...",
     }),
   );
+  verifyPrivKeyInput.addEventListener("keydown", (event: KeyboardEvent) => {
+    if (event.key === "Enter" && !event.isComposing) {
+      event.preventDefault();
+      triggerVerifySubmit();
+    }
+  });
   const verifyPrivKeyToggleBtn = el(
     "button",
     {
@@ -580,6 +600,7 @@ export function renderVerifyView(session: AppSession): HTMLElement {
       "warn",
       "GENV v2 Verification Counts Toward Local Extraction Limits",
       "Full authenticated verification decrypts and verifies the envelope locally before immediately wiping plaintext. For GENV v2 envelopes with extraction limits, verification counts as a local extraction and will consume a single-use envelope (and permanently delete a 1-use local Device Wrapping Key) without showing plaintext.",
+      { live: false },
     ),
     verifyCarrierKeyedSection,
     el("div", { class: "row" }, verifyPwRadioLabel, verifyKeyRadioLabel),
@@ -800,6 +821,37 @@ export function renderVerifyView(session: AppSession): HTMLElement {
     "Wipe All Local Policy & Keys",
   );
 
+  const policyManagerCard = el("section", {
+    id: "verify-policy-manager-card",
+    class: "card stack",
+    tabindex: "-1",
+  });
+
+  const restorePolicyFocus = (preferredPolicyId?: string): void => {
+    if (preferredPolicyId !== undefined) {
+      const cards = policyListWrap.querySelectorAll<HTMLElement>("[data-policy-id]");
+      for (const card of cards) {
+        if (card.dataset.policyId === preferredPolicyId) {
+          const btn = card.querySelector<HTMLButtonElement>("button:not(:disabled)");
+          if (btn) {
+            btn.focus();
+            return;
+          }
+        }
+      }
+    }
+    const fallbackBtn = policyListWrap.querySelector<HTMLButtonElement>("button:not(:disabled)");
+    if (fallbackBtn) {
+      fallbackBtn.focus();
+      return;
+    }
+    if (!wipeAllPoliciesBtn.disabled) {
+      wipeAllPoliciesBtn.focus();
+      return;
+    }
+    policyManagerCard.focus();
+  };
+
   const renderManagedPolicies = (): void => {
     clearChildren(policyListWrap);
     const policies: readonly ManagedPolicySummary[] = session.policyManager.listManagedPolicies();
@@ -866,6 +918,7 @@ export function renderVerifyView(session: AppSession): HTMLElement {
           : `${item.usedCount} used (unlimited)`;
 
       const expiryText = item.expiresAtMs > 0 ? formatUtcMillis(item.expiresAtMs) : "No timestamp expiry";
+      const updatedText = item.updatedAtMs > 0 ? formatUtcMillis(item.updatedAtMs) : "Unknown";
 
       const actionButtons: HTMLButtonElement[] = [];
 
@@ -907,6 +960,7 @@ export function renderVerifyView(session: AppSession): HTMLElement {
             );
           }
           renderManagedPolicies();
+          restorePolicyFocus(item.policyIdHex);
         });
       });
       actionButtons.push(revokeBtn);
@@ -950,6 +1004,7 @@ export function renderVerifyView(session: AppSession): HTMLElement {
               );
             }
             renderManagedPolicies();
+            restorePolicyFocus(item.policyIdHex);
           });
         });
         actionButtons.push(deleteKeyBtn);
@@ -957,7 +1012,7 @@ export function renderVerifyView(session: AppSession): HTMLElement {
 
       const policyCard = el(
         "div",
-        { class: "card stack" },
+        { class: "card stack", "data-policy-id": item.policyIdHex },
         el("div", { class: "row" }, stateBadge, keyBadge),
         el(
           "table",
@@ -969,6 +1024,7 @@ export function renderVerifyView(session: AppSession): HTMLElement {
             buildKvRow("Mode & Scope", modeLabel),
             buildKvRow("Local Extractions", usageText),
             buildKvRow("Expiry (UTC)", expiryText),
+            buildKvRow("Updated (UTC)", updatedText),
             buildKvRow("Revoked", item.revoked ? "Yes" : "No"),
           ),
         ),
@@ -1007,6 +1063,7 @@ export function renderVerifyView(session: AppSession): HTMLElement {
         );
       }
       renderManagedPolicies();
+      restorePolicyFocus();
     });
   });
 
@@ -1017,9 +1074,7 @@ export function renderVerifyView(session: AppSession): HTMLElement {
     }),
   );
 
-  const policyManagerCard = el(
-    "section",
-    { id: "verify-policy-manager-card", class: "card stack" },
+  policyManagerCard.append(
     el(
       "div",
       { class: "card-title-row" },
@@ -1030,11 +1085,26 @@ export function renderVerifyView(session: AppSession): HTMLElement {
       "info",
       "Local Policy Storage Boundary",
       "Displays only opaque 128-bit policy IDs, mode, counters, expiry, and revocation status stored locally in this browser profile (never passwords, messages, or filenames). Password-portable revocation and extraction limits are best-effort for this browser profile only; deleting a device-bound key destroys local decryption access (assuming no profile backup exists). Clear Session wipes session-only RAM keys while preserving persistent tombstones and persistent device keys.",
+      { live: false },
     ),
     policyListWrap,
     el("div", { class: "row" }, wipeAllPoliciesBtn),
     policyActionStatus,
   );
+
+  const handlePendingVerifyAnchor = (): void => {
+    if (session.getState().activeView !== "verify") return;
+    const anchor = session.consumeVerifyAnchor();
+    if (anchor === "verify-policy-manager-card") {
+      renderManagedPolicies();
+      queueMicrotask(() => {
+        policyManagerCard.scrollIntoView({ behavior: "smooth", block: "start" });
+        policyManagerCard.focus();
+      });
+    }
+  };
+  session.trackViewUnsubscribe(session.subscribe(handlePendingVerifyAnchor));
+  handlePendingVerifyAnchor();
 
   // =========================================================================
   // Structural Inspection Render Helpers
@@ -1171,7 +1241,7 @@ export function renderVerifyView(session: AppSession): HTMLElement {
         el(
           "tr",
           undefined,
-          el("td", { class: "mono" }, chunk.type),
+          el("th", { scope: "row", class: "mono" }, chunk.type),
           el("td", undefined, `${formatBytes(chunk.byteLength)} (${chunk.byteLength.toLocaleString()} B)`),
           el("td", undefined, previewNode),
         ),
@@ -1195,7 +1265,7 @@ export function renderVerifyView(session: AppSession): HTMLElement {
       tbody,
     );
 
-    section.appendChild(table);
+    section.appendChild(el("div", { class: "metadata-table-wrap" }, table));
     return section;
   };
 
@@ -1654,41 +1724,24 @@ export function renderVerifyView(session: AppSession): HTMLElement {
       ),
     );
 
-    // Attempt standard extraction
-    inspectProgress.update(50, `Checking ${fmtLabel} for standard embedded envelope...`);
-    const extractRes = await workerClient.extractCarrier(carrierBytes, undefined, {
-      signal,
-      onProgress: (pct, stage) => {
-        if (seq === jobSeq) inspectProgress.update(pct, formatWorkerStage(stage, pct));
-      },
-    });
-
-    if (seq !== jobSeq) {
-      if (extractRes.ok) wipeBytes(extractRes.value.envelopeBytes);
-      return;
-    }
-
+    // Attempt standard extraction unless carrier inspection already proved no standard header exists
+    const hasStandardHeader = (carrierInfo as { readonly hasStandardStegoHeader?: boolean })
+      .hasStandardStegoHeader;
+    const headerTag = detected === "jpeg" ? "GEJ1" : "GES1";
     let foundStandardEnvelope = false;
-    if (!extractRes.ok) {
+
+    if (hasStandardHeader === false) {
       inspectProgress.finish();
-      if (
-        extractRes.error.reason === "NO_EMBEDDED_ENVELOPE" ||
-        extractRes.error.reason === "PLACEMENT_MODE_MISMATCH"
-      ) {
-        const headerTag = detected === "jpeg" ? "GEJ1" : "GES1";
-        inspectResultArea.appendChild(
-          createNotice(
-            "info",
-            `No Standard ${headerTag} Header Found`,
-            `If this ${fmtLabel} was created with Keyed Carrier Placement, enable "Extract Carrier Using Keyed Placement" in Section 2 below and supply your placement key to verify authenticity.`,
-          ),
-        );
-      } else {
-        inspectResultArea.appendChild(createErrorNotice(extractRes.error, onHelp));
-      }
+      inspectResultArea.appendChild(
+        createNotice(
+          "info",
+          `No Standard ${headerTag} Header Found`,
+          `If this ${fmtLabel} was created with Keyed Carrier Placement, enable "Extract Carrier Using Keyed Placement" in Section 2 below and supply your placement key to verify authenticity.`,
+        ),
+      );
     } else {
-      inspectProgress.update(80, "Inspecting nested GENV header...");
-      const nestedRes = await workerClient.inspectEnvelope(extractRes.value.envelopeBytes, {
+      inspectProgress.update(50, `Checking ${fmtLabel} for standard embedded envelope...`);
+      const extractRes = await workerClient.extractCarrier(carrierBytes, undefined, {
         signal,
         onProgress: (pct, stage) => {
           if (seq === jobSeq) inspectProgress.update(pct, formatWorkerStage(stage, pct));
@@ -1696,41 +1749,72 @@ export function renderVerifyView(session: AppSession): HTMLElement {
       });
 
       if (seq !== jobSeq) {
-        wipeBytes(extractRes.value.envelopeBytes);
+        if (extractRes.ok) wipeBytes(extractRes.value.envelopeBytes);
         return;
       }
 
-      inspectProgress.finish();
-
-      if (!nestedRes.ok) {
-        wipeBytes(extractRes.value.envelopeBytes);
-        inspectResultArea.appendChild(createErrorNotice(nestedRes.error, onHelp));
-      } else {
-        foundStandardEnvelope = true;
-        envelopeBytes = extractRes.value.envelopeBytes;
-        session.trackSecretBuffer(envelopeBytes);
-        envelopeInspection = nestedRes.value;
-        extractedMeta = {
-          format: extractRes.value.format,
-          bitsPerUnit: extractRes.value.bitsPerUnit,
-          placementMode: extractRes.value.placementMode,
-        };
-
-        const capBytes =
-          extractRes.value.bitsPerUnit === 2 && carrierInfo.capacityBytes.extended !== undefined
-            ? carrierInfo.capacityBytes.extended
-            : carrierInfo.capacityBytes.primary;
-        const utilPct =
-          capBytes > 0 ? ((envelopeBytes.byteLength / capBytes) * 100).toFixed(1) : "0.0";
-
-        inspectResultArea.appendChild(
-          buildEnvelopeDetailsBlock(nestedRes.value, `Nested .genv Envelope Inside ${fmtLabel}`, [
-            buildKvRow(
-              "Stego Mode & Utilization",
-              `${formatCarrierExtractionScheme(extractedMeta)} • ${utilPct}% of ${formatBytes(capBytes)} capacity`,
+      if (!extractRes.ok) {
+        inspectProgress.finish();
+        if (
+          extractRes.error.reason === "NO_EMBEDDED_ENVELOPE" ||
+          extractRes.error.reason === "PLACEMENT_MODE_MISMATCH"
+        ) {
+          inspectResultArea.appendChild(
+            createNotice(
+              "info",
+              `No Standard ${headerTag} Header Found`,
+              `If this ${fmtLabel} was created with Keyed Carrier Placement, enable "Extract Carrier Using Keyed Placement" in Section 2 below and supply your placement key to verify authenticity.`,
             ),
-          ]),
-        );
+          );
+        } else {
+          inspectResultArea.appendChild(createErrorNotice(extractRes.error, onHelp));
+        }
+      } else {
+        inspectProgress.update(80, "Inspecting nested GENV header...");
+        const nestedRes = await workerClient.inspectEnvelope(extractRes.value.envelopeBytes, {
+          signal,
+          onProgress: (pct, stage) => {
+            if (seq === jobSeq) inspectProgress.update(pct, formatWorkerStage(stage, pct));
+          },
+        });
+
+        if (seq !== jobSeq) {
+          wipeBytes(extractRes.value.envelopeBytes);
+          return;
+        }
+
+        inspectProgress.finish();
+
+        if (!nestedRes.ok) {
+          wipeBytes(extractRes.value.envelopeBytes);
+          inspectResultArea.appendChild(createErrorNotice(nestedRes.error, onHelp));
+        } else {
+          foundStandardEnvelope = true;
+          envelopeBytes = extractRes.value.envelopeBytes;
+          session.trackSecretBuffer(envelopeBytes);
+          envelopeInspection = nestedRes.value;
+          extractedMeta = {
+            format: extractRes.value.format,
+            bitsPerUnit: extractRes.value.bitsPerUnit,
+            placementMode: extractRes.value.placementMode,
+          };
+
+          const capBytes =
+            extractRes.value.bitsPerUnit === 2 && carrierInfo.capacityBytes.extended !== undefined
+              ? carrierInfo.capacityBytes.extended
+              : carrierInfo.capacityBytes.primary;
+          const utilPct =
+            capBytes > 0 ? ((envelopeBytes.byteLength / capBytes) * 100).toFixed(1) : "0.0";
+
+          inspectResultArea.appendChild(
+            buildEnvelopeDetailsBlock(nestedRes.value, `Nested .genv Envelope Inside ${fmtLabel}`, [
+              buildKvRow(
+                "Stego Mode & Utilization",
+                `${formatCarrierExtractionScheme(extractedMeta)} • ${utilPct}% of ${formatBytes(capBytes)} capacity`,
+              ),
+            ]),
+          );
+        }
       }
     }
 

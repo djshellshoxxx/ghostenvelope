@@ -9,7 +9,7 @@ import {
   generatePassphrase,
   type PasswordStrengthEstimate,
 } from "../../crypto/index.js";
-import { el, helpButton, secretInputAttrs } from "../dom.js";
+import { copyTextWithFallback, el, helpButton, secretInputAttrs } from "../dom.js";
 
 export interface PasswordFieldOptions {
   readonly id: string;
@@ -20,6 +20,7 @@ export interface PasswordFieldOptions {
   readonly helpAnchor?: string;
   readonly onHelp?: (anchor: string) => void;
   readonly onChange?: (value: string, strength: PasswordStrengthEstimate) => void;
+  readonly onSubmit?: () => void;
 }
 
 export interface PasswordFieldHandle {
@@ -100,9 +101,15 @@ export function createPasswordField(options: PasswordFieldOptions): PasswordFiel
   }
 
   let currentStrength = estimatePasswordStrength("");
+  let copyBtn: HTMLButtonElement | null = null;
+  let copyStatus: HTMLSpanElement | null = null;
 
   const syncStrength = (emitChange: boolean): void => {
     currentStrength = estimatePasswordStrength(input.value);
+    if (copyBtn && input.value.length === 0) {
+      copyBtn.hidden = true;
+      if (copyStatus) copyStatus.textContent = "";
+    }
     if (meterEl && strengthText) {
       meterEl.value = currentStrength.score;
       if (input.value.length === 0) {
@@ -124,6 +131,16 @@ export function createPasswordField(options: PasswordFieldOptions): PasswordFiel
     syncStrength(true);
   });
 
+  if (options.onSubmit) {
+    const submitCb = options.onSubmit;
+    input.addEventListener("keydown", (event: KeyboardEvent) => {
+      if (event.key === "Enter" && !event.isComposing) {
+        event.preventDefault();
+        submitCb();
+      }
+    });
+  }
+
   const controlsRow = el("div", { class: "row" }, toggleBtn);
 
   if (options.showGenerator) {
@@ -132,13 +149,37 @@ export function createPasswordField(options: PasswordFieldOptions): PasswordFiel
       { type: "button", class: "btn" },
       "Generate Strong Passphrase",
     );
+    copyBtn = el(
+      "button",
+      { type: "button", class: "btn", hidden: true },
+      "Copy",
+    );
+    copyStatus = el("span", {
+      class: "small muted",
+      role: "status",
+      "aria-live": "polite",
+    });
     genBtn.addEventListener("click", () => {
       input.value = generatePassphrase(8);
       setRevealed(true);
+      if (copyBtn) copyBtn.hidden = false;
+      if (copyStatus) copyStatus.textContent = "";
       syncStrength(true);
       input.focus();
     });
+    copyBtn.addEventListener("click", () => {
+      const value = input.value;
+      if (value.length === 0) return;
+      void copyTextWithFallback(value).then((copied) => {
+        if (!copyStatus) return;
+        copyStatus.textContent = copied
+          ? "Passphrase copied. Clear your clipboard after saving it."
+          : "Clipboard copy unavailable. Copy the passphrase manually from the field above.";
+      });
+    });
     controlsRow.appendChild(genBtn);
+    controlsRow.appendChild(copyBtn);
+    controlsRow.appendChild(copyStatus);
   }
 
   const wrapper = el(
@@ -167,6 +208,8 @@ export function createPasswordField(options: PasswordFieldOptions): PasswordFiel
     clear(): void {
       input.value = "";
       setRevealed(false);
+      if (copyBtn) copyBtn.hidden = true;
+      if (copyStatus) copyStatus.textContent = "";
       syncStrength(false);
     },
   };

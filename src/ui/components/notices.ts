@@ -12,12 +12,26 @@ export function createBadge(kind: NoticeKind, text: string): HTMLSpanElement {
   return el("span", { class: `badge badge-${kind}` }, text);
 }
 
+export interface NoticeOptions {
+  readonly live?: boolean;
+}
+
 export function createNotice(
   kind: NoticeKind,
   title: string,
   body: string | readonly Node[],
+  options?: NoticeOptions,
 ): HTMLElement {
-  const role = kind === "error" ? "alert" : kind === "info" ? "note" : "status";
+  const role =
+    options?.live === false
+      ? kind === "info"
+        ? "note"
+        : undefined
+      : kind === "error"
+        ? "alert"
+        : kind === "info"
+          ? "note"
+          : "status";
   const box = el("div", { class: `notice notice-${kind} stack`, role });
 
   if (title.length > 0) {
@@ -35,14 +49,14 @@ export function createNotice(
 
 export function createErrorNotice(
   error: GhostEnvelopeError,
-  onHelp: (anchor: string) => void,
+  onHelp?: (anchor: string) => void,
 ): HTMLElement {
   const headerRow = el(
     "div",
     { class: "row" },
     createBadge("error", error.code),
     el("strong", undefined, "Operation failed"),
-    helpButton("help-errors", `Error code ${error.code}`, onHelp),
+    onHelp ? helpButton("help-errors", `Error code ${error.code}`, onHelp) : null,
   );
 
   const detail = el("p", undefined, error.message);
