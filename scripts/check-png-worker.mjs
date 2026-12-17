@@ -98,11 +98,20 @@ const cases = [
 
 try {
   await build({ root, configFile: false, logLevel: "error", worker: { format: "es" },
-    build: { outDir, emptyOutDir: true, target: "es2022" } });
+    build: { outDir, emptyOutDir: true, target: "es2022", modulePreload: false } });
   server = await preview({ root, configFile: false, logLevel: "error", build: { outDir },
     preview: { host: "127.0.0.1", port: 0, open: false } });
   const origin = server.resolvedUrls.local[0];
   const { chromium, firefox, webkit } = await loadPlaywrightRuntime(["chromium", "firefox", "webkit"]);
+  const requiredCspDirectives = [
+    "default-src 'none'",
+    "script-src 'self'",
+    "img-src 'self'",
+    "worker-src 'self'",
+    "connect-src 'none'",
+    "base-uri 'none'",
+    "object-src 'none'",
+  ];
   for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
     const browser = await engine.launch({ headless: true });
     try {
@@ -125,6 +134,13 @@ try {
       await page.goto(origin);
       await page.waitForFunction(() => typeof window.validatePngDecodeInWorker === "function");
       let checks = 0;
+      const activeCsp = await page.evaluate(() =>
+        document.querySelector('meta[http-equiv="Content-Security-Policy"]')?.getAttribute("content") ?? "",
+      );
+      for (const directive of requiredCspDirectives) {
+        assert.ok(activeCsp.includes(directive), `${name}: missing enforced CSP directive "${directive}" (got "${activeCsp}")`);
+      }
+      checks++;
       for (const [label, bytes, reason] of cases) {
         const result = await page.evaluate((input) => window.validatePngDecodeInWorker(new Uint8Array(input)), bytes);
         if (reason) assert.equal(result.error?.reason, reason, `${name}: ${label}`);
@@ -167,7 +183,7 @@ try {
       const cspViolations = await page.evaluate(() => window.__cspViolations || []);
       assert.deepEqual(cspViolations, [], `${name}: zero CSP violations`); checks++;
       assert.deepEqual(externalRequests, [], `${name}: no external requests`); checks++;
-      console.log(`${name}: ${checks} worker checks passed (including 20 sequential reuse jobs & CSP audit)`);
+      console.log(`${name}: ${checks} worker checks passed (including 20 sequential reuse jobs & strict CSP audit)`);
     } finally { await browser.close(); }
   }
 } finally {

@@ -4,7 +4,7 @@
  * Verifies across Chromium, Firefox, and WebKit (`E2E_BROWSERS=all`):
  *  1. Browser engine & UA telemetry logging for COMPATIBILITY_MATRIX.md & TEST_RESULTS.md
  *  2. Zero external network requests + full offline network-denied workflows
- *  3. Zero CSP violations, zero storage/IndexedDB/SW/cookie/URL/console secret leaks
+ *  3. Zero CSP violations, complete transitive-chunk + worker SRI, zero storage/IndexedDB/SW/cookie/URL/console secret leaks
  *  4. Default GENV v2 (AES-256-GCM) + Legacy GENV v1 (XChaCha20-Poly1305) round-trips,
  *     XSS (<svg onload>/<script>) inert preview & uniform wrong-password failure
  *  5. Deniable Dual-Compartment E2E (Confidential + Decoy): Decoy reveals decoy only with
@@ -12,31 +12,35 @@
  *     confidential only; localStorage.length === 0
  *  6. PNG + BMP + JPEG Carriers + Resize + Profile + GPS-bearing Metadata Inspector
  *     (GPS flagged stripped + Non-Fabrication Notice) + Standalone extract.html
- *     (file-picker AND ClipboardEvent paste across PNG, BMP, and JPEG)
+ *     (file-picker AND ClipboardEvent paste across PNG, BMP, and JPEG), plus
+ *     .gekey (GEKB v1) export/inspect/unlock/HPKE decrypt, Keyed Stego (wrong-vs-right
+ *     placementKey), and Multi-File GEAR archive round-trip
  *  7. Offline Expiration Policies: single-use device-bound, concurrent 2-tab race
  *     (at most 1 succeeds), live cross-tab revocation (#open-revoked-notice clears
- *     plaintext immediately), session-only reload expiry, and Wipe All Local Policy & Keys
+ *     plaintext immediately), session-only reload expiry, Wipe All Local Policy & Keys,
+ *     and Corrupted-localStorage recovery UI on Verify + extract.html
  *  8. Cross-Browser Interoperability: PNG, BMP, and JPEG GENV v2 artifacts created in
  *     Browser #1 (chromium) extracted & decrypted bit-identically in firefox and webkit
- *  9. Tor Browser Standard, Safer (WebAssembly=undefined, Canvas getImageData throwing,
- *     offline network-aborted HPKE + 128x128 PNG stego) & Safest (javaScriptEnabled=false
- *     <noscript> banner on BOTH index.html and extract.html)
+ *  9. Tor Browser Standard, Safer (WebAssembly=undefined, OffscreenCanvas=undefined,
+ *     Canvas getImageData/toDataURL/toBlob throwing, offline PNG+BMP+JPEG + HPKE +
+ *     mobile-tor Argon2id password + deniable dual-compartment + extract.html) & Safest
+ *     (javaScriptEnabled=false <noscript> banner on BOTH index.html and extract.html)
  * 10. I2P HTTP-Only Non-Secure Context Simulation (Phase 15): nested subpath
  *     /i2p-subpath/ghostenvelope/, crypto.subtle/clipboard/locks/caches/randomUUID removed,
- *     full Create (GENV v2 AES-256-GCM + PNG/JPEG carriers + device-bound policy) & Extract
- *     on /i2p-subpath/ghostenvelope/extract.html with 0 external requests & 0 errors
+ *     full Create & Extract on PNG + BMP (XChaCha20-Poly1305) + JPEG + device-bound policy
+ *     + clipboard copy fallback verification with 0 external requests & 0 errors
  * 11. GhostPay Create -> Open -> Pinned Signer -> Bit-Exact Export
  * 12. 26-topic Offline Help (4 SVGs, zero hash mutation), Clear Session zero-leak audit,
- *     375x812 mobile zero-overflow & WCAG 2.2 AA landmarks on index.html + extract.html,
+ *     375x812 & 320x568 WCAG 2.2 AA Reflow + populated-state zero-overflow on index.html + extract.html,
  *     Top-Frame clickjacking iframe guard on BOTH index.html + extract.html, and
- *     Deterministic Offline Archive extraction + SHA256SUMS + boot on index.html + extract.html
+ *     Deterministic Offline Archive extraction + SHA256SUMS + boot + offline Extract+Decrypt functional test
  */
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { extname, join, resolve } from "node:path";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { extname, join, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { secp256k1 } from "@noble/curves/secp256k1.js";
@@ -63,6 +67,7 @@ const MIME = {
 };
 
 function startStaticServer(rootDir, mountPrefix = "/ghostenvelope") {
+  const resolvedRoot = resolve(rootDir);
   return new Promise((resolvePromise) => {
     let hitCount = 0;
     const server = createServer((req, res) => {
@@ -95,8 +100,8 @@ function startStaticServer(rootDir, mountPrefix = "/ghostenvelope") {
         }
       }
       if (rel === "/") rel = "/index.html";
-      const filePath = resolve(rootDir, "." + rel);
-      if (!filePath.startsWith(rootDir) || !existsSync(filePath)) {
+      const filePath = resolve(resolvedRoot, "." + rel);
+      if (!filePath.startsWith(resolvedRoot + sep) || !existsSync(filePath) || !statSync(filePath).isFile()) {
         res.writeHead(404);
         res.end("Not found");
         return;
@@ -532,7 +537,9 @@ async function verifyExtractHtmlCarrier(extractPage, opts) {
 }
 
 const TOR_WORKER_SHIM =
-  `try{Object.defineProperty(globalThis,"WebAssembly",{value:undefined,configurable:true});}catch{}\n`;
+  `try{Object.defineProperty(globalThis,"WebAssembly",{value:undefined,configurable:true});}catch{}\n` +
+  `try{Object.defineProperty(globalThis,"OffscreenCanvas",{value:undefined,configurable:true});}catch{}\n` +
+  `try{if(typeof OffscreenCanvasRenderingContext2D!=="undefined"&&OffscreenCanvasRenderingContext2D.prototype){OffscreenCanvasRenderingContext2D.prototype.getImageData=()=>{throw new Error("Tor Worker OffscreenCanvas getImageData blocked");};}}catch{}\n`;
 const I2P_WORKER_SHIM =
   `try{if(typeof crypto!=="undefined"){Object.defineProperty(crypto,"subtle",{value:undefined,configurable:true});Object.defineProperty(crypto,"randomUUID",{value:undefined,configurable:true});}Object.defineProperty(globalThis,"caches",{value:undefined,configurable:true});}catch{}\n`;
 
@@ -556,7 +563,7 @@ async function assertZeroCspViolations(page, label) {
 async function assertProductionSriAndZeroCsp(page, label) {
   await assertZeroCspViolations(page, label);
   const sriReport = await page.evaluate(() => {
-    const scripts = Array.from(document.querySelectorAll('script[src]'));
+    const scripts = Array.from(document.querySelectorAll("script[src]"));
     const styles = Array.from(document.querySelectorAll('link[rel="stylesheet"][href]'));
     const preloads = Array.from(document.querySelectorAll('link[rel="modulepreload"][href]'));
     const all = [...scripts, ...styles, ...preloads];
@@ -564,13 +571,30 @@ async function assertProductionSriAndZeroCsp(page, label) {
       scriptCount: scripts.length,
       styleCount: styles.length,
       preloadCount: preloads.length,
+      preloadHrefs: preloads.map((el) => String(el.getAttribute("href") || "")),
       missingIntegrity: all.filter((el) => !String(el.getAttribute("integrity") || "").startsWith("sha384-")).map((el) => el.outerHTML),
       missingCrossorigin: all.filter((el) => el.getAttribute("crossorigin") !== "anonymous").map((el) => el.outerHTML),
     };
   });
   assert.ok(sriReport.scriptCount >= 1, `[${label}] expected >=1 script tag`);
   assert.ok(sriReport.styleCount >= 1, `[${label}] expected >=1 stylesheet link tag`);
-  assert.equal(sriReport.preloadCount, 2, `[${label}] expected 2 worker modulepreloads`);
+  assert.ok(sriReport.preloadCount >= 4, `[${label}] expected >=4 modulepreloads (workers + transitive chunks), got ${sriReport.preloadCount}`);
+  assert.ok(
+    sriReport.preloadHrefs.some((h) => /crypto-worker-[A-Za-z0-9_-]+\.js$/.test(h)),
+    `[${label}] missing crypto-worker modulepreload`,
+  );
+  assert.ok(
+    sriReport.preloadHrefs.some((h) => /stego-worker-[A-Za-z0-9_-]+\.js$/.test(h)),
+    `[${label}] missing stego-worker modulepreload`,
+  );
+  assert.ok(
+    sriReport.preloadHrefs.some((h) => /policy-store-[A-Za-z0-9_-]+\.js$/.test(h)),
+    `[${label}] missing policy-store transitive chunk modulepreload`,
+  );
+  assert.ok(
+    sriReport.preloadHrefs.some((h) => /open-view-[A-Za-z0-9_-]+\.js$/.test(h)),
+    `[${label}] missing open-view transitive chunk modulepreload`,
+  );
   assert.deepEqual(sriReport.missingIntegrity, [], `[${label}] tags missing sha384 SRI`);
   assert.deepEqual(sriReport.missingCrossorigin, [], `[${label}] tags missing crossorigin=anonymous`);
 }
@@ -959,8 +983,187 @@ async function runSuiteForBrowser(
   );
 
   // -------------------------------------------------------------------------
+  // 4f. Encrypted Key Backup (.gekey / GEKB v1): Export -> Verify Inspect -> Wrong+Right Unlock -> HPKE Decrypt
+  // -------------------------------------------------------------------------
+  await page.getByRole("button", { name: "Clear Session" }).click();
+  const gekeyPw = "gekey-backup-passphrase-2026";
+  const gekeyNote = `HPKE secret unlocked strictly via GEKB v1 .gekey backup (${browserName})`;
+  await page.locator('button.nav-btn[data-view="create"]').click();
+  await page.locator("#create-input-note").check();
+  await page.locator("#create-note-text").fill(gekeyNote);
+  await page.locator("#create-mode-standard").check();
+  await page.locator("#create-prot-recipients").check();
+  await page.locator('[data-panel="create"] details summary').filter({ hasText: /Keypair/i }).click();
+  await page.locator('[data-panel="create"]').getByRole("button", { name: /Generate New X25519 Keypair/i }).click();
+  await page.locator('[data-panel="create"] .qr-container svg').waitFor({ timeout: 10_000 });
+  const gekeyPub = (
+    await page.locator('[data-panel="create"]').locator("text=/gepub1[0-9a-z]+/").first().textContent()
+  ).trim();
+  assert.ok(gekeyPub.startsWith("gepub1"), ".gekey flow generated public key must start with gepub1");
+
+  await page.locator("#create-gekey-pw").fill(gekeyPw);
+  await page.locator("#create-gekey-pw-confirm").fill(gekeyPw);
+  await page.locator('[data-panel="create"]').getByRole("button", { name: /Export Encrypted Key Backup/i }).click();
+  await page.locator("dialog.ge-dialog[open]").getByRole("button", { name: /Encrypt \.gekey Backup/i }).click();
+  await page.locator('[data-panel="create"]').getByText(/Encrypted Key Backup Ready/i).first().waitFor({ timeout: 45_000 });
+
+  const gekeyPath = join(fixtureDir, `${browserName}-backup.gekey`);
+  const [gekeyDl] = await Promise.all([
+    page.waitForEvent("download"),
+    page.locator('[data-panel="create"]').getByRole("button", { name: /Download ghost-key-backup\.gekey/i }).click(),
+  ]);
+  await gekeyDl.saveAs(gekeyPath);
+  const gekeyBytes = readFileSync(gekeyPath);
+  assert.equal(gekeyBytes.length, 103, "Exported GEKB v1 .gekey backup must be exactly 103 bytes");
+  assert.equal(gekeyBytes.subarray(0, 4).toString("ascii"), "GEKB", "Exported .gekey must start with GEKB magic");
+  assert.equal(gekeyBytes[4], 1, "Exported .gekey must be GEKB version 1");
+
+  await page.locator("#create-recipient-input").fill(gekeyPub);
+  await page.locator('[data-panel="create"]').getByRole("button", { name: /Add Recipient Key/i }).click();
+  await page.locator("#create-submit-btn").click();
+  await page.getByText(/Structurally Verified \(GENV v2\)/i).first().waitFor({ timeout: 45_000 });
+  const gekeyEnvPath = join(fixtureDir, `${browserName}-gekey-hpke.genv`);
+  await downloadProtectedCreateOutput(page, gekeyEnvPath);
+
+  // Clear volatile RAM keypair completely before inspecting & unlocking via .gekey
+  await page.getByRole("button", { name: "Clear Session" }).click();
+
+  // Verify view recognizes GEKB v1 .gekey backup
+  await page.locator('button.nav-btn[data-view="verify"]').click();
+  await page.locator("#verify-file-dropzone").setInputFiles(gekeyPath);
+  await page.locator('[data-panel="verify"]').getByText(/Encrypted Private Key Backup \(\.gekey \/ GEKB v1\) Detected/i).first().waitFor({ timeout: 15_000 });
+
+  // Open view: stage HPKE envelope + .gekey, verify wrong password fails, right password unlocks & decrypts
+  await page.locator('button.nav-btn[data-view="open"]').click();
+  await page.locator("#open-file-dropzone").setInputFiles(gekeyEnvPath);
+  await page.locator('[data-panel="open"]').getByText(/GENV v2/i).first().waitFor({ timeout: 15_000 });
+  await page.locator("#open-method-x25519").check();
+  await page.locator("#open-gekey-file").setInputFiles(gekeyPath);
+  await page.locator("#open-gekey-password").waitFor({ state: "visible", timeout: 10_000 });
+
+  await page.locator("#open-gekey-password").fill("wrong-gekey-password-999");
+  await page.locator('[data-panel="open"]').getByRole("button", { name: /Unlock Key Backup Into Memory/i }).click();
+  await page.locator('[data-panel="open"] .notice-error').first().waitFor({ timeout: 30_000 });
+  assert.equal(await page.locator("#open-private-key").inputValue(), "", "Failed .gekey unlock must leave private key input empty");
+
+  await page.locator("#open-gekey-password").fill(gekeyPw);
+  await page.locator('[data-panel="open"]').getByRole("button", { name: /Unlock Key Backup Into Memory/i }).click();
+  await page.locator('[data-panel="open"]').getByText(/Key Backup Unlocked/i).first().waitFor({ timeout: 30_000 });
+  await page.locator('[data-panel="open"]').getByRole("button", { name: /Authenticate & Decrypt Locally/i }).click();
+  await page.locator('[data-panel="open"]').getByText(/Authenticated & Decrypted Locally/i).first().waitFor({ timeout: 25_000 });
+  assert.equal(
+    await page.locator('[data-panel="open"] pre.code-block').first().textContent(),
+    gekeyNote,
+    "HPKE envelope decrypted via unlocked .gekey backup must match original note",
+  );
+  console.log(`  [${browserName}] Encrypted Key Backup (.gekey / GEKB v1) Export -> Inspect -> Wrong/Right Unlock -> HPKE Decrypt PASSED`);
+
+  // -------------------------------------------------------------------------
+  // 4g. Keyed Carrier Steganography (placementKey wrong-vs-right on PNG carrier)
+  // -------------------------------------------------------------------------
+  await page.getByRole("button", { name: "Clear Session" }).click();
+  const placementKey = "sparse-chacha20-placement-secret-2026";
+  const keyedEnvPw = "keyed-stego-envelope-pw-2026";
+  const keyedNote = `Keyed ChaCha20 sparse-placement PNG carrier payload (${browserName})`;
+
+  await page.getByRole("button", { name: "Mode: Beginner" }).click();
+  await page.locator('button.nav-btn[data-view="create"]').click();
+  await page.locator("#create-input-note").check();
+  await page.locator("#create-note-text").fill(keyedNote);
+  await page.locator("#create-mode-stego").check();
+  await page.locator("#create-png-carrier").setInputFiles(pngPath);
+  await page.locator('[data-panel="create"]').getByText(/128 × 128|128x128/i).first().waitFor({ timeout: 15_000 });
+  await page.locator("#create-carrier-format").selectOption("png");
+  await page.locator("#create-placement-mode").selectOption("keyed");
+  await page.locator("#create-placement-key").fill(placementKey);
+  await page.locator("#create-pw").fill(keyedEnvPw);
+  await page.locator("#create-pw-confirm").fill(keyedEnvPw);
+  await page.locator("#create-submit-btn").click();
+  await page.locator('[data-panel="create"]').getByText(/Verified Local Round-Trip/i).first().waitFor({ timeout: 60_000 });
+  const keyedPngPath = join(fixtureDir, `${browserName}-keyed-carrier.png`);
+  await downloadProtectedCreateOutput(page, keyedPngPath);
+
+  await page.locator('button.nav-btn[data-view="open"]').click();
+  await page.locator("#open-file-dropzone").setInputFiles(keyedPngPath);
+  // Standard sequential extractor must NOT find a standard GES1 header on a keyed carrier
+  await page.locator('[data-panel="open"]').getByText(/No Standard GES1 Header Found/i).first().waitFor({ timeout: 20_000 });
+
+  await page.locator("#open-keyed-toggle").check();
+  await page.locator("#open-placement-key").fill("wrong-placement-key-999");
+  await page.locator('[data-panel="open"]').getByRole("button", { name: /Extract With Placement Key/i }).click();
+  await page.locator('[data-panel="open"] .notice-error').first().waitFor({ timeout: 20_000 });
+
+  await page.locator("#open-placement-key").fill(placementKey);
+  await page.locator('[data-panel="open"]').getByRole("button", { name: /Extract With Placement Key/i }).click();
+  await page.locator('[data-panel="open"]').getByText(/Keyed PNG Envelope Extracted/i).first().waitFor({ timeout: 20_000 });
+  await page.locator("#open-envelope-password").fill(keyedEnvPw);
+  await page.locator('[data-panel="open"]').getByRole("button", { name: /Authenticate & Decrypt Locally/i }).click();
+  await page.locator('[data-panel="open"]').getByText(/Authenticated & Decrypted Locally/i).first().waitFor({ timeout: 30_000 });
+  assert.equal(
+    await page.locator('[data-panel="open"] pre.code-block').first().textContent(),
+    keyedNote,
+    "Keyed stego carrier must decrypt identically with the correct placementKey",
+  );
+  await page.getByRole("button", { name: "Mode: Advanced" }).click();
+  console.log(`  [${browserName}] Keyed Stego (hidden GES1 header + wrong/right placementKey) PASSED`);
+
+  // -------------------------------------------------------------------------
+  // 4h. Multi-File GEAR v1 Archive Round-Trip (2 files -> Hex Preview -> Byte-Exact Downloads)
+  // -------------------------------------------------------------------------
+  await page.getByRole("button", { name: "Clear Session" }).click();
+  const archivePw = "gear-multi-file-archive-pw-2026";
+  const alphaBytes = Buffer.from(`Alpha archive document for ${browserName}\nLine 2: <script>window.__gearXss=1</script>\n`, "utf8");
+  const betaBytes = Buffer.from([0x00, 0x11, 0x22, 0x33, 0xde, 0xad, 0xbe, 0xef, 0x7f, 0x80, 0xff]);
+  const alphaPath = join(fixtureDir, "alpha-report.txt");
+  const betaPath = join(fixtureDir, "beta-sample.bin");
+  writeFileSync(alphaPath, alphaBytes);
+  writeFileSync(betaPath, betaBytes);
+
+  await page.locator('button.nav-btn[data-view="create"]').click();
+  await page.locator("#create-input-archive").check();
+  await page.locator("#create-archive-files").setInputFiles([alphaPath, betaPath]);
+  await page.locator('[data-panel="create"]').getByText("alpha-report.txt").first().waitFor({ timeout: 10_000 });
+  await page.locator('[data-panel="create"]').getByText("beta-sample.bin").first().waitFor({ timeout: 10_000 });
+  await page.locator("#create-pw").fill(archivePw);
+  await page.locator("#create-pw-confirm").fill(archivePw);
+  await page.locator("#create-submit-btn").click();
+  await page.getByText(/Structurally Verified \(GENV v2\)/i).first().waitFor({ timeout: 45_000 });
+  const archiveGenvPath = join(fixtureDir, `${browserName}-multi-file.genv`);
+  await downloadProtectedCreateOutput(page, archiveGenvPath);
+
+  await page.locator('button.nav-btn[data-view="open"]').click();
+  await page.locator("#open-file-dropzone").setInputFiles(archiveGenvPath);
+  await page.locator('[data-panel="open"]').getByText(/GENV v2/i).first().waitFor({ timeout: 15_000 });
+  await page.locator("#open-envelope-password").fill(archivePw);
+  await page.locator('[data-panel="open"]').getByRole("button", { name: /Authenticate & Decrypt Locally/i }).click();
+  await page.locator('[data-panel="open"]').getByText(/Archive Contents \(2 files — GEAR v1\)/i).first().waitFor({ timeout: 30_000 });
+
+  const alphaCard = page.locator('[data-panel="open"] section.card div.card', { hasText: "alpha-report.txt" }).first();
+  await alphaCard.getByRole("button", { name: /Show Hex Preview/i }).click();
+  await alphaCard.locator("pre.code-block").waitFor({ state: "visible", timeout: 5_000 });
+
+  for (const [fname, expectedBuf] of [
+    ["alpha-report.txt", alphaBytes],
+    ["beta-sample.bin", betaBytes],
+  ]) {
+    const entryCard = page.locator('[data-panel="open"] section.card div.card', { hasText: fname }).first();
+    const outPath = join(fixtureDir, `${browserName}-gear-out-${fname}`);
+    const [entryDl] = await Promise.all([
+      page.waitForEvent("download"),
+      (async () => {
+        await entryCard.getByRole("button", { name: /^Download$/ }).click();
+        await page.locator("dialog.ge-dialog[open]").getByRole("button", { name: /Download Locally/i }).click();
+      })(),
+    ]);
+    await entryDl.saveAs(outPath);
+    assert.deepEqual(readFileSync(outPath), expectedBuf, `GEAR archive entry "${fname}" must match byte-for-byte`);
+  }
+  assert.equal(await page.evaluate(() => window.__gearXss), undefined, "GEAR archive entry content must never execute scripts");
+  console.log(`  [${browserName}] Multi-File GEAR v1 Archive (2 files + Hex Preview + Byte-Exact Downloads) PASSED`);
+
+  // -------------------------------------------------------------------------
   // 5. Offline Expiration, Single-Use, Device-Bound, 2-Tab Race, Cross-Tab Revocation,
-  //    Session-Only Reload Expiry, and Wipe All Local Policy & Keys
+  //    Session-Only Reload Expiry, Wipe All Local Policy & Keys, and Corrupted-Storage Recovery
   // -------------------------------------------------------------------------
   await page.getByRole("button", { name: "Clear Session" }).click();
 
@@ -1193,15 +1396,63 @@ async function runSuiteForBrowser(
   );
   console.log(`  [${browserName}] Modal A11y/Dismissal, Single-Use, Session-Only Reload Expiry, & Wipe All PASSED`);
 
+  // 5f. Corrupted-localStorage Recovery UI on BOTH Verify Policy Manager and extract.html
+  await page.evaluate(() => {
+    localStorage.setItem("ge_policy_v1:0123456789abcdef0123456789abcdef", "{corrupted-json");
+    localStorage.setItem("ge_policy_v1:__hwm", "corrupted-hwm-record");
+  });
+  await page.reload({ waitUntil: "networkidle" });
+  await page.waitForSelector("#app:not([hidden])");
+  await page.locator('button.nav-btn[data-view="verify"]').click();
+  await page
+    .locator("#verify-policy-manager-card")
+    .getByText(/Corrupted Local Policy Storage Detected/i)
+    .first()
+    .waitFor({ timeout: 10_000 });
+  assert.equal(
+    await page.locator("#verify-wipe-all-policies-btn").isDisabled(),
+    false,
+    "Verify Wipe All button MUST be enabled when corrupted policy storage is detected",
+  );
+
+  await extractPage.reload({ waitUntil: "networkidle" });
+  await extractPage.waitForSelector("#app:not([hidden])");
+  await extractPage
+    .locator("#extract-policy-panel")
+    .getByText(/Corrupted Local Policy Storage Detected/i)
+    .first()
+    .waitFor({ timeout: 10_000 });
+  assert.equal(
+    await extractPage.locator("#extract-wipe-all-policies-btn").isDisabled(),
+    false,
+    "extract.html Wipe All button MUST be enabled when corrupted policy storage is detected",
+  );
+
+  // Recover cleanly via Wipe All Local Policy & Keys
+  await page.locator("#verify-wipe-all-policies-btn").click();
+  await page.locator("dialog.ge-dialog[open]").getByRole("button", { name: /Wipe All Local Policy & Keys/i }).click();
+  await page.locator("#verify-policy-manager-card").getByText(/All Local Policy & Keys Wiped/i).first().waitFor({ timeout: 10_000 });
+  assert.equal(await page.evaluate(() => localStorage.length), 0, "Recovery wipe must clear corrupted localStorage");
+  assert.equal(
+    await page.locator("#verify-policy-manager-card").getByText(/Corrupted Local Policy Storage Detected/i).count(),
+    0,
+    "Corruption warning must clear after recovery wipe",
+  );
+  console.log(`  [${browserName}] Corrupted-localStorage Recovery UI (Verify + extract.html -> Wipe All) PASSED`);
+
   // -------------------------------------------------------------------------
-  // 6. Tor Browser Safer Simulation (WebAssembly disabled in Window & Workers + Canvas blocked + Offline)
-  //    Full GENV v2 X25519 HPKE + 128x128 PNG Stego Embed + Extract + Open round-trip!
+  // 6. Tor Browser Safer Simulation (WebAssembly & OffscreenCanvas disabled in Window & Workers,
+  //    Canvas getImageData/toDataURL/toBlob blocked, Offline=true)
+  //    PNG (HPKE) + BMP (mobile-tor Argon2id + Deniable Dual-Compartment) + JPEG (mobile-tor) + extract.html!
   // -------------------------------------------------------------------------
   const torContext = await browser.newContext({ acceptDownloads: true, viewport: { width: 1280, height: 900 } });
   await attachCspTracker(torContext);
   await torContext.addInitScript(() => {
     try {
       Object.defineProperty(globalThis, "WebAssembly", { value: undefined, configurable: true });
+    } catch { /* ignore */ }
+    try {
+      Object.defineProperty(globalThis, "OffscreenCanvas", { value: undefined, configurable: true });
     } catch { /* ignore */ }
     const origGetContext = HTMLCanvasElement.prototype.getContext;
     HTMLCanvasElement.prototype.getContext = function (...args) {
@@ -1212,6 +1463,12 @@ async function runSuiteForBrowser(
         };
       }
       return ctx;
+    };
+    HTMLCanvasElement.prototype.toDataURL = () => {
+      throw new Error("Tor Browser Canvas toDataURL blocked");
+    };
+    HTMLCanvasElement.prototype.toBlob = () => {
+      throw new Error("Tor Browser Canvas toBlob blocked");
     };
   });
   const torErrors = [];
@@ -1234,8 +1491,11 @@ async function runSuiteForBrowser(
     if (pathname.endsWith("/") || pathname.endsWith(".html")) {
       const resp = await route.fetch();
       let html = await resp.text();
+      // Only strip SRI on shimmed worker modulepreloads; transitive chunks stay SRI-verified!
       html = html.replace(/<link\b[^>]*rel="modulepreload"[^>]*>/gi, (tag) =>
-        tag.replace(/\s+integrity="[^"]*"/gi, ""),
+        /(?:crypto-worker|stego-worker|decode-worker)-/.test(tag)
+          ? tag.replace(/\s+integrity="[^"]*"/gi, "")
+          : tag,
       );
       return route.fulfill({ response: resp, body: html });
     }
@@ -1252,7 +1512,22 @@ async function runSuiteForBrowser(
   await torPage.goto(serverInfo.baseUrl, { waitUntil: "networkidle" });
   await torPage.waitForSelector("#app:not([hidden])");
   assert.equal(await torPage.evaluate(() => typeof globalThis.WebAssembly), "undefined", "Tor simulation must disable WebAssembly");
+  assert.equal(await torPage.evaluate(() => typeof globalThis.OffscreenCanvas), "undefined", "Tor simulation must disable OffscreenCanvas");
 
+  // Preload standalone extract.html inside torContext before switching offline
+  const torExtractPage = await torContext.newPage();
+  torExtractPage.on("pageerror", (e) => torErrors.push(`tor-extract pageerror: ${e.message}`));
+  torExtractPage.on("console", (m) => {
+    if (m.type() !== "error") return;
+    const txt = m.text();
+    if (torOffline && /failed to load resource|offline|net::err_internet_disconnected/i.test(txt)) return;
+    torErrors.push(`tor-extract: ${txt}`);
+  });
+  await torExtractPage.goto(serverInfo.extractUrl, { waitUntil: "networkidle" });
+  await torExtractPage.waitForSelector("#app:not([hidden])");
+  await torExtractPage.waitForSelector("#extract-policy-panel");
+
+  // 6a. Tor Safer HPKE + 128x128 PNG Stego
   await torPage.locator('input[type="radio"][value="note"]').check();
   await torPage.locator("#create-note-text").fill("Tor Safer Pure-JS HPKE + PNG Stego Payload");
   await torPage.locator('input[type="radio"][value="png"]').check();
@@ -1285,13 +1560,57 @@ async function runSuiteForBrowser(
     `Downloaded stego PNG invalid magic (${stegoPngBytes.length} B)`,
   );
 
-  // NOW BLOCK ALL NETWORK COMPLETELY on torPage to verify offline PNG extract + HPKE decrypt!
+  // 6b. Tor Safer Password (mobile-tor Argon2id) + Deniable Dual-Compartment + BMP carrier
+  await torPage.getByRole("button", { name: "Clear Session" }).click();
+  await torPage.getByRole("button", { name: "Mode: Beginner" }).click();
+  const torConfPw = "tor-safer-conf-mobile-pw-2026";
+  const torDecoyPw = "tor-safer-decoy-mobile-pw-2026";
+  const torConfNote = `Tor Safer mobile-tor Argon2id confidential note (${browserName})`;
+  const torDecoyNote = `Tor Safer weekend hiking gear checklist (${browserName})`;
+
+  await torPage.locator("#create-input-note").check();
+  await torPage.locator("#create-note-text").fill(torConfNote);
+  await torPage.locator("#create-mode-stego").check();
+  await torPage.locator("#create-png-carrier").setInputFiles(gpsJpegPath);
+  await torPage.locator('[data-panel="create"]').getByText(/400 × 300/i).first().waitFor({ timeout: 15_000 });
+  await torPage.locator("#create-carrier-format").selectOption("bmp");
+  await torPage.locator("#create-resize-width").fill("240");
+  await torPage.locator("#create-resize-height").fill("180");
+  await torPage.locator("#create-prot-password").check();
+  await torPage.locator("#create-argon2-preset").selectOption("mobile-tor");
+  await torPage.locator("#create-pw").fill(torConfPw);
+  await torPage.locator("#create-pw-confirm").fill(torConfPw);
+  await torPage.locator("#create-decoy-enabled").check();
+  await torPage.locator("#create-decoy-note-input").fill(torDecoyNote);
+  await torPage.locator("#create-decoy-password").fill(torDecoyPw);
+  await torPage.locator("#create-decoy-password-confirm").fill(torDecoyPw);
+  await torPage.locator("#create-submit-btn").click();
+  await torPage.locator('[data-panel="create"]').getByText(/Verified Local Round-Trip/i).first().waitFor({ timeout: 60_000 });
+
+  const torBmpPath = join(fixtureDir, `${browserName}-tor-deniable.bmp`);
+  const torBmpBytes = await downloadProtectedCreateOutput(torPage, torBmpPath);
+  assert.equal(torBmpBytes.subarray(0, 2).toString("ascii"), "BM", "Tor Safer BMP carrier invalid magic");
+
+  // 6c. Tor Safer Password (mobile-tor Argon2id) + JPEG carrier (320x240)
+  await torPage.locator("#create-decoy-enabled").uncheck();
+  await torPage.locator("#create-carrier-format").selectOption("jpeg");
+  await torPage.locator("#create-resize-width").fill("320");
+  await torPage.locator("#create-resize-height").fill("240");
+  await torPage.locator("#create-submit-btn").click();
+  await torPage.locator('[data-panel="create"]').getByText(/Verified Local Round-Trip/i).first().waitFor({ timeout: 60_000 });
+
+  const torJpegPath = join(fixtureDir, `${browserName}-tor-mobile.jpg`);
+  const torJpegBytes = await downloadProtectedCreateOutput(torPage, torJpegPath);
+  assert.equal(torJpegBytes.subarray(0, 3).toString("hex"), "ffd8ff", "Tor Safer JPEG carrier invalid magic");
+
+  // 6d. NOW BLOCK ALL NETWORK COMPLETELY on torContext to verify offline PNG/BMP/JPEG extract + decrypt on BOTH index.html and extract.html!
   torOffline = true;
   if (browserName !== "webkit") {
     await torContext.setOffline(true);
   }
   const hitsBeforeOffline = serverInfo.getHitCount();
 
+  // Offline PNG HPKE decrypt on torPage (index.html)
   await torPage.locator('button.nav-btn[data-view="open"]').click();
   await torPage.locator("#open-file-dropzone").setInputFiles(stegoPngPath);
   await torPage.locator('[data-panel="open"]').getByText(/Recipient Key|X25519|Slot/i).first().waitFor({ timeout: 15_000 });
@@ -1300,12 +1619,48 @@ async function runSuiteForBrowser(
   await torPage.locator("#open-private-key").fill(secKeyText);
   await torPage.locator('[data-panel="open"]').getByRole("button", { name: /Authenticate & Decrypt Locally/i }).click();
   await torPage.locator('[data-panel="open"]').getByText(/Tor Safer Pure-JS HPKE \+ PNG Stego Payload/).first().waitFor({ timeout: 25_000 });
+
+  // Offline BMP deniable dual-compartment (decoy + confidential) AND JPEG (mobile-tor) on torExtractPage (extract.html)
+  await verifyExtractHtmlCarrier(torExtractPage, {
+    method: "file-picker",
+    filePath: torBmpPath,
+    filename: "tor-deniable.bmp",
+    mimeType: "image/bmp",
+    password: torDecoyPw,
+    expectedPlaintext: torDecoyNote,
+    assertZeroStorage: true,
+  });
+  const torDecoyPanelText = await torExtractPage.locator('[data-panel="open"]').textContent();
+  assert.equal(/decoy/i.test(torDecoyPanelText ?? ""), false, "Tor Safer extract.html must NEVER show 'Decoy'");
+
+  await torExtractPage.locator("#open-envelope-password").fill(torConfPw);
+  await torExtractPage.locator('[data-panel="open"]').getByRole("button", { name: /Authenticate & Decrypt Locally/i }).click();
+  await torExtractPage.locator('[data-panel="open"]').getByText(torConfNote).first().waitFor({ timeout: 30_000 });
+  assert.equal(
+    await torExtractPage.locator('[data-panel="open"] pre.code-block').first().textContent(),
+    torConfNote,
+    "Tor Safer extract.html must open BMP confidential compartment identically",
+  );
+
+  await verifyExtractHtmlCarrier(torExtractPage, {
+    method: "file-picker",
+    filePath: torJpegPath,
+    filename: "tor-mobile.jpg",
+    mimeType: "image/jpeg",
+    password: torConfPw,
+    expectedPlaintext: torConfNote,
+    assertZeroStorage: true,
+  });
+
   assert.equal(serverInfo.getHitCount(), hitsBeforeOffline, "Zero HTTP server hits permitted while browser is offline");
   assert.deepEqual(torExternal, [], `Tor Safer unexpected external requests: ${torExternal.join(", ")}`);
   await assertZeroCspViolations(torPage, `${browserName}:tor-safer`);
+  await assertZeroCspViolations(torExtractPage, `${browserName}:tor-safer-extract`);
   assert.equal(torErrors.length, 0, `Tor Safer E2E console/page errors: ${torErrors.join(" | ")}`);
   await torContext.close();
-  console.log(`  [${browserName}] Tor Safer (WASM=off in Window+Workers, Canvas=blocked, Offline=true) GENV v2 HPKE + 128x128 PNG Stego PASSED`);
+  console.log(
+    `  [${browserName}] Tor Safer (WASM+OffscreenCanvas+Canvas blocked, Offline=true) PNG(HPKE)+BMP(Deniable mobile-tor)+JPEG(mobile-tor) & extract.html PASSED`,
+  );
 
   // -------------------------------------------------------------------------
   // 7. Tor Browser Safest Simulation (javaScriptEnabled: false) on BOTH index.html & extract.html
@@ -1390,8 +1745,11 @@ async function runSuiteForBrowser(
     if (pathname.endsWith("/") || pathname.endsWith(".html")) {
       const resp = await route.fetch();
       let html = await resp.text();
+      // Only strip SRI on shimmed worker modulepreloads; transitive chunks stay SRI-verified!
       html = html.replace(/<link\b[^>]*rel="modulepreload"[^>]*>/gi, (tag) =>
-        tag.replace(/\s+integrity="[^"]*"/gi, ""),
+        /(?:crypto-worker|stego-worker|decode-worker)-/.test(tag)
+          ? tag.replace(/\s+integrity="[^"]*"/gi, "")
+          : tag,
       );
       return route.fulfill({ response: resp, body: html });
     }
@@ -1423,6 +1781,7 @@ async function runSuiteForBrowser(
   // Create GENV v2 AES-256-GCM + PNG carrier + device-bound policy over nested HTTP subpath
   const i2pPw = "i2p-eepsite-http-only-pw-2026";
   const i2pNote = `I2P HTTP-only nested subpath GENV v2 AES-256-GCM device-bound payload (${browserName})`;
+  const i2pXchachaNote = `I2P HTTP-only pure-JS XChaCha20-Poly1305 BMP carrier payload (${browserName})`;
 
   await i2pPage.locator("#create-input-note").check();
   await i2pPage.locator("#create-note-text").fill(i2pNote);
@@ -1451,7 +1810,20 @@ async function runSuiteForBrowser(
   const i2pJpegBytes = await downloadProtectedCreateOutput(i2pPage, i2pJpegPath);
   assert.equal(i2pJpegBytes.subarray(0, 3).toString("hex"), "ffd8ff", "I2P JPEG carrier invalid magic");
 
-  // Navigate to nested subpath /i2p-subpath/ghostenvelope/extract.html and extract BOTH carriers!
+  // Also create a BMP carrier using constant-time pure-JS XChaCha20-Poly1305 AEAD on the I2P non-secure context
+  await i2pPage.locator("#create-note-text").fill(i2pXchachaNote);
+  await i2pPage.locator('[data-panel="create"] details summary').filter({ hasText: /Advanced Encryption Options/i }).click();
+  await i2pPage.locator("#create-aead").selectOption("xchacha20-poly1305");
+  await i2pPage.locator("#create-carrier-format").selectOption("bmp");
+  await i2pPage.locator("#create-resize-width").fill("240");
+  await i2pPage.locator("#create-resize-height").fill("180");
+  await i2pPage.locator("#create-submit-btn").click();
+  await i2pPage.locator('[data-panel="create"]').getByText(/Verified Local Round-Trip/i).first().waitFor({ timeout: 60_000 });
+  const i2pBmpPath = join(fixtureDir, `${browserName}-i2p-xchacha.bmp`);
+  const i2pBmpBytes = await downloadProtectedCreateOutput(i2pPage, i2pBmpPath);
+  assert.equal(i2pBmpBytes.subarray(0, 2).toString("ascii"), "BM", "I2P BMP carrier invalid magic");
+
+  // Navigate to nested subpath /i2p-subpath/ghostenvelope/extract.html and extract PNG, JPEG, and BMP carriers!
   await i2pPage.goto(i2pServerInfo.extractUrl, { waitUntil: "networkidle" });
   await i2pPage.waitForSelector("#app:not([hidden])");
 
@@ -1466,8 +1838,35 @@ async function runSuiteForBrowser(
     assertZeroStorage: false,
   });
   await i2pPage.locator('[data-panel="open"]').getByText(/1 of 1 used/i).first().waitFor({ timeout: 10_000 });
-  // Exercise copy fallback while navigator.clipboard is undefined (must not throw!)
+
+  // Verify non-secure-context clipboard fallback captures exact plaintext & cleans up temporary offscreen textarea
+  await i2pPage.evaluate(() => {
+    window.__i2pCopyCalls = [];
+    const origExec = typeof document.execCommand === "function" ? document.execCommand.bind(document) : null;
+    document.execCommand = (cmd, ...rest) => {
+      const activeVal =
+        document.activeElement && "value" in document.activeElement
+          ? String(document.activeElement.value)
+          : null;
+      window.__i2pCopyCalls.push({ cmd, activeVal });
+      return origExec ? origExec(cmd, ...rest) : false;
+    };
+  });
   await i2pPage.locator('[data-panel="open"]').getByRole("button", { name: /Copy Text/i }).click();
+  await i2pPage
+    .locator('[data-panel="open"]')
+    .getByText(/Copied note text to clipboard|Clipboard copy was unavailable/i)
+    .first()
+    .waitFor({ timeout: 10_000 });
+  const i2pCopyAudit = await i2pPage.evaluate(() => ({
+    calls: window.__i2pCopyCalls || [],
+    strayOffscreenTextareas: document.querySelectorAll("textarea.sr-only").length,
+  }));
+  assert.equal(i2pCopyAudit.calls.length, 1, "I2P clipboard fallback must invoke document.execCommand('copy') once");
+  assert.equal(i2pCopyAudit.calls[0]?.cmd, "copy", "I2P clipboard fallback must invoke copy command");
+  assert.equal(i2pCopyAudit.calls[0]?.activeVal, i2pNote, "I2P clipboard fallback must select exact decrypted note text");
+  assert.equal(i2pCopyAudit.strayOffscreenTextareas, 0, "I2P clipboard fallback must remove temporary textarea after copy");
+
   await i2pPage.locator('[data-panel="open"]').getByRole("button", { name: /Authenticate & Decrypt Locally/i }).click();
   await i2pPage.locator('[data-panel="open"]').getByText(/ENVELOPE_EXPIRED/i).first().waitFor({ timeout: 25_000 });
 
@@ -1482,6 +1881,18 @@ async function runSuiteForBrowser(
     assertZeroStorage: false,
   });
 
+  // Extract BMP carrier sealed with XChaCha20-Poly1305 on I2P non-secure context
+  await verifyExtractHtmlCarrier(i2pPage, {
+    method: "file-picker",
+    filePath: i2pBmpPath,
+    filename: "i2p-xchacha.bmp",
+    mimeType: "image/bmp",
+    password: i2pPw,
+    expectedPlaintext: i2pXchachaNote,
+    assertZeroStorage: false,
+  });
+  await i2pPage.locator('[data-panel="open"]').getByText(/XChaCha20-Poly1305/i).first().waitFor({ timeout: 10_000 });
+
   // Wipe All from extract.html compact policy panel
   await i2pPage.locator("#extract-wipe-all-policies-btn").click();
   await i2pPage.locator("dialog.ge-dialog[open]").getByRole("button", { name: /Wipe All Local Policy & Keys/i }).click();
@@ -1493,7 +1904,7 @@ async function runSuiteForBrowser(
   assert.equal(i2pErrors.length, 0, `I2P console/page errors: ${i2pErrors.join(" | ")}`);
   await i2pContext.close();
   console.log(
-    `  [${browserName}] I2P HTTP-Only Non-Secure Context (Window+Workers shimmed) Create + Extract (PNG+JPEG+Device-Bound) PASSED`,
+    `  [${browserName}] I2P HTTP-Only Non-Secure Context (Window+Workers shimmed) Create + Extract (PNG+BMP[XChaCha20]+JPEG+Clipboard+Device-Bound) PASSED`,
   );
 
   // -------------------------------------------------------------------------
@@ -1593,28 +2004,67 @@ async function runSuiteForBrowser(
   assert.equal(audit.search, "", "URL query must remain empty");
   assert.equal(audit.title.includes(secretPw), false, "Title must never contain secrets");
   for (const line of consoleAll) {
-    for (const secret of [secretPw, legacyV1Pw, confPw, decoyPw, carrierPw, singleUsePw, racePw, revPw, sessPw, gpPw]) {
+    for (const secret of [
+      secretPw,
+      legacyV1Pw,
+      confPw,
+      decoyPw,
+      carrierPw,
+      gekeyPw,
+      placementKey,
+      keyedEnvPw,
+      archivePw,
+      singleUsePw,
+      racePw,
+      revPw,
+      sessPw,
+      gpPw,
+    ]) {
       assert.equal(line.includes(secret), false, "Console leaked a secret password!");
     }
   }
   assert.equal(consoleErrors.length, 0, `Console/page errors: ${consoleErrors.join(" | ")}`);
 
   // -------------------------------------------------------------------------
-  // 11. Mobile 375x812 Zero-Overflow & WCAG 2.2 AA Landmarks on index.html (6 views) + extract.html
+  // 11. Mobile 375x812 & 320x568 (WCAG 2.2 AA Reflow) Zero-Overflow + Populated-State Overflow
+  //     on index.html (6 views) + extract.html
   // -------------------------------------------------------------------------
-  await page.setViewportSize({ width: 375, height: 812 });
-  for (const viewId of ["create", "open", "verify", "ghostpay", "help", "about"]) {
-    await page.locator(`button.nav-btn[data-view="${viewId}"]`).click();
-    await assertMobileAndA11y(page, `index.html:${viewId}`);
+  blockAllNetwork = false;
+  for (const vp of [
+    { width: 375, height: 812, label: "375px" },
+    { width: 320, height: 568, label: "320px" },
+  ]) {
+    await page.setViewportSize({ width: vp.width, height: vp.height });
+    for (const viewId of ["create", "open", "verify", "ghostpay", "help", "about"]) {
+      await page.locator(`button.nav-btn[data-view="${viewId}"]`).click();
+      await assertMobileAndA11y(page, `index.html:${viewId}@${vp.label}`);
+    }
+    await extractPage.setViewportSize({ width: vp.width, height: vp.height });
+    await assertMobileAndA11y(extractPage, `extract.html@${vp.label}`);
   }
-  await extractPage.setViewportSize({ width: 375, height: 812 });
-  await assertMobileAndA11y(extractPage, "extract.html");
+
+  // Populated-state 320px overflow check: Create view with GPS carrier + Metadata Inspector, and Open/extract.html with decrypted output
+  await page.locator('button.nav-btn[data-view="create"]').click();
+  await page.locator("#create-mode-stego").check();
+  await page.locator("#create-png-carrier").setInputFiles(gpsJpegPath);
+  await page.locator('[data-panel="create"]').getByText(/EXIF:GPSInfo/i).first().waitFor({ timeout: 15_000 });
+  await assertMobileAndA11y(page, "index.html:create-populated@320px");
+
+  await verifyExtractHtmlCarrier(extractPage, {
+    method: "file-picker",
+    filePath: outPngPath,
+    filename: "populated-320.png",
+    mimeType: "image/png",
+    password: carrierPw,
+    expectedPlaintext: carrierNote,
+    assertZeroStorage: true,
+  });
+  await assertMobileAndA11y(extractPage, "extract.html:open-populated@320px");
   await extractPage.close();
 
   // -------------------------------------------------------------------------
   // 12. Top-Frame Clickjacking Guard (iframe refusal) on BOTH index.html AND extract.html
   // -------------------------------------------------------------------------
-  blockAllNetwork = false;
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.goto(`${serverInfo.origin}/iframe-test.html`, { waitUntil: "networkidle" });
   await page.frameLocator("#ge-frame").getByText("Embedded Frame Blocked").first().waitFor({ timeout: 10_000 });
@@ -1623,7 +2073,7 @@ async function runSuiteForBrowser(
   await page.frameLocator("#ge-extract-frame").getByText("Embedded Frame Blocked").first().waitFor({ timeout: 10_000 });
 
   console.log(
-    `  [${browserName}] Offline Help (26 topics), Zero-Storage/Leak Audit, Mobile 375px + WCAG (index.html + extract.html), & Iframe Guard (index.html + extract.html) PASSED`,
+    `  [${browserName}] Offline Help (26 topics), Zero-Storage/Leak Audit, Mobile 375px+320px Reflow (Empty+Populated), & Iframe Guard PASSED`,
   );
 
   await assertZeroCspViolations(page, `${browserName}:main`);
@@ -1631,8 +2081,8 @@ async function runSuiteForBrowser(
   return { browserName, engineVersion, userAgent };
 }
 
-async function verifyOfflineArchive(browser) {
-  console.log("\n=== Verifying Deterministic Offline Archives (.tar.gz + .zip + MANIFEST.sha256 + SRI) ===");
+async function verifyOfflineArchive(browser, sampleArtifact) {
+  console.log("\n=== Verifying Deterministic Offline Archives (.tar.gz + .zip + MANIFEST.sha256 + SRI + Extract/Decrypt) ===");
   execFileSync("sha256sum", ["-c", "SHA256SUMS.txt"], { cwd: DIST_OFFLINE, stdio: "inherit" });
   const extractDir = mkdtempSync(join(tmpdir(), "ge-offline-e2e-"));
   try {
@@ -1664,6 +2114,15 @@ async function verifyOfflineArchive(browser) {
       const srv = await startStaticServer(offlineRoot, "");
       const ctx = await browser.newContext();
       await attachCspTracker(ctx);
+      const externalReqs = [];
+      await ctx.route("**/*", (route) => {
+        const url = route.request().url();
+        if (url.startsWith("blob:") || url.startsWith("data:") || url.startsWith(srv.origin)) {
+          return route.continue();
+        }
+        externalReqs.push(url);
+        return route.abort();
+      });
       const page = await ctx.newPage();
       const errs = [];
       page.on("pageerror", (e) => errs.push(e.message));
@@ -1680,11 +2139,27 @@ async function verifyOfflineArchive(browser) {
       await page.waitForSelector("#extract-policy-panel");
       await assertProductionSriAndZeroCsp(page, `offline-${kind}:extract.html`);
 
-      assert.equal(errs.length, 0, `Offline archive (${kind}) boot error: ${errs.join(", ")}`);
+      // Functional offline Extract + Decrypt verification on the extracted archive!
+      assert.equal(sampleArtifact?.ready, true, "Sample carrier artifact required for offline archive functional test");
+      await verifyExtractHtmlCarrier(page, {
+        method: "file-picker",
+        filePath: sampleArtifact.pngPath,
+        filename: `offline-${kind}-carrier.png`,
+        mimeType: "image/png",
+        password: sampleArtifact.password,
+        expectedPlaintext: sampleArtifact.expectedPlaintext,
+        assertZeroStorage: true,
+      });
+
+      await assertZeroCspViolations(page, `offline-${kind}:extract-functional`);
+      assert.deepEqual(externalReqs, [], `Offline archive (${kind}) unexpected external requests: ${externalReqs.join(", ")}`);
+      assert.equal(errs.length, 0, `Offline archive (${kind}) boot/functional error: ${errs.join(", ")}`);
       await ctx.close();
       srv.server.close();
     }
-    console.log("  Offline archives (tar.gz + zip) SHA256SUMS + MANIFEST.sha256 + SRI + boot (index.html + extract.html) PASSED");
+    console.log(
+      "  Offline archives (tar.gz + zip) SHA256SUMS + MANIFEST.sha256 + SRI + boot + Extract/Decrypt functional test PASSED",
+    );
   } finally {
     rmSync(extractDir, { recursive: true, force: true });
   }
@@ -1730,7 +2205,7 @@ async function main() {
       );
       engineInventory.push(info);
     }
-    await verifyOfflineArchive(browsers[0].browser);
+    await verifyOfflineArchive(browsers[0].browser, interopArtifacts);
     console.log("\n=== Verified Browser Engine Inventory ===");
     for (const entry of engineInventory) {
       console.log(`  - ${entry.browserName}: v${entry.engineVersion} (${entry.userAgent})`);

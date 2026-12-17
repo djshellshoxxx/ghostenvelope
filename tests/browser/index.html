@@ -1,11 +1,12 @@
 <!doctype html>
 <html lang="en">
-  <head><meta charset="utf-8"><title>PNG worker qualification fixture</title></head>
+  <head>
+    <meta charset="utf-8">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; img-src 'self'; worker-src 'self'; connect-src 'none'; base-uri 'none'; object-src 'none'">
+    <title>PNG worker qualification fixture</title>
+  </head>
   <body>
     <p>Synthetic PNG worker qualification fixture.</p>
-    <script type="module">
-      import { validatePngDecodeInWorker } from "../../dist/png/decode-client.js";
-      window.validatePngDecodeInWorker = validatePngDecodeInWorker;
-    </script>
+    <script type="module" src="./harness.js"></script>
   </body>
 </html>
