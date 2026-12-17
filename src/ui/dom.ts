@@ -92,9 +92,9 @@ export function triggerLocalDownload(
   a.click();
   document.body.removeChild(a);
   if (tracker) {
-    tracker.trackDownloadUrl(url, 10_000);
+    tracker.trackDownloadUrl(url, 60_000);
   } else {
-    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
   }
 }
 
@@ -162,8 +162,11 @@ export async function copyTextWithFallback(text: string): Promise<boolean> {
     });
     area.value = text;
     document.body.appendChild(area);
-    area.focus();
+    area.focus({ preventScroll: true });
     area.select();
+    if (typeof area.setSelectionRange === "function") {
+      area.setSelectionRange(0, text.length);
+    }
     return typeof document.execCommand === "function" ? document.execCommand("copy") : false;
   } catch {
     return false;

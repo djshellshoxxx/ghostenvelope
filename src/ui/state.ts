@@ -4,12 +4,29 @@
  * cookies, Service Workers, or URL hash/query parameters.
  */
 
-import { wipeBytes } from "../shared/index.js";
+import type { QualifiedCarrierFormat } from "../carriers/index.js";
+import type { OpenedPolicySummary } from "../policy/index.js";
 import { createLocalPolicyManager, type LocalPolicyManager } from "../policy-store/index.js";
+import { wipeBytes, type AeadSuite, type PayloadKind } from "../shared/index.js";
 import { dismissAllConfirmDialogs } from "./components/index.js";
 
 export type ViewId = "create" | "open" | "verify" | "ghostpay" | "help" | "about";
 export type ThemeMode = "dark" | "light";
+
+export interface GhostPayHandoffPayload {
+  readonly payloadBytes: Uint8Array;
+  readonly kind: PayloadKind;
+  readonly filename: string;
+  readonly aead: AeadSuite;
+  readonly padded: boolean;
+  readonly envelopeVersion?: 1 | 2;
+  readonly policy?: OpenedPolicySummary;
+  readonly extractedFromCarrier?: {
+    readonly format: QualifiedCarrierFormat;
+    readonly bitsPerUnit: 1 | 2;
+    readonly placementMode: "standard" | "keyed";
+  };
+}
 
 export interface SessionState {
   activeView: ViewId;
@@ -17,18 +34,23 @@ export interface SessionState {
   advancedMode: boolean;
   sessionGeneration: number;
   pendingHelpAnchor: string | null;
+  pendingVerifyAnchor: string | null;
 }
 
 export class AppSession {
   public readonly policyManager: LocalPolicyManager;
 
+  // Dark theme is the intentional default for consistent contrast and zero-persistence / Tor parity.
   private state: SessionState = {
     activeView: "create",
     theme: "dark",
     advancedMode: false,
     sessionGeneration: 0,
     pendingHelpAnchor: null,
+    pendingVerifyAnchor: null,
   };
+
+  private pendingGhostPayHandoff: GhostPayHandoffPayload | null = null;
 
   private readonly objectUrls = new Set<string>();
   private readonly downloadTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -43,6 +65,10 @@ export class AppSession {
     if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
       const wipeVolatile = (): void => {
         this.policyManager.clearVolatileSession();
+        if (this.pendingGhostPayHandoff) {
+          wipeBytes(this.pendingGhostPayHandoff.payloadBytes);
+          this.pendingGhostPayHandoff = null;
+        }
         for (const buf of this.secretBuffers) {
           wipeBytes(buf);
         }
@@ -127,6 +153,51 @@ export class AppSession {
     return anchor;
   }
 
+  /** Navigate directly to Verify -> Local Policy Manager without mutating location.hash. */
+  public navigateToPolicyManager(): void {
+    this.state = {
+      ...this.state,
+      activeView: "verify",
+      pendingVerifyAnchor: "verify-policy-manager-card",
+    };
+    this.emit();
+  }
+
+  public consumeVerifyAnchor(): string | null {
+    const anchor = this.state.pendingVerifyAnchor;
+    if (anchor !== null) {
+      this.state = { ...this.state, pendingVerifyAnchor: null };
+    }
+    return anchor;
+  }
+
+  /**
+   * Ephemerally hand off an already-decrypted GhostPay payload from Open -> GhostPay -> Open
+   * in volatile RAM so single-use envelopes never require a second extraction.
+   * Wiped automatically on consume, Clear Session, or pagehide/beforeunload.
+   */
+  public handoffToGhostPay(handoff: GhostPayHandoffPayload): void {
+    if (this.pendingGhostPayHandoff) {
+      this.releaseSecretBuffer(this.pendingGhostPayHandoff.payloadBytes);
+      this.pendingGhostPayHandoff = null;
+    }
+    const copy = new Uint8Array(handoff.payloadBytes.byteLength);
+    copy.set(handoff.payloadBytes);
+    this.trackSecretBuffer(copy);
+    this.pendingGhostPayHandoff = {
+      ...handoff,
+      payloadBytes: copy,
+    };
+    this.state = { ...this.state, activeView: "ghostpay" };
+    this.emit();
+  }
+
+  public consumeGhostPayHandoff(): GhostPayHandoffPayload | null {
+    const item = this.pendingGhostPayHandoff;
+    this.pendingGhostPayHandoff = null;
+    return item;
+  }
+
   public toggleTheme(): void {
     const next: ThemeMode = this.state.theme === "dark" ? "light" : "dark";
     this.state = { ...this.state, theme: next };
@@ -151,7 +222,7 @@ export class AppSession {
   }
 
   /** Track a short-lived local download Blob URL so Clear Session revokes it immediately. */
-  public trackDownloadUrl(url: string, delayMs = 10_000): void {
+  public trackDownloadUrl(url: string, delayMs = 60_000): void {
     this.objectUrls.add(url);
     const timer = setTimeout(() => {
       this.downloadTimers.delete(url);
@@ -192,6 +263,11 @@ export class AppSession {
   public clearSession(): void {
     dismissAllConfirmDialogs();
 
+    if (this.pendingGhostPayHandoff) {
+      this.releaseSecretBuffer(this.pendingGhostPayHandoff.payloadBytes);
+      this.pendingGhostPayHandoff = null;
+    }
+
     for (const timer of this.downloadTimers.values()) {
       clearTimeout(timer);
     }
@@ -219,6 +295,7 @@ export class AppSession {
       ...this.state,
       sessionGeneration: this.state.sessionGeneration + 1,
       pendingHelpAnchor: null,
+      pendingVerifyAnchor: null,
     };
     this.emit();
   }

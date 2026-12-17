@@ -170,6 +170,7 @@ type VerifiedOutput =
       readonly defaultFilename: string;
       readonly decoyIncluded: boolean;
       readonly policySummary: RegisteredPolicySummary | null;
+      downloaded: boolean;
     }
   | {
       readonly kind: "carrier";
@@ -183,7 +184,44 @@ type VerifiedOutput =
       readonly decoyIncluded: boolean;
       readonly profileWarning?: string;
       readonly policySummary: RegisteredPolicySummary | null;
+      downloaded: boolean;
     };
+
+interface Utf8StringMetrics {
+  readonly valid: boolean;
+  readonly byteLength: number;
+  readonly codePoints: number;
+}
+
+function measureUtf8String(text: string): Utf8StringMetrics {
+  let valid = true;
+  let byteLength = 0;
+  let codePoints = 0;
+  for (let i = 0; i < text.length; i++) {
+    const cu = text.charCodeAt(i);
+    codePoints++;
+    if (cu < 0x80) {
+      byteLength += 1;
+    } else if (cu < 0x800) {
+      byteLength += 2;
+    } else if (cu >= 0xd800 && cu <= 0xdbff) {
+      if (i + 1 < text.length) {
+        const low = text.charCodeAt(i + 1);
+        if (low >= 0xdc00 && low <= 0xdfff) {
+          byteLength += 4;
+          i++;
+          continue;
+        }
+      }
+      valid = false;
+    } else if (cu >= 0xdc00 && cu <= 0xdfff) {
+      valid = false;
+    } else {
+      byteLength += 3;
+    }
+  }
+  return { valid, byteLength: valid ? byteLength : 0, codePoints };
+}
 
 const GEAR_HEADER_BYTES = 7;
 const LARGE_PADDING_STEP = 65_536;
@@ -283,8 +321,8 @@ function computeV2BucketSize(unpaddedBytes: number): number {
 }
 
 function utf8Length(text: string): number {
-  const bytes = encodeUtf8Strict(text);
-  return bytes ? bytes.byteLength : text.length * 3;
+  const m = measureUtf8String(text);
+  return m.valid ? m.byteLength : text.length * 3;
 }
 
 function canonicalArchiveKey(filename: string): string {
@@ -352,7 +390,7 @@ function buildKvRow(label: string, value: string | Node, monoValue = false): HTM
   return el(
     "tr",
     undefined,
-    el("th", undefined, label),
+    el("th", { scope: "row" }, label),
     el("td", monoValue ? { class: "mono" } : undefined, value),
   );
 }
@@ -394,6 +432,9 @@ function createExpirationPolicyControl(options: {
   let preset: DurationPresetOrCustom = "1h";
   let customUnit: CustomDurationUnit = "hours";
   let deviceChoice: DeviceBindingChoice = "portable";
+  let companionMaxEnabled = false;
+  let companionTimeEnabled = false;
+  let companionTimeMode: "duration" | "utc-timestamp" = "duration";
 
   const modeSelect = el(
     "select",
@@ -482,6 +523,71 @@ function createExpirationPolicyControl(options: {
     maxCountInput,
   );
 
+  // Composable companion controls (combine time expiry + extraction limit per EXPIRATION_POLICY.md §3.1)
+  const companionMaxCheckbox = el("input", {
+    id: `${p}-companion-max-enabled`,
+    type: "checkbox",
+  });
+  const companionMaxInput = el("input", {
+    id: `${p}-companion-max-count`,
+    type: "number",
+    class: "input",
+    min: "1",
+    max: String(MAX_EXTRACTION_LIMIT),
+    step: "1",
+    value: "1",
+    autocomplete: "off",
+  });
+  const companionMaxFieldWrap = el(
+    "div",
+    { class: "field", hidden: true },
+    el(
+      "label",
+      { for: `${p}-companion-max-count` },
+      `Companion Max Local Extractions (1–${MAX_EXTRACTION_LIMIT.toLocaleString()})`,
+    ),
+    companionMaxInput,
+  );
+  const companionMaxSection = el(
+    "div",
+    { class: "stack", hidden: true },
+    el(
+      "label",
+      { class: "checkbox-row", for: `${p}-companion-max-enabled` },
+      companionMaxCheckbox,
+      "Also limit local extraction count (combine time + extraction limit)",
+    ),
+    companionMaxFieldWrap,
+  );
+
+  const companionTimeCheckbox = el("input", {
+    id: `${p}-companion-time-enabled`,
+    type: "checkbox",
+  });
+  const companionTimeModeSelect = el(
+    "select",
+    { id: `${p}-companion-time-mode`, class: "select" },
+    el("option", { value: "duration", selected: true }, "Expire after duration"),
+    el("option", { value: "utc-timestamp" }, "Expire at UTC timestamp"),
+  );
+  const companionTimeModeWrap = el(
+    "div",
+    { class: "field", hidden: true },
+    el("label", { for: `${p}-companion-time-mode` }, "Companion Time Expiration Mode"),
+    companionTimeModeSelect,
+  );
+  const companionTimeSection = el(
+    "div",
+    { class: "stack", hidden: true },
+    el(
+      "label",
+      { class: "checkbox-row", for: `${p}-companion-time-enabled` },
+      companionTimeCheckbox,
+      "Also expire by time (combine extraction limit + time expiry)",
+    ),
+    companionTimeModeWrap,
+  );
+
   const deviceBoundSelect = el(
     "select",
     { id: `${p}-device-bound`, class: "select" },
@@ -506,6 +612,72 @@ function createExpirationPolicyControl(options: {
     return ms;
   };
 
+  const parseMaxCountValue = (rawVal: string): Result<number> => {
+    const raw = rawVal.trim();
+    if (!/^\d+$/.test(raw)) {
+      return {
+        ok: false,
+        error: {
+          code: "MALFORMED_ENVELOPE",
+          reason: "INVALID_MAX_EXTRACTIONS",
+          message: `Max extractions must be an integer between 1 and ${MAX_EXTRACTION_LIMIT.toLocaleString()}.`,
+        },
+      };
+    }
+    const n = Number(raw);
+    if (!Number.isSafeInteger(n) || n < 1 || n > MAX_EXTRACTION_LIMIT) {
+      return {
+        ok: false,
+        error: {
+          code: "MALFORMED_ENVELOPE",
+          reason: "INVALID_MAX_EXTRACTIONS",
+          message: `Max extractions must be an integer between 1 and ${MAX_EXTRACTION_LIMIT.toLocaleString()}.`,
+        },
+      };
+    }
+    return { ok: true, value: n };
+  };
+
+  const resolveTimeFields = (
+    timeMode: "duration" | "utc-timestamp",
+    nowMs: number,
+  ): Result<{
+    readonly expiresAtMs?: number;
+    readonly durationPreset?: ExpirationDurationPreset;
+    readonly customDurationMs?: number;
+  }> => {
+    if (timeMode === "duration") {
+      if (preset === "custom") {
+        const ms = computeCustomDurationMs();
+        if (ms === null) {
+          return {
+            ok: false,
+            error: {
+              code: "MALFORMED_ENVELOPE",
+              reason: "INVALID_CUSTOM_DURATION",
+              message: "Custom duration must be between 1 minute and 3,650 days.",
+            },
+          };
+        }
+        return { ok: true, value: { customDurationMs: ms } };
+      }
+      return { ok: true, value: { durationPreset: preset } };
+    }
+    const parsed = parseUtcTimestampMs(utcInput.value.trim());
+    if (!parsed.ok) return parsed;
+    if (parsed.value <= nowMs) {
+      return {
+        ok: false,
+        error: {
+          code: "MALFORMED_ENVELOPE",
+          reason: "EXPIRY_TIMESTAMP_IN_PAST",
+          message: "UTC expiration timestamp must be strictly in the future.",
+        },
+      };
+    }
+    return { ok: true, value: { expiresAtMs: parsed.value } };
+  };
+
   const buildConfig = (nowMs: number = Date.now()): Result<ExpirationPolicyConfig | undefined> => {
     const effectiveDeviceBound = mode === "session-only" || deviceChoice === "device-bound";
 
@@ -519,65 +691,52 @@ function createExpirationPolicyControl(options: {
     let maxExtractions: number | undefined;
     let expireOnSessionEnd: boolean | undefined;
 
-    if (mode === "duration") {
-      if (preset === "custom") {
-        const ms = computeCustomDurationMs();
-        if (ms === null) {
-          return {
-            ok: false,
-            error: {
-              code: "MALFORMED_ENVELOPE",
-              reason: "INVALID_CUSTOM_DURATION",
-              message: "Custom duration must be between 1 minute and 3,650 days.",
-            },
-          };
-        }
-        customDurationMs = ms;
-      } else {
-        durationPreset = preset;
+    if (mode === "duration" || mode === "utc-timestamp") {
+      const timeRes = resolveTimeFields(mode, nowMs);
+      if (!timeRes.ok) return timeRes;
+      expiresAtMs = timeRes.value.expiresAtMs;
+      durationPreset = timeRes.value.durationPreset;
+      customDurationMs = timeRes.value.customDurationMs;
+
+      if (companionMaxEnabled) {
+        const countRes = parseMaxCountValue(companionMaxInput.value);
+        if (!countRes.ok) return countRes;
+        maxExtractions = countRes.value;
       }
-    } else if (mode === "utc-timestamp") {
-      const parsed = parseUtcTimestampMs(utcInput.value.trim());
-      if (!parsed.ok) return parsed;
-      if (parsed.value <= nowMs) {
-        return {
-          ok: false,
-          error: {
-            code: "MALFORMED_ENVELOPE",
-            reason: "EXPIRY_TIMESTAMP_IN_PAST",
-            message: "UTC expiration timestamp must be strictly in the future.",
-          },
-        };
-      }
-      expiresAtMs = parsed.value;
     } else if (mode === "single-use") {
       maxExtractions = 1;
+      if (companionTimeEnabled) {
+        const timeRes = resolveTimeFields(companionTimeMode, nowMs);
+        if (!timeRes.ok) return timeRes;
+        expiresAtMs = timeRes.value.expiresAtMs;
+        durationPreset = timeRes.value.durationPreset;
+        customDurationMs = timeRes.value.customDurationMs;
+      }
     } else if (mode === "max-extractions") {
-      const raw = maxCountInput.value.trim();
-      if (!/^\d+$/.test(raw)) {
-        return {
-          ok: false,
-          error: {
-            code: "MALFORMED_ENVELOPE",
-            reason: "INVALID_MAX_EXTRACTIONS",
-            message: `Max extractions must be an integer between 1 and ${MAX_EXTRACTION_LIMIT.toLocaleString()}.`,
-          },
-        };
+      const countRes = parseMaxCountValue(maxCountInput.value);
+      if (!countRes.ok) return countRes;
+      maxExtractions = countRes.value;
+      if (companionTimeEnabled) {
+        const timeRes = resolveTimeFields(companionTimeMode, nowMs);
+        if (!timeRes.ok) return timeRes;
+        expiresAtMs = timeRes.value.expiresAtMs;
+        durationPreset = timeRes.value.durationPreset;
+        customDurationMs = timeRes.value.customDurationMs;
       }
-      const n = Number(raw);
-      if (!Number.isSafeInteger(n) || n < 1 || n > MAX_EXTRACTION_LIMIT) {
-        return {
-          ok: false,
-          error: {
-            code: "MALFORMED_ENVELOPE",
-            reason: "INVALID_MAX_EXTRACTIONS",
-            message: `Max extractions must be an integer between 1 and ${MAX_EXTRACTION_LIMIT.toLocaleString()}.`,
-          },
-        };
-      }
-      maxExtractions = n;
     } else if (mode === "session-only") {
       expireOnSessionEnd = true;
+      if (companionTimeEnabled) {
+        const timeRes = resolveTimeFields(companionTimeMode, nowMs);
+        if (!timeRes.ok) return timeRes;
+        expiresAtMs = timeRes.value.expiresAtMs;
+        durationPreset = timeRes.value.durationPreset;
+        customDurationMs = timeRes.value.customDurationMs;
+      }
+      if (companionMaxEnabled) {
+        const countRes = parseMaxCountValue(companionMaxInput.value);
+        if (!countRes.ok) return countRes;
+        maxExtractions = countRes.value;
+      }
     }
 
     const cfg: ExpirationPolicyConfig = {
@@ -595,10 +754,36 @@ function createExpirationPolicyControl(options: {
   };
 
   const syncPolicyUi = (): void => {
-    durationWrap.hidden = mode !== "duration";
-    customDurationWrap.hidden = mode !== "duration" || preset !== "custom";
-    utcWrap.hidden = mode !== "utc-timestamp";
+    const canComposeMax =
+      mode === "duration" || mode === "utc-timestamp" || mode === "session-only";
+    const canComposeTime =
+      mode === "single-use" || mode === "max-extractions" || mode === "session-only";
+
+    if (!canComposeMax && companionMaxEnabled) {
+      companionMaxEnabled = false;
+      companionMaxCheckbox.checked = false;
+    }
+    if (!canComposeTime && companionTimeEnabled) {
+      companionTimeEnabled = false;
+      companionTimeCheckbox.checked = false;
+    }
+
+    const activeTimeMode: "duration" | "utc-timestamp" | null =
+      mode === "duration" || mode === "utc-timestamp"
+        ? mode
+        : canComposeTime && companionTimeEnabled
+          ? companionTimeMode
+          : null;
+
+    durationWrap.hidden = activeTimeMode !== "duration";
+    customDurationWrap.hidden = activeTimeMode !== "duration" || preset !== "custom";
+    utcWrap.hidden = activeTimeMode !== "utc-timestamp";
     maxCountWrap.hidden = mode !== "max-extractions";
+
+    companionMaxSection.hidden = !canComposeMax;
+    companionMaxFieldWrap.hidden = !canComposeMax || !companionMaxEnabled;
+    companionTimeSection.hidden = !canComposeTime;
+    companionTimeModeWrap.hidden = !canComposeTime || !companionTimeEnabled;
 
     if (mode === "session-only") {
       deviceBoundSelect.value = "device-bound";
@@ -617,6 +802,7 @@ function createExpirationPolicyControl(options: {
           "info",
           "Session-Only Mode (Single-Tab Volatile RAM)",
           "Retains the random 32-byte Device Wrapping Key strictly in volatile RAM for this tab only (zero browser storage writes). Reloading, closing this tab, or clicking Clear Session destroys decodability. Cannot be opened in another tab.",
+          { live: false },
         ),
       );
     } else if (deviceChoice === "device-bound") {
@@ -625,6 +811,7 @@ function createExpirationPolicyControl(options: {
           "warn",
           "Device-Bound Key Class (Opt-In Local DWK)",
           "Retains a random 32-byte Device Wrapping Key (DWK) in this browser profile's local storage (zero plaintext). Deleting the DWK or clearing browser storage destroys local decodability — subject to OS/profile backups. Cannot be opened on other devices.",
+          { live: false },
         ),
       );
     } else if (mode === "never") {
@@ -633,14 +820,16 @@ function createExpirationPolicyControl(options: {
           "info",
           "Zero-Storage Portable Default",
           "No expiration or local storage writes occur in this mode. Anyone with the envelope and valid credentials can open it offline.",
+          { live: false },
         ),
       );
-    } else if (mode === "single-use" || mode === "max-extractions") {
+    } else if (mode === "single-use" || mode === "max-extractions" || companionMaxEnabled) {
       policyNoticeWrap.appendChild(
         createNotice(
           "warn",
           "Best-Effort Local Extraction Ledger (Password-Portable)",
           "Offline extraction counts are tracked locally by opaque Policy ID in this browser profile. Clearing browser storage or opening the file on another device resets local counters. Choose Device-bound above for local DWK deletion on exhaustion.",
+          { live: false },
         ),
       );
     } else {
@@ -649,6 +838,7 @@ function createExpirationPolicyControl(options: {
           "warn",
           "Best-Effort Offline Time Expiration (Password-Portable)",
           "Expiration timestamps are authenticated inside the encrypted innerHeader (zero storage writes on creation). Without a server, someone controlling another device's system clock can bypass wall-clock checks. Choose Device-bound above to auto-delete a local DWK on expiry.",
+          { live: false },
         ),
       );
     }
@@ -661,6 +851,12 @@ function createExpirationPolicyControl(options: {
 
   modeSelect.addEventListener("change", () => {
     mode = modeSelect.value as ExpirationMode;
+    if (mode === "never") {
+      companionMaxEnabled = false;
+      companionTimeEnabled = false;
+      companionMaxCheckbox.checked = false;
+      companionTimeCheckbox.checked = false;
+    }
     if (mode === "utc-timestamp" && utcInput.value.trim().length === 0) {
       utcInput.value = formatUtcInput(Date.now() + 24 * 60 * 60 * 1000);
     }
@@ -695,6 +891,40 @@ function createExpirationPolicyControl(options: {
     options.onChange();
   });
 
+  companionMaxCheckbox.addEventListener("change", () => {
+    companionMaxEnabled = companionMaxCheckbox.checked;
+    syncPolicyUi();
+    options.onChange();
+  });
+
+  companionMaxInput.addEventListener("input", () => {
+    syncPolicyUi();
+    options.onChange();
+  });
+
+  companionTimeCheckbox.addEventListener("change", () => {
+    companionTimeEnabled = companionTimeCheckbox.checked;
+    if (
+      companionTimeEnabled &&
+      companionTimeMode === "utc-timestamp" &&
+      utcInput.value.trim().length === 0
+    ) {
+      utcInput.value = formatUtcInput(Date.now() + 24 * 60 * 60 * 1000);
+    }
+    syncPolicyUi();
+    options.onChange();
+  });
+
+  companionTimeModeSelect.addEventListener("change", () => {
+    companionTimeMode =
+      companionTimeModeSelect.value === "utc-timestamp" ? "utc-timestamp" : "duration";
+    if (companionTimeMode === "utc-timestamp" && utcInput.value.trim().length === 0) {
+      utcInput.value = formatUtcInput(Date.now() + 24 * 60 * 60 * 1000);
+    }
+    syncPolicyUi();
+    options.onChange();
+  });
+
   deviceBoundSelect.addEventListener("change", () => {
     deviceChoice = deviceBoundSelect.value === "device-bound" ? "device-bound" : "portable";
     syncPolicyUi();
@@ -713,9 +943,11 @@ function createExpirationPolicyControl(options: {
       el("div", { class: "field" }, el("label", { for: `${p}-expiration-mode` }, "Expiration Policy"), modeSelect),
       el("div", { class: "field" }, el("label", { for: `${p}-device-bound` }, "Key Binding / Storage Class"), deviceBoundSelect),
     ),
+    maxCountWrap,
+    companionTimeSection,
     durationWrap,
     utcWrap,
-    maxCountWrap,
+    companionMaxSection,
     policyErrorWrap,
     policyNoticeWrap,
   );
@@ -730,12 +962,19 @@ function createExpirationPolicyControl(options: {
       preset = "1h";
       customUnit = "hours";
       deviceChoice = "portable";
+      companionMaxEnabled = false;
+      companionTimeEnabled = false;
+      companionTimeMode = "duration";
       modeSelect.value = "never";
       presetSelect.value = "1h";
       customValInput.value = "2";
       customUnitSelect.value = "hours";
       utcInput.value = "";
       maxCountInput.value = "3";
+      companionMaxCheckbox.checked = false;
+      companionMaxInput.value = "1";
+      companionTimeCheckbox.checked = false;
+      companionTimeModeSelect.value = "duration";
       deviceBoundSelect.value = "portable";
       deviceBoundSelect.disabled = false;
       syncPolicyUi();
@@ -772,11 +1011,13 @@ export function renderCreateView(session: AppSession): HTMLElement {
   let singleFile: LoadedFile | null = null;
   let archiveFiles: LoadedFile[] = [];
   let noteText = "";
+  let noteMetrics: Utf8StringMetrics = measureUtf8String("");
 
   // Deniable Decoy & V2 Bucket state (GENV v2)
   let decoyEnabled = false;
   let decoyPayloadMode: DecoyPayloadMode = "note";
   let decoyNoteText = "";
+  let decoyNoteMetrics: Utf8StringMetrics = measureUtf8String("");
   let decoyFile: LoadedFile | null = null;
   let minSlotCapacityBytes: number | undefined = undefined;
 
@@ -805,6 +1046,8 @@ export function renderCreateView(session: AppSession): HTMLElement {
   let metadataMode: MetadataHandlingMode = "strip-all";
   let userMetadataFields: UserMetadataEntry[] = [];
   let confirmedSensitiveKeys = new Set<string>();
+  let lastMetadataPlanError: GhostEnvelopeError | null = null;
+  let lastAeadCompatShown = false;
 
   // Recipients & local keypair utility state
   let addedRecipients: ParsedPublicKey[] = [];
@@ -816,14 +1059,11 @@ export function renderCreateView(session: AppSession): HTMLElement {
 
   // Verified output state
   let verifiedOutput: VerifiedOutput | null = null;
-  let originalPreviewUrl: string | null = null;
   let outputPreviewUrl: string | null = null;
   let qrOutputVisible = false;
 
   // --- Cleanup helpers ---
   const revokeOutputPreviews = (): void => {
-    session.revokeTrackedObjectUrl(originalPreviewUrl);
-    originalPreviewUrl = null;
     session.revokeTrackedObjectUrl(outputPreviewUrl);
     outputPreviewUrl = null;
   };
@@ -835,6 +1075,11 @@ export function renderCreateView(session: AppSession): HTMLElement {
 
   const clearVerifiedOutput = (): void => {
     if (verifiedOutput) {
+      if (!verifiedOutput.downloaded && verifiedOutput.policySummary) {
+        for (const id of verifiedOutput.policySummary.policyIds) {
+          session.policyManager.removeUnpublishedPolicy(id);
+        }
+      }
       session.releaseSecretBuffer(verifiedOutput.bytes);
       verifiedOutput = null;
     }
@@ -874,6 +1119,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
       carrierInspectAbort.abort();
       carrierInspectAbort = null;
     }
+    carrierInspectProgress.reset();
     carrierInspecting = false;
     revokeCarrierPreview();
     if (carrierBytes) {
@@ -987,7 +1233,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
       };
     }
 
-    // Encrypted Note mode
+    // Encrypted Note mode (uses cached zero-allocation UTF-8 metrics)
     const noteInner = baseInner + utf8Length("note.txt") + utf8Length("text/plain");
     if (noteText.length === 0) {
       return {
@@ -999,8 +1245,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
         payloadWarning: null,
       };
     }
-    const encoded = encodeUtf8Strict(noteText);
-    if (encoded === null) {
+    if (!noteMetrics.valid) {
       return {
         hasPayload: true,
         rawPayloadBytes: 0,
@@ -1010,8 +1255,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
         payloadWarning: null,
       };
     }
-    const rawLen = encoded.byteLength;
-    wipeBytes(encoded);
+    const rawLen = noteMetrics.byteLength;
     const maxNoteBytes = PER_KIND_MAX_PAYLOAD_BYTES.note;
     const errMsg =
       rawLen > maxNoteBytes
@@ -1058,8 +1302,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
     if (decoyNoteText.length === 0) {
       return { hasPayload: false, rawPayloadBytes: 0, unpaddedInnerBytes: noteInner, payloadError: null };
     }
-    const encoded = encodeUtf8Strict(decoyNoteText);
-    if (encoded === null) {
+    if (!decoyNoteMetrics.valid) {
       return {
         hasPayload: true,
         rawPayloadBytes: 0,
@@ -1067,8 +1310,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
         payloadError: "Decoy note contains invalid Unicode surrogate code units.",
       };
     }
-    const rawLen = encoded.byteLength;
-    wipeBytes(encoded);
+    const rawLen = decoyNoteMetrics.byteLength;
     const errMsg =
       rawLen > PER_KIND_MAX_PAYLOAD_BYTES.note
         ? `Decoy note (${formatBytes(rawLen)}) exceeds the ${formatBytes(PER_KIND_MAX_PAYLOAD_BYTES.note)} hard limit.`
@@ -1263,6 +1505,8 @@ export function renderCreateView(session: AppSession): HTMLElement {
     if (!txRes.ok) return { exact: false, bytes: null, label: "Invalid transform" };
     const { outWidth, outHeight, hasCropOrResize } = txRes.value;
     const sameFormat = carrierOutputFormat === carrierInspection.format;
+    const directPathEligible = (carrierInspection as { readonly directPathEligible?: boolean })
+      .directPathEligible;
     const unchanged =
       sameFormat &&
       !hasCropOrResize &&
@@ -1271,6 +1515,13 @@ export function renderCreateView(session: AppSession): HTMLElement {
 
     if (unchanged) {
       if (carrierOutputFormat === "jpeg") {
+        if (directPathEligible === false) {
+          return {
+            exact: false,
+            bytes: null,
+            label: "1-bit Y-AC DCT (transcode required — computed before embed)",
+          };
+        }
         return {
           exact: true,
           bytes: carrierInspection.capacityBytes.primary,
@@ -1516,6 +1767,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
     "info",
     "Private Metadata Handling",
     "Original filenames and MIME types are stored exclusively inside the encrypted innerHeader and are never exposed in plaintext in the .genv outer header or image carrier.",
+    { live: false },
   );
 
   const payloadCard = el(
@@ -1614,6 +1866,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
     "aria-live": "polite",
   });
 
+  const carrierInspectProgress = createProgressController();
   const carrierStatusWrap = el("div", { class: "stack" });
 
   // Live capacity meter
@@ -2027,25 +2280,31 @@ export function renderCreateView(session: AppSession): HTMLElement {
     placementKeyWrap,
   );
 
-  const recompressionNotice = createNotice("warn", "Recompression & Messaging-App Warning", [
-    el(
-      "p",
-      undefined,
-      "Steganography hides ciphertext from casual inspection only — it does not guarantee undetectability against statistical or forensic steganalysis. Sharing the output image through social media, photo-compressing chat apps, resizing, format re-saving, or screenshots will permanently destroy the embedded envelope.",
-    ),
-    el(
-      "div",
-      { class: "row" },
-      helpButton("help-recompression", "Why image recompression destroys embedded data", onHelp),
-      el("span", { class: "small" }, "Learn why image recompression destroys embedded data"),
-    ),
-  ]);
+  const recompressionNotice = createNotice(
+    "warn",
+    "Recompression & Messaging-App Warning",
+    [
+      el(
+        "p",
+        undefined,
+        "Steganography hides ciphertext from casual inspection only — it does not guarantee undetectability against statistical or forensic steganalysis. Sharing the output image through social media, photo-compressing chat apps, resizing, format re-saving, or screenshots will permanently destroy the embedded envelope.",
+      ),
+      el(
+        "div",
+        { class: "row" },
+        helpButton("help-recompression", "Why image recompression destroys embedded data", onHelp),
+        el("span", { class: "small" }, "Learn why image recompression destroys embedded data"),
+      ),
+    ],
+    { live: false },
+  );
 
   const pngModePanel = el(
     "div",
     { class: "stack", hidden: true },
     carrierDropzone.element,
     el("div", { class: "row" }, pasteCarrierBtn, pasteCarrierStatus),
+    carrierInspectProgress.element,
     carrierStatusWrap,
     capacityBox,
     imageCustomizationBox,
@@ -2087,6 +2346,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
     "info",
     "GENV v1 Legacy Portable Mode",
     "Single-compartment portable container (no decoy compartment or expiration policy). Offers maximum single-volume carrier capacity and up to 64 MiB payloads.",
+    { live: false },
   );
   protocolLegacyNotice.hidden = true;
 
@@ -2182,7 +2442,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
 
   const argon2PresetWrap = el(
     "div",
-    { class: "field", hidden: !session.getState().advancedMode },
+    { class: "field" },
     el(
       "div",
       { class: "row" },
@@ -2219,7 +2479,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
   });
   const recipientListWrap = el("div", { class: "stack" });
 
-  // Collapsible Local Keypair Utility
+  // Collapsible Local Keypair Utility (accessible from both Password and Recipient modes)
   const generateKeypairBtn = el("button", { type: "button", class: "btn" }, "Generate New X25519 Keypair");
   const keypairOutputWrap = el("div", { class: "stack", hidden: true });
   const keypairCopyStatus = el("div", {
@@ -2298,7 +2558,6 @@ export function renderCreateView(session: AppSession): HTMLElement {
       recipientInputStatus,
     ),
     recipientListWrap,
-    keypairDetails,
   );
 
   // --- GENV v2 Optional Deniable Decoy Compartment ---
@@ -2311,6 +2570,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
     "info",
     "Deniable Dual-Compartment Design & Honest Limits",
     "GENV v2 produces identical fixed-size 2-compartment envelopes in single-message and decoy modes. It is NOT VeraCrypt-equivalent against two snapshots, original-cover comparison, or endpoint forensics.",
+    { live: false },
   );
 
   const radioDecoyNote = el("input", {
@@ -2344,6 +2604,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
   );
 
   const decoyFileSummaryWrap = el("div", { class: "stack" });
+  const decoyEventNoticeWrap = el("div", { class: "stack" });
   const decoyDropzone = createDropzone({
     id: "create-decoy-file-input",
     label: "Choose a decoy file (up to 32 MiB)",
@@ -2412,6 +2673,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
     ),
     decoyNotePanel,
     decoyFilePanel,
+    decoyEventNoticeWrap,
     decoyPwField.element,
     decoyPwConfirmField.element,
     decoyValidationWrap,
@@ -2479,6 +2741,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
   });
 
   const decoyDeviceBoundCaveatWrap = el("div", { class: "stack" });
+  const aeadCompatNoticeWrap = el("div", { class: "stack" });
 
   // Advanced Encryption Options (AEAD suite + Size-bucket padding)
   const aeadSelect = el(
@@ -2547,9 +2810,11 @@ export function renderCreateView(session: AppSession): HTMLElement {
     protModeGroup,
     passwordSection,
     recipientSection,
+    keypairDetails,
     decoySection,
     primaryPolicyControl.element,
     decoyDeviceBoundCaveatWrap,
+    aeadCompatNoticeWrap,
     advancedEncryptionDetails,
   );
 
@@ -2637,6 +2902,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
     removeBtn.addEventListener("click", () => {
       wipeDecoyFile();
       decoyDropzone.reset();
+      clearChildren(decoyEventNoticeWrap);
       clearVerifiedOutput();
       renderDecoyFileSummary();
       syncAll();
@@ -2672,6 +2938,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
       clearVerifiedOutput();
       renderArchiveList();
       syncAll();
+      archiveDropzone.element.querySelector<HTMLElement>('[role="button"]')?.focus();
     });
 
     const summaryRow = el(
@@ -2703,13 +2970,18 @@ export function renderCreateView(session: AppSession): HTMLElement {
         renderArchiveList();
         maybeAutoAdjustPadding("payload-changed");
         syncAll();
+        const remainingBtns = archiveListWrap.querySelectorAll<HTMLButtonElement>("tbody button");
+        const nextFocus =
+          remainingBtns[Math.min(idx, remainingBtns.length - 1)] ??
+          archiveDropzone.element.querySelector<HTMLElement>('[role="button"]');
+        nextFocus?.focus();
       });
 
       tbody.appendChild(
         el(
           "tr",
           undefined,
-          el("th", undefined, el("span", { class: "mono" }, entry.filename)),
+          el("th", { scope: "row" }, el("span", { class: "mono" }, entry.filename)),
           el(
             "td",
             undefined,
@@ -2753,15 +3025,20 @@ export function renderCreateView(session: AppSession): HTMLElement {
 
     if (profile.uiWarning) {
       profileInfoWrap.appendChild(
-        createNotice("warn", "Platform Recompression Warning", profile.uiWarning),
+        createNotice("warn", "Platform Recompression Warning", profile.uiWarning, { live: false }),
       );
     }
 
     profileInfoWrap.appendChild(
-      createNotice("info", `${profile.label} Profile`, [
-        el("p", undefined, `${profile.metadataPreset.notes}. Reference: ${profile.publicReference}.`),
-        el("p", { class: "small muted" }, profile.nonFabricationDisclosure),
-      ]),
+      createNotice(
+        "info",
+        `${profile.label} Profile`,
+        [
+          el("p", undefined, `${profile.metadataPreset.notes}. Reference: ${profile.publicReference}.`),
+          el("p", { class: "small muted" }, profile.nonFabricationDisclosure),
+        ],
+        { live: false },
+      ),
     );
 
     const suggested = profile.metadataPreset.suggestedTextKeys ?? [];
@@ -2796,13 +3073,18 @@ export function renderCreateView(session: AppSession): HTMLElement {
         userMetadataFields.splice(idx, 1);
         clearVerifiedOutput();
         renderUserMetadataList();
+        refreshMetadataInspector();
         syncValidationState();
+        const remainingBtns = metaListWrap.querySelectorAll<HTMLButtonElement>("tbody button");
+        const nextFocus =
+          remainingBtns[Math.min(idx, remainingBtns.length - 1)] ?? metaKeyInput;
+        nextFocus.focus();
       });
       tbody.appendChild(
         el(
           "tr",
           undefined,
-          el("th", undefined, el("span", { class: "mono" }, entry.key)),
+          el("th", { scope: "row" }, el("span", { class: "mono" }, entry.key)),
           el(
             "td",
             undefined,
@@ -2827,6 +3109,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
         "warn",
         "Privacy Warning — Preserve Genuine Metadata",
         "Preserving genuine source metadata can expose camera models, software, and workflow details. GPS coordinates, serial numbers, MakerNotes, and thumbnails remain stripped unless an emittable text field (Author/Artist/Copyright) is individually confirmed below.",
+        { live: false },
       ),
     );
 
@@ -2846,6 +3129,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
         if (cb.checked) confirmedSensitiveKeys.add(field.key);
         else confirmedSensitiveKeys.delete(field.key);
         clearVerifiedOutput();
+        refreshMetadataInspector();
         syncValidationState();
       });
       listWrap.appendChild(
@@ -2892,6 +3176,14 @@ export function renderCreateView(session: AppSession): HTMLElement {
     return { planError: null };
   };
 
+  const refreshMetadataInspector = (): void => {
+    if (outputMode !== "png") {
+      lastMetadataPlanError = null;
+      return;
+    }
+    lastMetadataPlanError = renderLiveMetadataInspector().planError;
+  };
+
   const renderCarrierStatus = (): void => {
     clearChildren(carrierStatusWrap);
 
@@ -2907,7 +3199,17 @@ export function renderCreateView(session: AppSession): HTMLElement {
     }
 
     if (carrierInspectError) {
-      carrierStatusWrap.appendChild(createErrorNotice(carrierInspectError, onHelp));
+      if (carrierInspectError.code === "CANCELLED") {
+        carrierStatusWrap.appendChild(
+          createNotice(
+            "info",
+            "Carrier Inspection Cancelled",
+            "Carrier inspection was cancelled locally. Select another image or retry when ready.",
+          ),
+        );
+      } else {
+        carrierStatusWrap.appendChild(createErrorNotice(carrierInspectError, onHelp));
+      }
       return;
     }
 
@@ -2939,12 +3241,24 @@ export function renderCreateView(session: AppSession): HTMLElement {
     }
 
     if (info.format === "jpeg") {
+      const directPathEligible = (info as { readonly directPathEligible?: boolean })
+        .directPathEligible;
       rows.push(
         buildKvRow(
           "JPEG DCT AC Capacity (GEJ1)",
           `${formatBytes(info.capacityBytes.primary)} (${info.capacityBytes.primary.toLocaleString()} B)`,
         ),
       );
+      if (directPathEligible !== undefined) {
+        rows.push(
+          buildKvRow(
+            "JPEG Embed Path",
+            directPathEligible
+              ? "Direct lossless AC DCT path eligible"
+              : "Baseline transcode required before embed (non-baseline or incompatible source scan)",
+          ),
+        );
+      }
     } else {
       rows.push(
         buildKvRow(
@@ -2971,7 +3285,9 @@ export function renderCreateView(session: AppSession): HTMLElement {
       clearVerifiedOutput();
       renderCarrierStatus();
       renderGenuineRawSensitiveToggles();
+      refreshMetadataInspector();
       syncAll();
+      carrierDropzone.element.querySelector<HTMLElement>('[role="button"]')?.focus();
     });
 
     const cardChildren: (HTMLElement | null)[] = [
@@ -2986,6 +3302,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
             class: "preview-img",
             src: carrierPreviewUrl,
             alt: `Selected ${fmtUpper} carrier preview`,
+            decoding: "async",
           })
         : null,
       el("table", { class: "kv-table" }, el("tbody", undefined, ...rows)),
@@ -3131,6 +3448,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
         "info",
         "Out-of-Band Fingerprint Verification",
         "Verify every recipient's 128-bit fingerprint over an independent trusted channel before encrypting. Envelope headers contain zero wire key identifiers.",
+        { live: false },
       ),
     );
 
@@ -3150,13 +3468,17 @@ export function renderCreateView(session: AppSession): HTMLElement {
         clearVerifiedOutput();
         renderRecipientList();
         syncAll();
+        const remainingBtns = recipientListWrap.querySelectorAll<HTMLButtonElement>("tbody button");
+        const nextFocus =
+          remainingBtns[Math.min(idx, remainingBtns.length - 1)] ?? recipientInput;
+        nextFocus.focus();
       });
 
       tbody.appendChild(
         el(
           "tr",
           undefined,
-          el("th", undefined, `Recipient #${idx + 1}`),
+          el("th", { scope: "row" }, `Recipient #${idx + 1}`),
           el(
             "td",
             undefined,
@@ -3270,6 +3592,10 @@ export function renderCreateView(session: AppSession): HTMLElement {
     addSelfBtn.addEventListener("click", () => {
       const parsed = parsePublicKey(kp.publicKeyEncoded);
       if (!parsed.ok) return;
+      if (protectionMode === "password") {
+        protectionMode = "recipients";
+        radioProtRecipients.checked = true;
+      }
       addParsedRecipients([parsed.value]);
     });
 
@@ -3383,6 +3709,47 @@ export function renderCreateView(session: AppSession): HTMLElement {
     syncBackupButtonState();
   };
 
+  const isNonSecurePureJsAesContext = (): boolean =>
+    !globalThis.crypto?.subtle ||
+    (typeof window !== "undefined" && window.isSecureContext === false);
+
+  const syncAeadCompatNotice = (): void => {
+    const shouldShow = isNonSecurePureJsAesContext() && aeadSuite === "aes-256-gcm";
+    if (shouldShow === lastAeadCompatShown) return;
+    lastAeadCompatShown = shouldShow;
+    clearChildren(aeadCompatNoticeWrap);
+    if (!shouldShow) return;
+
+    const switchXChaChaBtn = el(
+      "button",
+      { type: "button", class: "btn btn-primary" },
+      "Switch to XChaCha20-Poly1305",
+    );
+    switchXChaChaBtn.addEventListener("click", () => {
+      aeadUserSelected = true;
+      aeadSuite = "xchacha20-poly1305";
+      aeadSelect.value = "xchacha20-poly1305";
+      clearVerifiedOutput();
+      syncValidationState();
+    });
+
+    aeadCompatNoticeWrap.appendChild(
+      createNotice(
+        "warn",
+        "Plain-HTTP Context — Pure-JS AES-256-GCM Active",
+        [
+          el(
+            "p",
+            undefined,
+            "WebCrypto (crypto.subtle) is unavailable in this non-secure HTTP context (for example plain-HTTP .i2p or loopback). AES-256-GCM still works via a pure-JavaScript fallback, but XChaCha20-Poly1305 (constant-time ARX) is significantly faster in software.",
+          ),
+          el("div", { class: "row" }, switchXChaChaBtn),
+        ],
+        { live: false },
+      ),
+    );
+  };
+
   const syncValidationState = (): void => {
     clearChildren(payloadFeedbackWrap);
     clearChildren(pwValidationWrap);
@@ -3390,6 +3757,8 @@ export function renderCreateView(session: AppSession): HTMLElement {
     clearChildren(deniabilityWarningsWrap);
     clearChildren(decoyDeviceBoundCaveatWrap);
     clearChildren(transformStatusWrap);
+
+    syncAeadCompatNotice();
 
     const blockers: string[] = [];
 
@@ -3447,9 +3816,8 @@ export function renderCreateView(session: AppSession): HTMLElement {
         }
       }
 
-      const metaInspect = renderLiveMetadataInspector();
-      if (metaInspect.planError) {
-        blockers.push(metaInspect.planError.message);
+      if (lastMetadataPlanError) {
+        blockers.push(lastMetadataPlanError.message);
       }
 
       const capState = renderCapacityMeter();
@@ -3677,9 +4045,11 @@ export function renderCreateView(session: AppSession): HTMLElement {
     passwordSection.hidden = protectionMode === "recipients";
     recipientSection.hidden = protectionMode === "password";
 
+    // Keep Argon2id preset visible in Beginner mode (so Tor/Mobile users can select Mobile/Tor directly)
+    argon2PresetSelect.value = argon2Preset;
+
     const adv = session.getState().advancedMode;
     advancedStegoWrap.hidden = !adv;
-    argon2PresetWrap.hidden = !adv;
     radioProtCombinedLabel.hidden = !adv;
     placementKeyWrap.hidden = !adv || placementMode !== "keyed";
 
@@ -3782,13 +4152,14 @@ export function renderCreateView(session: AppSession): HTMLElement {
     if (!file) return;
 
     clearChildren(actionErrorWrap);
+    clearChildren(decoyEventNoticeWrap);
     clearVerifiedOutput();
 
     if (file.size > GENV_V2_MAX_SLOT_CAPACITY_BYTES) {
       wipeDecoyFile();
       decoyDropzone.reset();
       renderDecoyFileSummary();
-      decoyValidationWrap.appendChild(
+      decoyEventNoticeWrap.appendChild(
         createNotice(
           "error",
           "Decoy File Too Large",
@@ -3825,7 +4196,8 @@ export function renderCreateView(session: AppSession): HTMLElement {
       syncAll();
     } catch {
       if (myDecoyGen !== decoyReadGen || myClearGen !== clearGeneration) return;
-      decoyValidationWrap.appendChild(
+      clearChildren(decoyEventNoticeWrap);
+      decoyEventNoticeWrap.appendChild(
         createNotice("error", "Decoy File Read Failed", "Could not read the selected decoy file locally."),
       );
     }
@@ -3959,6 +4331,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
         message: `Carrier file (${formatBytes(file.size)}) exceeds the ${formatBytes(MAX_ANY_CARRIER_FILE_BYTES)} maximum carrier limit.`,
       };
       renderCarrierStatus();
+      refreshMetadataInspector();
       syncAll();
       return;
     }
@@ -3966,6 +4339,11 @@ export function renderCreateView(session: AppSession): HTMLElement {
     const myCarrierGen = ++carrierGen;
     const myClearGen = clearGeneration;
     carrierInspecting = true;
+    const abortCtrl = new AbortController();
+    carrierInspectAbort = abortCtrl;
+    const progressSignal = carrierInspectProgress.start("Inspecting carrier image locally...");
+    const onProgressAbort = (): void => abortCtrl.abort();
+    progressSignal.addEventListener("abort", onProgressAbort, { once: true });
     renderCarrierStatus();
     syncValidationState();
 
@@ -3977,24 +4355,40 @@ export function renderCreateView(session: AppSession): HTMLElement {
         if (myCarrierGen !== carrierGen || myClearGen !== clearGeneration) return;
         carrierInspecting = false;
         carrierInspectAbort = null;
+        carrierInspectProgress.finish();
         carrierInspectError = {
           code: "MALFORMED_CARRIER",
           reason: "CARRIER_READ_FAILED",
           message: "Could not read the selected carrier file locally.",
         };
         renderCarrierStatus();
+        refreshMetadataInspector();
         syncAll();
         return;
       }
 
-      if (myCarrierGen !== carrierGen || myClearGen !== clearGeneration) {
+      if (myCarrierGen !== carrierGen || myClearGen !== clearGeneration || abortCtrl.signal.aborted) {
         wipeBytes(rawBytes);
+        if (myCarrierGen === carrierGen && myClearGen === clearGeneration && abortCtrl.signal.aborted) {
+          carrierInspecting = false;
+          carrierInspectAbort = null;
+          carrierInspectProgress.finish();
+          carrierInspectError = {
+            code: "CANCELLED",
+            reason: "USER_CANCELLED",
+            message: "Carrier inspection was cancelled.",
+          };
+          renderCarrierStatus();
+          refreshMetadataInspector();
+          syncAll();
+        }
         return;
       }
 
       if (outputMode !== "png") {
         wipeBytes(rawBytes);
         carrierDropzone.reset();
+        carrierInspectProgress.reset();
         return;
       }
 
@@ -4003,26 +4397,36 @@ export function renderCreateView(session: AppSession): HTMLElement {
         wipeBytes(rawBytes);
         carrierDropzone.reset();
         carrierInspecting = false;
+        carrierInspectAbort = null;
+        carrierInspectProgress.finish();
         carrierInspectError = {
           code: "RESOURCE_LIMIT",
           reason: "FILE_TOO_LARGE",
           message: `${detectedFmt.toUpperCase()} carrier (${formatBytes(rawBytes.byteLength)}) exceeds the ${formatBytes(formatToMaxFileBytes(detectedFmt))} format limit.`,
         };
         renderCarrierStatus();
+        refreshMetadataInspector();
         syncAll();
         return;
       }
 
       session.trackSecretBuffer(rawBytes);
       carrierBytes = rawBytes;
-      const abortCtrl = new AbortController();
-      carrierInspectAbort = abortCtrl;
 
       const res = await workerClient.inspectCarrier(rawBytes, {
         signal: abortCtrl.signal,
+        onProgress: (pct, stage) => {
+          if (myCarrierGen === carrierGen && myClearGen === clearGeneration) {
+            const label =
+              stage === "decoding"
+                ? "Decoding carrier image locally..."
+                : "Inspecting carrier structure and metadata...";
+            carrierInspectProgress.update(pct, `${label} (${Math.round(pct)}%)`);
+          }
+        },
       });
 
-      if (myCarrierGen !== carrierGen || myClearGen !== clearGeneration || abortCtrl.signal.aborted) {
+      if (myCarrierGen !== carrierGen || myClearGen !== clearGeneration) {
         if (carrierBytes === rawBytes) {
           session.releaseSecretBuffer(carrierBytes);
           carrierBytes = null;
@@ -4034,6 +4438,24 @@ export function renderCreateView(session: AppSession): HTMLElement {
 
       carrierInspectAbort = null;
       carrierInspecting = false;
+      carrierInspectProgress.finish();
+
+      if (abortCtrl.signal.aborted || (!res.ok && res.error.code === "CANCELLED")) {
+        if (carrierBytes === rawBytes) {
+          session.releaseSecretBuffer(carrierBytes);
+          carrierBytes = null;
+        }
+        carrierInspection = null;
+        carrierInspectError = {
+          code: "CANCELLED",
+          reason: "USER_CANCELLED",
+          message: "Carrier inspection was cancelled.",
+        };
+        renderCarrierStatus();
+        refreshMetadataInspector();
+        syncAll();
+        return;
+      }
 
       if (!res.ok) {
         session.releaseSecretBuffer(carrierBytes);
@@ -4041,6 +4463,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
         carrierInspection = null;
         carrierInspectError = res.error;
         renderCarrierStatus();
+        refreshMetadataInspector();
         syncAll();
         return;
       }
@@ -4063,15 +4486,19 @@ export function renderCreateView(session: AppSession): HTMLElement {
       ]);
       renderCarrierStatus();
       renderGenuineRawSensitiveToggles();
+      refreshMetadataInspector();
       maybeAutoAdjustPadding("carrier-or-mode-changed");
       syncAll();
     } finally {
+      progressSignal.removeEventListener("abort", onProgressAbort);
       if (myCarrierGen === carrierGen) {
         const wasInspecting = carrierInspecting;
         carrierInspecting = false;
         carrierInspectAbort = null;
+        carrierInspectProgress.finish();
         if (wasInspecting && myClearGen === clearGeneration) {
           renderCarrierStatus();
+          refreshMetadataInspector();
           syncValidationState();
         }
       }
@@ -4158,6 +4585,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
   // --- Clipboard image paste listener (window-scoped, cleanly unsubscribed on Clear Session) ---
   const onWindowPaste = (event: ClipboardEvent): void => {
     if (session.getState().activeView !== "create" || outputMode !== "png") return;
+    if (document.querySelector("dialog.ge-dialog[open]")) return;
     const imgFile = extractImageFileFromClipboardEvent(event);
     if (!imgFile) return;
     event.preventDefault();
@@ -4198,16 +4626,13 @@ export function renderCreateView(session: AppSession): HTMLElement {
 
   noteTextarea.addEventListener("input", () => {
     noteText = noteTextarea.value;
+    noteMetrics = measureUtf8String(noteText);
     clearVerifiedOutput();
-    const encoded = encodeUtf8Strict(noteText);
-    const cpCount = Array.from(noteText).length;
-    if (encoded === null) {
-      noteMetaStatus.textContent = `${cpCount.toLocaleString()} characters — invalid Unicode surrogate detected.`;
+    if (!noteMetrics.valid) {
+      noteMetaStatus.textContent = `${noteMetrics.codePoints.toLocaleString()} characters — invalid Unicode surrogate detected.`;
     } else {
-      const len = encoded.byteLength;
-      wipeBytes(encoded);
       noteMetaStatus.textContent =
-        `${cpCount.toLocaleString()} characters (${formatBytes(len)}) — Soft limit: 1 MiB, hard limit: 4 MiB.`;
+        `${noteMetrics.codePoints.toLocaleString()} characters (${formatBytes(noteMetrics.byteLength)}) — Soft limit: 1 MiB, hard limit: 4 MiB.`;
     }
     maybeAutoAdjustPadding("payload-changed");
     syncValidationState();
@@ -4219,6 +4644,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
       outputMode = radio.value as OutputMode;
       clearChildren(actionErrorWrap);
       clearVerifiedOutput();
+      refreshMetadataInspector();
       maybeAutoAdjustPadding("carrier-or-mode-changed");
       syncAll();
     });
@@ -4235,6 +4661,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
       outputFilenameInput.value = generated;
     }
     clearVerifiedOutput();
+    refreshMetadataInspector();
     maybeAutoAdjustPadding("carrier-or-mode-changed");
     syncAll();
   });
@@ -4251,6 +4678,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
       metadataDpiInput.value = "";
       renderProfileInfo();
       clearVerifiedOutput();
+      refreshMetadataInspector();
       syncAll();
       return;
     }
@@ -4284,6 +4712,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
 
     renderProfileInfo();
     clearVerifiedOutput();
+    refreshMetadataInspector();
     maybeAutoAdjustPadding("carrier-or-mode-changed");
     syncAll();
   });
@@ -4301,6 +4730,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
       }
     }
     clearVerifiedOutput();
+    refreshMetadataInspector();
     syncValidationState();
   });
 
@@ -4308,21 +4738,25 @@ export function renderCreateView(session: AppSession): HTMLElement {
     customOutputFilename = outputFilenameInput.value;
     outputFilenameUserEdited = customOutputFilename.trim().length > 0;
     outputFilenamePreview.textContent = `Sanitized export filename: ${resolvePlannedCarrierFilename()}`;
+    refreshMetadataInspector();
   });
 
   resizeWidthInput.addEventListener("input", () => {
     resolutionPresetSelect.value = "";
     clearVerifiedOutput();
+    refreshMetadataInspector();
     syncValidationState();
   });
   resizeHeightInput.addEventListener("input", () => {
     resolutionPresetSelect.value = "";
     clearVerifiedOutput();
+    refreshMetadataInspector();
     syncValidationState();
   });
   preserveAspectCheckbox.addEventListener("change", () => {
     preserveAspectRatio = preserveAspectCheckbox.checked;
     clearVerifiedOutput();
+    refreshMetadataInspector();
     syncValidationState();
   });
   cropEnabledCheckbox.addEventListener("change", () => {
@@ -4334,11 +4768,13 @@ export function renderCreateView(session: AppSession): HTMLElement {
       cropHInput.value = String(swap ? carrierInspection.width : carrierInspection.height);
     }
     clearVerifiedOutput();
+    refreshMetadataInspector();
     syncAll();
   });
   for (const inp of [cropXInput, cropYInput, cropWInput, cropHInput]) {
     inp.addEventListener("input", () => {
       clearVerifiedOutput();
+      refreshMetadataInspector();
       syncValidationState();
     });
   }
@@ -4372,19 +4808,23 @@ export function renderCreateView(session: AppSession): HTMLElement {
     metadataMode = metadataModeSelect.value as MetadataHandlingMode;
     clearVerifiedOutput();
     renderGenuineRawSensitiveToggles();
+    refreshMetadataInspector();
     syncAll();
   });
 
   metadataDpiInput.addEventListener("input", () => {
     clearVerifiedOutput();
+    refreshMetadataInspector();
     syncValidationState();
   });
   metadataSrgbCheckbox.addEventListener("change", () => {
     clearVerifiedOutput();
+    refreshMetadataInspector();
     syncValidationState();
   });
   metadataIdentityCheckbox.addEventListener("change", () => {
     clearVerifiedOutput();
+    refreshMetadataInspector();
     syncValidationState();
   });
 
@@ -4417,6 +4857,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
     metaValueInput.value = "";
     clearVerifiedOutput();
     renderUserMetadataList();
+    refreshMetadataInspector();
     syncValidationState();
   });
 
@@ -4464,6 +4905,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
   decoyEnabledCheckbox.addEventListener("change", () => {
     decoyEnabled = decoyEnabledCheckbox.checked;
     clearChildren(actionErrorWrap);
+    clearChildren(decoyEventNoticeWrap);
     clearVerifiedOutput();
     syncAll();
   });
@@ -4481,6 +4923,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
       if (!radio.checked) return;
       decoyReadGen++;
       decoyPayloadMode = radio.value === "decoy-file" ? "file" : "note";
+      clearChildren(decoyEventNoticeWrap);
       clearVerifiedOutput();
       syncAll();
     });
@@ -4488,6 +4931,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
 
   decoyNoteTextarea.addEventListener("input", () => {
     decoyNoteText = decoyNoteTextarea.value;
+    decoyNoteMetrics = measureUtf8String(decoyNoteText);
     clearVerifiedOutput();
     syncValidationState();
   });
@@ -4600,7 +5044,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
 
     const targetKeyPair = generatedKeyPair;
     const myClearGen = clearGeneration;
-    const activePreset: Argon2Preset = session.getState().advancedMode ? argon2Preset : "standard";
+    const activePreset: Argon2Preset = argon2Preset;
     const confirmed = await showConfirmDialog({
       title: "Encrypt Key Backup (.gekey)",
       message: "Encrypt your generated X25519 private key locally into a 103-byte GEKB v1 backup ready for download?",
@@ -4682,7 +5126,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
   const buildV1SealRequest = (): Result<{ readonly req: SealRequest; readonly ownedBuffers: Uint8Array[] }> => {
     const recipients: RecipientSpec[] = [];
     const ownedBuffers: Uint8Array[] = [];
-    const activePreset: Argon2Preset = session.getState().advancedMode ? argon2Preset : "standard";
+    const activePreset: Argon2Preset = argon2Preset;
 
     if (protectionMode === "password" || protectionMode === "combined") {
       const pw = pwField.getValue();
@@ -4798,7 +5242,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
 
   const buildV2DeniableRequest = (): Result<{ readonly req: SealDeniableRequest; readonly ownedBuffers: Uint8Array[] }> => {
     const ownedBuffers: Uint8Array[] = [];
-    const activePreset: Argon2Preset = session.getState().advancedMode ? argon2Preset : "standard";
+    const activePreset: Argon2Preset = argon2Preset;
     const nowMs = Date.now();
 
     let primaryPw: string | undefined;
@@ -5098,9 +5542,41 @@ export function renderCreateView(session: AppSession): HTMLElement {
     if (summary.portableLedgers > 0) {
       parts.push(`${summary.portableLedgers} local extraction ledger${summary.portableLedgers === 1 ? "" : "s"}`);
     }
+
+    const fullIdsText = summary.policyIds.join(", ");
+    const copyIdStatus = el("span", {
+      class: "small muted",
+      role: "status",
+      "aria-live": "polite",
+    });
+    const copyIdBtn = el(
+      "button",
+      { type: "button", class: "btn" },
+      summary.policyIds.length === 1 ? "Copy Policy ID" : "Copy Policy IDs",
+    );
+    copyIdBtn.addEventListener("click", () => {
+      void copyTextWithFallback(fullIdsText).then((copied) => {
+        copyIdStatus.textContent = copied
+          ? "Opaque Policy ID copied to clipboard."
+          : "Clipboard unavailable — select and copy the Policy ID manually.";
+      });
+    });
+
     return buildKvRow(
       "Local Policy State",
-      `${parts.join(", ")} (Policy ID: ${summary.policyIds.map((id) => id.slice(0, 12) + "…").join(", ")})`,
+      el(
+        "div",
+        { class: "stack" },
+        el("div", undefined, parts.join(", ")),
+        el(
+          "div",
+          { class: "row" },
+          el("span", { class: "small muted" }, summary.policyIds.length === 1 ? "Policy ID:" : "Policy IDs:"),
+          el("span", { class: "mono small" }, fullIdsText),
+          copyIdBtn,
+          copyIdStatus,
+        ),
+      ),
     );
   };
 
@@ -5244,27 +5720,34 @@ export function renderCreateView(session: AppSession): HTMLElement {
           : `${res.qualityMetric.value.toLocaleString()} luminance AC coefficients`;
 
       if (output.profileWarning) {
-        card.appendChild(createNotice("warn", "Platform Recompression Warning", output.profileWarning));
+        card.appendChild(
+          createNotice("warn", "Platform Recompression Warning", output.profileWarning, { live: false }),
+        );
       }
 
       card.appendChild(
-        createNotice("warn", "Do Not Send Through Recompressing Platforms", [
-          el(
-            "p",
-            undefined,
-            `Share this ${fmtUpper} only as an unmodified file/document attachment (e.g., email attachment, archive, USB, or lossless file transfer). Messaging apps, social media, resizing, or format re-saving will destroy the hidden envelope.`,
-          ),
-          el(
-            "div",
-            { class: "row" },
-            helpButton("help-recompression", "Why image recompression destroys embedded data", onHelp),
-            el("span", { class: "small" }, "Read recompression safety guidance"),
-          ),
-        ]),
+        createNotice(
+          "warn",
+          "Do Not Send Through Recompressing Platforms",
+          [
+            el(
+              "p",
+              undefined,
+              `Share this ${fmtUpper} only as an unmodified file/document attachment (e.g., email attachment, archive, USB, or lossless file transfer). Messaging apps, social media, resizing, or format re-saving will destroy the hidden envelope.`,
+            ),
+            el(
+              "div",
+              { class: "row" },
+              helpButton("help-recompression", "Why image recompression destroys embedded data", onHelp),
+              el("span", { class: "small" }, "Read recompression safety guidance"),
+            ),
+          ],
+          { live: false },
+        ),
       );
 
-      // Safe before/after <img> previews (blob URLs tracked in session; zero Canvas readback)
-      if (originalPreviewUrl && outputPreviewUrl) {
+      // Safe before/after <img> previews (reuses carrierPreviewUrl; zero Canvas readback)
+      if (carrierPreviewUrl && outputPreviewUrl) {
         card.appendChild(
           el(
             "div",
@@ -5275,8 +5758,9 @@ export function renderCreateView(session: AppSession): HTMLElement {
               el("figcaption", { class: "small muted" }, "Original Source Carrier"),
               el("img", {
                 class: "preview-img",
-                src: originalPreviewUrl,
+                src: carrierPreviewUrl,
                 alt: "Original source carrier preview",
+                decoding: "async",
               }),
             ),
             el(
@@ -5287,6 +5771,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
                 class: "preview-img",
                 src: outputPreviewUrl,
                 alt: `Concealed output ${fmtUpper} preview`,
+                decoding: "async",
               }),
             ),
           ),
@@ -5393,6 +5878,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
         const mime =
           output.kind === "carrier" ? formatToMime(output.format) : "application/octet-stream";
         triggerLocalDownload(output.bytes, safeName, mime, session);
+        output.downloaded = true;
       })();
     });
 
@@ -5413,6 +5899,21 @@ export function renderCreateView(session: AppSession): HTMLElement {
   // =========================================================================
   // MAIN SEAL + VERIFY (+ OPTIONAL MULTI-CARRIER EMBED) + POLICY COMMIT
   // =========================================================================
+  const appendPolicyCommitError = (error: GhostEnvelopeError): void => {
+    actionErrorWrap.appendChild(createErrorNotice(error, onHelp));
+    if (error.code === "STORAGE_UNAVAILABLE" || error.reason === "POLICY_RECORD_CORRUPTED") {
+      const jumpBtn = el(
+        "button",
+        { type: "button", class: "btn btn-primary" },
+        "Open Local Policy Manager",
+      );
+      jumpBtn.addEventListener("click", () => {
+        session.navigateToPolicyManager();
+      });
+      actionErrorWrap.appendChild(el("div", { class: "row" }, jumpBtn));
+    }
+  };
+
   const handleCreateEnvelope = async (): Promise<void> => {
     if (progress.isRunning() || backupBusy) return;
     const myJobSeq = ++createJobSeq;
@@ -5648,7 +6149,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
             wipeBytes(sealedBytes);
             sealedBytes = undefined;
             progress.finish();
-            actionErrorWrap.appendChild(createErrorNotice(commitRes.error, onHelp));
+            appendPolicyCommitError(commitRes.error);
             return;
           }
           policySummary = commitRes.value;
@@ -5663,6 +6164,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
           defaultFilename: "envelope.genv",
           decoyIncluded: targetDecoyIncluded,
           policySummary,
+          downloaded: false,
         };
         sealedBytes = undefined;
         renderVerifiedResult();
@@ -5683,7 +6185,6 @@ export function renderCreateView(session: AppSession): HTMLElement {
         return;
       }
 
-      const sourceCarrierFormat = carrierInspection.format;
       if (myJobSeq === createJobSeq) {
         progress.update(58, `Step 2/2 — Embedding encrypted envelope into ${targetCarrierFormat.toUpperCase()} carrier...`);
       }
@@ -5727,7 +6228,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
         if (!commitRes.ok) {
           wipeBytes(embedRes.value.outputBytes);
           progress.finish();
-          actionErrorWrap.appendChild(createErrorNotice(commitRes.error, onHelp));
+          appendPolicyCommitError(commitRes.error);
           return;
         }
         policySummary = commitRes.value;
@@ -5735,9 +6236,6 @@ export function renderCreateView(session: AppSession): HTMLElement {
 
       progress.finish(`${targetCarrierFormat.toUpperCase()} embedded and round-trip verified.`);
       revokeOutputPreviews();
-      if (carrierBytes) {
-        originalPreviewUrl = session.createTrackedObjectUrl(carrierBytes, formatToMime(sourceCarrierFormat));
-      }
       outputPreviewUrl = session.createTrackedObjectUrl(
         embedRes.value.outputBytes,
         formatToMime(embedRes.value.format),
@@ -5756,6 +6254,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
         decoyIncluded: targetDecoyIncluded,
         profileWarning: targetProfileWarning,
         policySummary,
+        downloaded: false,
       };
       renderVerifiedResult();
     } finally {
@@ -5792,6 +6291,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
       clearGeneration++;
       createJobSeq++;
       progress.reset();
+      carrierInspectProgress.reset();
       backupProgress.reset();
       backupBusy = false;
 
@@ -5816,6 +6316,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
       decoyEnabled = false;
       decoyPayloadMode = "note";
       decoyNoteText = "";
+      decoyNoteMetrics = measureUtf8String("");
       minSlotCapacityBytes = undefined;
 
       carrierOutputFormat = "png";
@@ -5834,8 +6335,12 @@ export function renderCreateView(session: AppSession): HTMLElement {
       metadataMode = "strip-all";
       userMetadataFields = [];
       confirmedSensitiveKeys = new Set<string>();
+      lastMetadataPlanError = null;
+      lastAeadCompatShown = false;
+      clearChildren(aeadCompatNoticeWrap);
 
       noteText = "";
+      noteMetrics = measureUtf8String("");
       addedRecipients = [];
 
       protocolVersionSelect.value = "v2";
@@ -5918,6 +6423,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
 
       clearChildren(singleFileSummaryWrap);
       clearChildren(decoyFileSummaryWrap);
+      clearChildren(decoyEventNoticeWrap);
       clearChildren(archiveListWrap);
       clearChildren(carrierStatusWrap);
       clearChildren(actionErrorWrap);
@@ -5928,6 +6434,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
       renderGenuineRawSensitiveToggles();
       renderRecipientList();
       renderGeneratedKeyPair();
+      refreshMetadataInspector();
       syncAll();
     }),
   );
@@ -5937,6 +6444,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
   renderUserMetadataList();
   renderRecipientList();
   renderGeneratedKeyPair();
+  refreshMetadataInspector();
   syncAll();
 
   return el(

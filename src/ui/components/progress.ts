@@ -30,6 +30,7 @@ export function createProgressController(): ProgressController {
     max: "100",
     value: "0",
     "aria-label": "Operation progress",
+    hidden: true,
   });
 
   const stageText = el("span", {
@@ -38,10 +39,20 @@ export function createProgressController(): ProgressController {
     "aria-live": "polite",
   });
 
-  const cancelBtn = el("button", { type: "button", class: "btn btn-danger", disabled: true }, "Cancel");
+  const cancelBtn = el(
+    "button",
+    { type: "button", class: "btn btn-danger", disabled: true, hidden: true },
+    "Cancel",
+  );
 
   const headerRow = el("div", { class: "row" }, stageText, cancelBtn);
-  const container = el("div", { class: "progress-wrap card", hidden: true }, headerRow, progressBar);
+  const container = el("div", { class: "sr-only" }, headerRow, progressBar);
+
+  const setVisualActive = (active: boolean): void => {
+    container.className = active ? "progress-wrap card" : "sr-only";
+    progressBar.hidden = !active;
+    cancelBtn.hidden = !active;
+  };
 
   const cancel = (): void => {
     if (!controller) return;
@@ -65,7 +76,7 @@ export function createProgressController(): ProgressController {
       progressBar.value = 0;
       stageText.textContent = initialStage;
       cancelBtn.disabled = false;
-      container.hidden = false;
+      setVisualActive(true);
       return controller.signal;
     },
 
@@ -80,10 +91,10 @@ export function createProgressController(): ProgressController {
       controller = null;
       progressBar.value = 100;
       cancelBtn.disabled = true;
+      setVisualActive(false);
       if (finalStage !== undefined) {
         stageText.textContent = finalStage;
       }
-      container.hidden = true;
     },
 
     cancel,
@@ -96,7 +107,7 @@ export function createProgressController(): ProgressController {
       progressBar.value = 0;
       stageText.textContent = "";
       cancelBtn.disabled = true;
-      container.hidden = true;
+      setVisualActive(false);
     },
 
     isRunning(): boolean {

@@ -28,6 +28,7 @@ export interface DropzoneHandle {
 }
 
 export function createDropzone(options: DropzoneOptions): DropzoneHandle {
+  const labelId = `${options.id}-label`;
   const hintId = `${options.id}-hint`;
   const statusId = `${options.id}-status`;
 
@@ -41,7 +42,7 @@ export function createDropzone(options: DropzoneOptions): DropzoneHandle {
     "aria-hidden": "true",
   });
 
-  const labelEl = el("label", { for: options.id }, options.label);
+  const labelEl = el("span", { id: labelId, class: "field-label" }, options.label);
   const promptEl = el(
     "div",
     undefined,
@@ -63,12 +64,17 @@ export function createDropzone(options: DropzoneOptions): DropzoneHandle {
       class: "dropzone stack",
       role: "button",
       tabindex: "0",
-      "aria-label": options.label,
+      "aria-labelledby": labelId,
       "aria-describedby": hintEl ? `${hintId} ${statusId}` : statusId,
     },
     promptEl,
     hintEl,
   );
+
+  labelEl.addEventListener("click", () => {
+    zone.focus();
+    input.click();
+  });
 
   const renderSelection = (files: readonly DropzoneFileSummary[]): void => {
     clearChildren(statusEl);

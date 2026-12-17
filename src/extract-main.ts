@@ -52,6 +52,30 @@ function renderCompactPolicyPanel(session: AppSession): HTMLElement {
     "Wipe All Local Policy & Keys",
   );
 
+  const restorePolicyFocus = (policyPanel: HTMLElement, preferredPolicyId?: string): void => {
+    if (preferredPolicyId) {
+      const rowBtn = listWrap.querySelector<HTMLButtonElement>(
+        `[data-policy-id="${preferredPolicyId}"] button:not([disabled])`,
+      );
+      if (rowBtn) {
+        rowBtn.focus();
+        return;
+      }
+    }
+    const anyBtn = listWrap.querySelector<HTMLButtonElement>("button:not([disabled])");
+    if (anyBtn) {
+      anyBtn.focus();
+      return;
+    }
+    if (!wipeAllBtn.disabled) {
+      wipeAllBtn.focus();
+      return;
+    }
+    policyPanel.focus();
+  };
+
+  let policyPanelRef: HTMLElement | null = null;
+
   const renderPolicyList = (): void => {
     clearChildren(listWrap);
     const policies: readonly ManagedPolicySummary[] = session.policyManager.listManagedPolicies();
@@ -111,6 +135,7 @@ function renderCompactPolicyPanel(session: AppSession): HTMLElement {
           : `${item.usedCount} used (unlimited)`;
 
       const expiryText = item.expiresAtMs > 0 ? formatUtcMillis(item.expiresAtMs) : "No timestamp expiry";
+      const updatedText = item.updatedAtMs > 0 ? formatUtcMillis(item.updatedAtMs) : "Unknown";
 
       const actionButtons: HTMLButtonElement[] = [];
 
@@ -152,6 +177,7 @@ function renderCompactPolicyPanel(session: AppSession): HTMLElement {
             );
           }
           renderPolicyList();
+          if (policyPanelRef) restorePolicyFocus(policyPanelRef, item.policyIdHex);
         });
       });
       actionButtons.push(revokeBtn);
@@ -192,6 +218,7 @@ function renderCompactPolicyPanel(session: AppSession): HTMLElement {
               );
             }
             renderPolicyList();
+            if (policyPanelRef) restorePolicyFocus(policyPanelRef, item.policyIdHex);
           });
         });
         actionButtons.push(deleteKeyBtn);
@@ -199,7 +226,7 @@ function renderCompactPolicyPanel(session: AppSession): HTMLElement {
 
       const rowCard = el(
         "div",
-        { class: "card stack" },
+        { class: "card stack", "data-policy-id": item.policyIdHex },
         el("div", { class: "row" }, statusBadge, modeBadge),
         el(
           "table",
@@ -210,6 +237,7 @@ function renderCompactPolicyPanel(session: AppSession): HTMLElement {
             el("tr", undefined, el("th", { scope: "row" }, "Policy ID"), el("td", { class: "mono" }, item.policyIdHex)),
             el("tr", undefined, el("th", { scope: "row" }, "Extractions"), el("td", undefined, usageText)),
             el("tr", undefined, el("th", { scope: "row" }, "Expiry (UTC)"), el("td", undefined, expiryText)),
+            el("tr", undefined, el("th", { scope: "row" }, "Updated (UTC)"), el("td", undefined, updatedText)),
           ),
         ),
         el("div", { class: "row" }, ...actionButtons),
@@ -247,6 +275,7 @@ function renderCompactPolicyPanel(session: AppSession): HTMLElement {
         );
       }
       renderPolicyList();
+      if (policyPanelRef) restorePolicyFocus(policyPanelRef);
     });
   });
 
@@ -257,13 +286,13 @@ function renderCompactPolicyPanel(session: AppSession): HTMLElement {
     }),
   );
 
-  return el(
+  const policyPanel = el(
     "section",
-    { id: "extract-policy-panel", class: "card stack" },
+    { id: "extract-policy-panel", class: "card stack", tabindex: "-1" },
     el(
       "div",
       { class: "card-title-row" },
-      el("h3", undefined, "Local Policy & Key Revocation"),
+      el("h2", undefined, "Local Policy & Key Revocation"),
       createBadge("info", "Opaque IDs Only • Zero Plaintext"),
     ),
     el(
@@ -275,6 +304,8 @@ function renderCompactPolicyPanel(session: AppSession): HTMLElement {
     el("div", { class: "row" }, wipeAllBtn),
     feedbackArea,
   );
+  policyPanelRef = policyPanel;
+  return policyPanel;
 }
 
 export function mountExtractorApp(): void {
@@ -344,14 +375,14 @@ export function mountExtractorApp(): void {
         ),
       ),
       el(
-        "nav",
-        { class: "header-controls", "aria-label": "Extractor controls" },
+        "div",
+        { class: "header-controls" },
         el(
           "span",
           { class: "status-pill", title: "All operations run locally in your browser with zero uploads" },
           "Local Only • Offline Ready",
         ),
-        fullAppLink,
+        el("nav", { "aria-label": "Extractor navigation" }, fullAppLink),
         themeBtn,
         clearBtn,
       ),
