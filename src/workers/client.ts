@@ -1503,11 +1503,7 @@ function validateCarrierInspectionReply(value: unknown): CarrierInspection | nul
     eligibleUnits = v["eligibleUnits"];
   }
 
-  const cleaned: CarrierInspection & {
-    readonly hasStandardStegoHeader?: boolean;
-    readonly directPathEligible?: boolean;
-    readonly eligibleUnits?: number;
-  } = {
+  const cleaned: CarrierInspection = {
     format: v["format"],
     width: v["width"],
     height: v["height"],

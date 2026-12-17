@@ -2911,7 +2911,7 @@ describe("Audit Regression Hardening (HIGH-1, HIGH F15, MEDIUM F5, LOW-3, LOW-5)
     if (resEv?.kind === "result") {
       expect(resEv.result.ok).toBe(false);
       if (!resEv.result.ok) {
-        expect(["UNSUPPORTED_FORMAT", "RESOURCE_LIMIT"]).toContain(resEv.result.error.code);
+        expect(resEv.result.error.code).toBe("MALFORMED_CARRIER");
       }
     }
   });

@@ -1725,8 +1725,7 @@ export function renderVerifyView(session: AppSession): HTMLElement {
     );
 
     // Attempt standard extraction unless carrier inspection already proved no standard header exists
-    const hasStandardHeader = (carrierInfo as { readonly hasStandardStegoHeader?: boolean })
-      .hasStandardStegoHeader;
+    const hasStandardHeader = carrierInfo.hasStandardStegoHeader;
     const headerTag = detected === "jpeg" ? "GEJ1" : "GES1";
     let foundStandardEnvelope = false;
 

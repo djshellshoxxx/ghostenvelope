@@ -2032,8 +2032,7 @@ export function renderOpenView(session: AppSession, options: OpenViewOptions = {
     };
 
     // Skip redundant full-image extractCarrier decode if inspection already proved no standard header exists
-    const hasStandardHeader = (carrierRes.value as { readonly hasStandardStegoHeader?: boolean })
-      .hasStandardStegoHeader;
+    const hasStandardHeader = carrierRes.value.hasStandardStegoHeader;
     if (hasStandardHeader === false) {
       importProgress.finish();
       renderNoStandardHeaderNotice();

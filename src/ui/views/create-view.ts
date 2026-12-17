@@ -1505,8 +1505,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
     if (!txRes.ok) return { exact: false, bytes: null, label: "Invalid transform" };
     const { outWidth, outHeight, hasCropOrResize } = txRes.value;
     const sameFormat = carrierOutputFormat === carrierInspection.format;
-    const directPathEligible = (carrierInspection as { readonly directPathEligible?: boolean })
-      .directPathEligible;
+    const directPathEligible = carrierInspection.directPathEligible;
     const unchanged =
       sameFormat &&
       !hasCropOrResize &&
@@ -3241,8 +3240,7 @@ export function renderCreateView(session: AppSession): HTMLElement {
     }
 
     if (info.format === "jpeg") {
-      const directPathEligible = (info as { readonly directPathEligible?: boolean })
-        .directPathEligible;
+      const directPathEligible = info.directPathEligible;
       rows.push(
         buildKvRow(
           "JPEG DCT AC Capacity (GEJ1)",
