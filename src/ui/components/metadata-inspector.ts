@@ -19,7 +19,7 @@ import {
   type MetadataFieldStatus,
 } from "../../metadata/index.js";
 import { el } from "../dom.js";
-import { createBadge, createNotice, type NoticeKind } from "./notices.js";
+import { createBadge, createNotice } from "./notices.js";
 
 export interface MetadataInspectorOptions {
   readonly title?: string;
@@ -28,15 +28,6 @@ export interface MetadataInspectorOptions {
   readonly disclosureNotice?: string;
   readonly emptyMessage?: string;
 }
-
-const STATUS_BADGE_KIND: Readonly<Record<MetadataFieldStatus, NoticeKind>> = {
-  preserved: "ok",
-  removed: "info",
-  modified: "warn",
-  "synthetic-preset": "warn",
-  "user-supplied": "info",
-  "unsupported-by-format": "error",
-};
 
 const CATEGORY_LABELS: Readonly<Record<MetadataCategory, string>> = {
   camera: "Camera",
@@ -59,8 +50,11 @@ const STATUS_ORDER: readonly MetadataFieldStatus[] = [
 ];
 
 /** Render a semantic status chip for a metadata diff entry. */
-export function createMetadataStatusBadge(status: MetadataFieldStatus): HTMLSpanElement {
-  return createBadge(STATUS_BADGE_KIND[status], status);
+export function createMetadataStatusBadge(
+  status: MetadataFieldStatus,
+  label: string = status,
+): HTMLSpanElement {
+  return el("span", { class: `meta-status meta-status-${status}` }, label);
 }
 
 /**
@@ -126,14 +120,16 @@ export function renderMetadataInspector(
   for (const st of STATUS_ORDER) {
     const n = counts[st];
     if (n > 0) {
-      summaryChips.push(createBadge(STATUS_BADGE_KIND[st], `${st}: ${n}`));
+      summaryChips.push(createMetadataStatusBadge(st, `${st}: ${n}`));
     }
   }
   if (sensitiveRemoved > 0) {
     summaryChips.push(createBadge("ok", `${sensitiveRemoved} sensitive stripped`));
   }
   if (sensitiveRetained > 0) {
-    summaryChips.push(createBadge("error", `${sensitiveRetained} sensitive retained`));
+    summaryChips.push(
+      el("span", { class: "meta-status meta-status-sensitive" }, `${sensitiveRetained} sensitive retained`),
+    );
   }
   if (summaryChips.length > 0) {
     root.appendChild(el("div", { class: "row" }, ...summaryChips));
@@ -160,7 +156,9 @@ export function renderMetadataInspector(
       if (entry.sensitive) {
         const stripped = entry.status === "removed" || entry.status === "unsupported-by-format";
         keyBadges.push(
-          createBadge(stripped ? "warn" : "error", stripped ? "Sensitive · Stripped" : "Sensitive PII"),
+          stripped
+            ? createBadge("warn", "Sensitive · Stripped")
+            : el("span", { class: "meta-status meta-status-sensitive" }, "Sensitive PII"),
         );
       }
 

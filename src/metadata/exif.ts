@@ -39,6 +39,7 @@ export const MAX_EXIF_ASCII_TAG_BYTES = MAX_EXIF_ASCII_TEXT_BYTES + 1;
 export const EXIF_APP1_PREFIX = Object.freeze([0x45, 0x78, 0x69, 0x66, 0x00, 0x00] as const); // "Exif\0\0"
 
 export const EXIF_TAG = Object.freeze({
+  DOCUMENT_NAME: 0x010d,
   IMAGE_DESCRIPTION: 0x010e,
   MAKE: 0x010f,
   MODEL: 0x0110,
@@ -49,6 +50,7 @@ export const EXIF_TAG = Object.freeze({
   SOFTWARE: 0x0131,
   DATE_TIME: 0x0132,
   ARTIST: 0x013b,
+  HOST_COMPUTER: 0x013c,
   XMP_PACKET: 0x02bc,
   COPYRIGHT: 0x8298,
   IPTC_NAA: 0x83bb,
@@ -56,7 +58,16 @@ export const EXIF_TAG = Object.freeze({
   GPS_INFO_IFD_POINTER: 0x8825,
   DATE_TIME_ORIGINAL: 0x9003,
   DATE_TIME_DIGITIZED: 0x9004,
+  OFFSET_TIME: 0x9010,
+  OFFSET_TIME_ORIGINAL: 0x9011,
+  OFFSET_TIME_DIGITIZED: 0x9012,
   MAKER_NOTE: 0x927c,
+  USER_COMMENT: 0x9286,
+  XP_TITLE: 0x9c9b,
+  XP_COMMENT: 0x9c9c,
+  XP_AUTHOR: 0x9c9d,
+  XP_KEYWORDS: 0x9c9e,
+  XP_SUBJECT: 0x9c9f,
   COLOR_SPACE: 0xa001,
   PIXEL_X_DIMENSION: 0xa002,
   PIXEL_Y_DIMENSION: 0xa003,
@@ -64,6 +75,7 @@ export const EXIF_TAG = Object.freeze({
   CAMERA_OWNER_NAME: 0xa430,
   BODY_SERIAL_NUMBER: 0xa431,
   LENS_SERIAL_NUMBER: 0xa435,
+  SERIAL_NUMBER: 0xc62f,
 } as const);
 
 const TIFF_TYPE = Object.freeze({
@@ -273,6 +285,11 @@ interface TagDescriptor {
 }
 
 const IFD0_ASCII_TAGS: Readonly<Record<number, TagDescriptor>> = Object.freeze({
+  [EXIF_TAG.DOCUMENT_NAME]: {
+    key: "EXIF:DocumentName",
+    category: "identifier-sensitive",
+    sensitive: true,
+  },
   [EXIF_TAG.IMAGE_DESCRIPTION]: {
     key: "EXIF:ImageDescription",
     category: "descriptive",
@@ -303,8 +320,18 @@ const IFD0_ASCII_TAGS: Readonly<Record<number, TagDescriptor>> = Object.freeze({
     category: "identifier-sensitive",
     sensitive: true,
   },
+  [EXIF_TAG.HOST_COMPUTER]: {
+    key: "EXIF:HostComputer",
+    category: "identifier-sensitive",
+    sensitive: true,
+  },
   [EXIF_TAG.COPYRIGHT]: {
     key: "EXIF:Copyright",
+    category: "identifier-sensitive",
+    sensitive: true,
+  },
+  [EXIF_TAG.SERIAL_NUMBER]: {
+    key: "EXIF:SerialNumber",
     category: "identifier-sensitive",
     sensitive: true,
   },
@@ -318,6 +345,21 @@ const EXIF_SUBIFD_ASCII_TAGS: Readonly<Record<number, TagDescriptor>> = Object.f
   },
   [EXIF_TAG.DATE_TIME_DIGITIZED]: {
     key: "EXIF:DateTimeDigitized",
+    category: "descriptive",
+    sensitive: true,
+  },
+  [EXIF_TAG.OFFSET_TIME]: {
+    key: "EXIF:OffsetTime",
+    category: "descriptive",
+    sensitive: true,
+  },
+  [EXIF_TAG.OFFSET_TIME_ORIGINAL]: {
+    key: "EXIF:OffsetTimeOriginal",
+    category: "descriptive",
+    sensitive: true,
+  },
+  [EXIF_TAG.OFFSET_TIME_DIGITIZED]: {
+    key: "EXIF:OffsetTimeDigitized",
     category: "descriptive",
     sensitive: true,
   },
@@ -341,7 +383,62 @@ const EXIF_SUBIFD_ASCII_TAGS: Readonly<Record<number, TagDescriptor>> = Object.f
     category: "identifier-sensitive",
     sensitive: true,
   },
+  [EXIF_TAG.SERIAL_NUMBER]: {
+    key: "EXIF:SerialNumber",
+    category: "identifier-sensitive",
+    sensitive: true,
+  },
 });
+
+interface SensitiveSummaryDescriptor extends TagDescriptor {
+  readonly label: string;
+}
+
+const SENSITIVE_SUMMARY_TAGS: Readonly<Record<number, SensitiveSummaryDescriptor>> = Object.freeze({
+  [EXIF_TAG.USER_COMMENT]: {
+    key: "EXIF:UserComment",
+    category: "identifier-sensitive",
+    sensitive: true,
+    label: "UserComment",
+  },
+  [EXIF_TAG.XP_TITLE]: {
+    key: "EXIF:XPTitle",
+    category: "identifier-sensitive",
+    sensitive: true,
+    label: "Windows XPTitle",
+  },
+  [EXIF_TAG.XP_COMMENT]: {
+    key: "EXIF:XPComment",
+    category: "identifier-sensitive",
+    sensitive: true,
+    label: "Windows XPComment",
+  },
+  [EXIF_TAG.XP_AUTHOR]: {
+    key: "EXIF:XPAuthor",
+    category: "identifier-sensitive",
+    sensitive: true,
+    label: "Windows XPAuthor",
+  },
+  [EXIF_TAG.XP_KEYWORDS]: {
+    key: "EXIF:XPKeywords",
+    category: "identifier-sensitive",
+    sensitive: true,
+    label: "Windows XPKeywords",
+  },
+  [EXIF_TAG.XP_SUBJECT]: {
+    key: "EXIF:XPSubject",
+    category: "identifier-sensitive",
+    sensitive: true,
+    label: "Windows XPSubject",
+  },
+});
+
+function formatTiffTypeName(tiffType: number): string {
+  if (tiffType === TIFF_TYPE.UNDEFINED) return "UNDEFINED";
+  if (tiffType === TIFF_TYPE.BYTE) return "BYTE";
+  if (tiffType === TIFF_TYPE.ASCII) return "ASCII";
+  return `type ${tiffType}`;
+}
 
 interface IfdEntrySlice {
   readonly tag: number;
@@ -546,21 +643,62 @@ export function parseExifTiff(tiffBytes: Uint8Array): Result<ParsedExif> {
   let exifSubIfdOffset: number | undefined;
   let gpsSubIfdOffset: number | undefined;
 
-  for (const entry of ifd0Res.value.entries) {
-    const asciiDesc = IFD0_ASCII_TAGS[entry.tag];
-    if (asciiDesc && entry.type === TIFF_TYPE.ASCII && entry.byteLength > 0) {
+  const pushAsciiOrSensitiveSummary = (
+    desc: TagDescriptor,
+    entry: IfdEntrySlice,
+    allowRawValue: boolean,
+  ): void => {
+    if (entry.type === TIFF_TYPE.ASCII && entry.byteLength > 0) {
       const capLen = Math.min(entry.byteLength, MAX_EXIF_ASCII_TAG_BYTES);
       const rawText = decodeExifAsciiBytes(tiff.subarray(entry.valueOffset, entry.valueOffset + capLen));
       const preview = sanitizeMetadataPreview(rawText);
       pushField({
-        key: asciiDesc.key,
-        category: asciiDesc.category,
-        sensitive: asciiDesc.sensitive,
+        key: desc.key,
+        category: desc.category,
+        sensitive: desc.sensitive,
         value: preview,
-        rawValue: rawText,
+        ...(allowRawValue ? { rawValue: rawText } : {}),
         tagId: entry.tag,
         container: "exif",
       });
+      return;
+    }
+    if (desc.sensitive) {
+      const shortName = desc.key.startsWith("EXIF:") ? desc.key.slice(5) : desc.key;
+      const typeName = formatTiffTypeName(entry.type);
+      pushField({
+        key: desc.key,
+        category: desc.category,
+        sensitive: true,
+        value: sanitizeMetadataPreview(
+          `Non-ASCII ${shortName} (${typeName}, ${entry.byteLength} bytes)`,
+        ),
+        tagId: entry.tag,
+        container: "exif",
+      });
+    }
+  };
+
+  const pushSensitiveSummaryIfMatched = (entry: IfdEntrySlice): boolean => {
+    const summaryDesc = SENSITIVE_SUMMARY_TAGS[entry.tag];
+    if (!summaryDesc) return false;
+    pushField({
+      key: summaryDesc.key,
+      category: summaryDesc.category,
+      sensitive: true,
+      value: sanitizeMetadataPreview(
+        `Embedded ${summaryDesc.label} metadata (${entry.byteLength} bytes)`,
+      ),
+      tagId: entry.tag,
+      container: "exif",
+    });
+    return true;
+  };
+
+  for (const entry of ifd0Res.value.entries) {
+    const asciiDesc = IFD0_ASCII_TAGS[entry.tag];
+    if (asciiDesc) {
+      pushAsciiOrSensitiveSummary(asciiDesc, entry, true);
       continue;
     }
 
@@ -680,6 +818,28 @@ export function parseExifTiff(tiffBytes: Uint8Array): Result<ParsedExif> {
       });
       continue;
     }
+
+    if (entry.tag === EXIF_TAG.MAKER_NOTE) {
+      hasMakerNote = true;
+      pushField({
+        key: "EXIF:MakerNote",
+        category: "identifier-sensitive",
+        sensitive: true,
+        value: `Proprietary binary MakerNote (${entry.byteLength} bytes)`,
+        tagId: entry.tag,
+        container: "exif",
+      });
+      continue;
+    }
+
+    if (pushSensitiveSummaryIfMatched(entry)) {
+      continue;
+    }
+
+    const crossSubIfdDesc = EXIF_SUBIFD_ASCII_TAGS[entry.tag];
+    if (crossSubIfdDesc?.sensitive) {
+      pushAsciiOrSensitiveSummary(crossSubIfdDesc, entry, false);
+    }
   }
 
   // Walk ExifIFD sub-IFD if present
@@ -689,21 +849,8 @@ export function parseExifTiff(tiffBytes: Uint8Array): Result<ParsedExif> {
 
     for (const entry of exifIfdRes.value.entries) {
       const asciiDesc = EXIF_SUBIFD_ASCII_TAGS[entry.tag];
-      if (asciiDesc && entry.type === TIFF_TYPE.ASCII && entry.byteLength > 0) {
-        const capLen = Math.min(entry.byteLength, MAX_EXIF_ASCII_TAG_BYTES);
-        const rawText = decodeExifAsciiBytes(
-          tiff.subarray(entry.valueOffset, entry.valueOffset + capLen),
-        );
-        const preview = sanitizeMetadataPreview(rawText);
-        pushField({
-          key: asciiDesc.key,
-          category: asciiDesc.category,
-          sensitive: asciiDesc.sensitive,
-          value: preview,
-          rawValue: rawText,
-          tagId: entry.tag,
-          container: "exif",
-        });
+      if (asciiDesc) {
+        pushAsciiOrSensitiveSummary(asciiDesc, entry, true);
         continue;
       }
 
@@ -777,6 +924,40 @@ export function parseExifTiff(tiffBytes: Uint8Array): Result<ParsedExif> {
         if (nestedPtr !== undefined && visited.has(nestedPtr)) {
           return err("MALFORMED_CARRIER", "EXIF_IFD_CYCLE", "Cyclic nested TIFF IFD pointer detected.");
         }
+        continue;
+      }
+
+      if (entry.tag === EXIF_TAG.XMP_PACKET) {
+        pushField({
+          key: "EXIF:XMP",
+          category: "identifier-sensitive",
+          sensitive: true,
+          value: `Embedded XMP packet (${entry.byteLength} bytes)`,
+          tagId: entry.tag,
+          container: "exif",
+        });
+        continue;
+      }
+
+      if (entry.tag === EXIF_TAG.IPTC_NAA) {
+        pushField({
+          key: "EXIF:IPTC",
+          category: "identifier-sensitive",
+          sensitive: true,
+          value: `Embedded IPTC block (${entry.byteLength} bytes)`,
+          tagId: entry.tag,
+          container: "exif",
+        });
+        continue;
+      }
+
+      if (pushSensitiveSummaryIfMatched(entry)) {
+        continue;
+      }
+
+      const crossIfd0Desc = IFD0_ASCII_TAGS[entry.tag];
+      if (crossIfd0Desc?.sensitive) {
+        pushAsciiOrSensitiveSummary(crossIfd0Desc, entry, false);
       }
     }
 

@@ -46,13 +46,23 @@ export const FORBIDDEN_EXACT_COMPACT_KEYS = new Set<string>([
   "jws",
   "tpm",
   "tee",
+  "jumd",
+  "c2cl",
+  "c2as",
+  "c2cs",
 ]);
 
 export const FORBIDDEN_SUBSTRING_COMPACT_PATTERNS: readonly string[] = [
   "c2pa",
   "jumbf",
+  "jumd",
+  "c2cl",
+  "c2as",
+  "c2cs",
   "contentcredential",
   "contentauthenticity",
+  "claimgenerator",
+  "digitalsourcetype",
   "synthid",
   "watermark",
   "provenance",
@@ -99,8 +109,12 @@ export const FORBIDDEN_SUBSTRING_COMPACT_PATTERNS: readonly string[] = [
   "guid",
   "imageuniqueid",
   "uniqueid",
+  "captureid",
+  "assetid",
   "documentid",
   "instanceid",
+  "hostcomputer",
+  "documentname",
   "owner",
   "cameraowner",
   "ownername",
@@ -113,6 +127,11 @@ export const FORBIDDEN_SUBSTRING_COMPACT_PATTERNS: readonly string[] = [
   "ifd1",
   "rawprofiletype",
   "creationtime",
+  "createdate",
+  "modifydate",
+  "timestamp",
+  "offsettime",
+  "subsectime",
   "datetimeoriginal",
   "datetimedigitized",
   "datetime",
@@ -222,21 +241,41 @@ export function isLocationMetadataKey(key: string): boolean {
   return false;
 }
 
+const INVISIBLE_FORMAT_VALUE_RE =
+  /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060\u2066-\u2069\ufeff\u{e0000}-\u{e007f}]/gu;
+
+const COMBINING_MARKS_VALUE_RE = /\p{Mn}/gu;
+
 const FORBIDDEN_METADATA_VALUE_PATTERNS: readonly RegExp[] = [
   /<\?xpacket\b/i,
   /<\/?x:xmpmeta\b/i,
-  /\bxmlns:(?:x|xmp|c2pa|exif|tiff|photoshop)\b/i,
-  /\bc2pa\.(?:assertions|manifest|claim|signature)\b/i,
+  /<\/?rdf:RDF\b/i,
+  /\bxmlns:(?:x|rdf|dc|c2pa|exif|tiff|photoshop|xmp[a-z0-9_-]*|iptc[a-z0-9_-]*)\b/i,
+  /ns\.adobe\.com\/xap/i,
+  /adobe:ns:meta/i,
+  /\bc2pa\.[a-z0-9_.-]+/i,
+  /"claim_generator"/i,
   /\burn:c2pa:/i,
   /\bapplication\/c2pa\b/i,
 ];
 
+function normalizeMetadataValueForInspection(value: string): string {
+  return value
+    .normalize("NFKD")
+    .replace(INVISIBLE_FORMAT_VALUE_RE, "")
+    .replace(COMBINING_MARKS_VALUE_RE, "")
+    .replace(/[ßæœøđðłþ⁰¹²³⁴⁵⁶⁷⁸⁹]/g, (ch) => COMPAT_FOLD_MAP[ch] ?? ch);
+}
+
 /**
- * Reject user-supplied values attempting to smuggle structured XMP packets or C2PA/JUMBF manifests.
+ * Reject user-supplied or preserved values attempting to smuggle structured XMP/RDF
+ * packets or C2PA/JUMBF manifests, including invisible-Unicode or NFKD obfuscation.
  */
 export function containsForbiddenMetadataValue(value: string): boolean {
+  if (typeof value !== "string" || value.length === 0) return false;
+  const normalized = normalizeMetadataValueForInspection(value);
   for (const re of FORBIDDEN_METADATA_VALUE_PATTERNS) {
-    if (re.test(value)) return true;
+    if (re.test(value) || re.test(normalized)) return true;
   }
   return false;
 }

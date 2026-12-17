@@ -1,3 +1,4 @@
+import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { generateKeyPair } from "../src/crypto/index.js";
 import { encodeQrMatrix, renderQrSvg, type QrMatrix } from "../src/ui/qr.js";
@@ -560,5 +561,83 @@ describe("Pure-TS ISO/IEC 18004 QR Code Generator (src/ui/qr.ts)", () => {
     } finally {
       (globalThis as unknown as { document: Document | undefined }).document = prevDocument;
     }
+  });
+
+  it("PBT: ISO/IEC 18004 roundtrip over arbitrary 0..213-byte alphanumeric, ASCII, and UTF-8 payloads (250 runs)", () => {
+    const encoder = new TextEncoder();
+    const alnumRe = /^[0-9A-Z $%*+\-./:]+$/;
+    const alnumCharArb = fc.constantFrom(...Array.from(ALNUM_CHARSET));
+    const unicodeCharArb = fc.constantFrom(
+      ...Array.from("abcdefghijklmnopqrstuvwxyz0123456789!@#&*()_=[]{}|;?',<>~`éñüΩЖ中日🔒🌿🚀"),
+    );
+
+    const truncateToUtf8ByteCap = (s: string, maxBytes: number): string => {
+      let out = "";
+      let used = 0;
+      for (const cp of s) {
+        const len = encoder.encode(cp).byteLength;
+        if (used + len > maxBytes) break;
+        out += cp;
+        used += len;
+      }
+      return out;
+    };
+
+    const payloadArb = fc.oneof(
+      fc.stringOf(alnumCharArb, { minLength: 0, maxLength: 213 }),
+      fc.string({ minLength: 0, maxLength: 213 }).map((s) =>
+        truncateToUtf8ByteCap(
+          s.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, ""),
+          213,
+        ),
+      ),
+      fc.stringOf(unicodeCharArb, { minLength: 0, maxLength: 120 }).map((s) => truncateToUtf8ByteCap(s, 213)),
+    );
+
+    fc.assert(
+      fc.property(payloadArb, (payload) => {
+        const byteLen = encoder.encode(payload).byteLength;
+        expect(byteLen).toBeLessThanOrEqual(213);
+
+        const res = encodeQrMatrix(payload);
+        expect(res.ok).toBe(true);
+        if (!res.ok) return;
+
+        expect(res.value.version).toBeGreaterThanOrEqual(1);
+        expect(res.value.version).toBeLessThanOrEqual(10);
+        expect(res.value.size).toBe(4 * res.value.version + 17);
+
+        // Full independent ISO/IEC 18004 structural + BCH + Reed-Solomon syndrome decode
+        const decoded = decodeAndVerifyQrMatrix(res.value);
+        expect(decoded.text).toBe(payload);
+        const expectedMode = payload.length > 0 && alnumRe.test(payload) ? "alnum" : "byte";
+        expect(decoded.mode).toBe(expectedMode);
+
+        // Determinism check
+        const res2 = encodeQrMatrix(payload);
+        expect(res2.ok).toBe(true);
+        if (res2.ok) {
+          expect(res2.value.version).toBe(res.value.version);
+          expect(res2.value.modules).toEqual(res.value.modules);
+        }
+      }),
+      { seed: 20261804, numRuns: 250 },
+    );
+
+    // Payloads exceeding 213 UTF-8 bytes ALWAYS reject fail-closed with RESOURCE_LIMIT
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 214, max: 300 }),
+        fc.constantFrom("a", "A", "0", "x"),
+        (len, ch) => {
+          const res = encodeQrMatrix(ch.repeat(len));
+          expect(res.ok).toBe(false);
+          if (!res.ok) {
+            expect(res.error.code).toBe("RESOURCE_LIMIT");
+          }
+        },
+      ),
+      { seed: 20261805, numRuns: 50 },
+    );
   });
 });

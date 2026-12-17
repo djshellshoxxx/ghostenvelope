@@ -55,7 +55,7 @@ function assertWellFormedResult<T>(res: Result<T>): void {
   }
 }
 
-describe("Metadata, EXIF, PNG-meta, Validator & Filename seeded fuzzing (3,000 runs)", () => {
+describe("Metadata, EXIF, PNG-meta, Validator & Filename seeded fuzzing (5,400 runs)", () => {
   it("EXIF TIFF/APP1 parser never throws on arbitrary random bytes (500 runs)", () => {
     fc.assert(
       fc.property(
@@ -136,7 +136,19 @@ describe("Metadata, EXIF, PNG-meta, Validator & Filename seeded fuzzing (3,000 r
                   expect(reparsed.value.orientation).toBe(1);
                   expect(reparsed.value.pixelXDimension).toBe(w);
                   expect(reparsed.value.pixelYDimension).toBe(h);
+                  expect(reparsed.value.xResolution).toBe(72);
+                  expect(reparsed.value.yResolution).toBe(72);
+                  expect(reparsed.value.resolutionUnit).toBe(2);
+                  expect(reparsed.value.colorSpace).toBe("sRGB");
                   expect(reparsed.value.hasSensitiveFields).toBe(false);
+                  const byKey = new Map(reparsed.value.fields.map((f) => [f.key, f]));
+                  if (ascii.length > 0) {
+                    expect(byKey.get("EXIF:Make")?.rawValue).toBe(ascii);
+                    expect(byKey.get("EXIF:Software")?.rawValue).toBe(ascii);
+                  } else {
+                    expect(byKey.has("EXIF:Make")).toBe(false);
+                    expect(byKey.has("EXIF:Software")).toBe(false);
+                  }
                 }
               }
             }
@@ -460,6 +472,196 @@ describe("Metadata, EXIF, PNG-meta, Validator & Filename seeded fuzzing (3,000 r
         },
       ),
       { seed: 20262007, numRuns: 800 },
+    );
+  });
+
+  it("PBT: invisible-Unicode XMP/RDF/C2PA evasion and preserved-source smuggling never survive validation or scrubbing (400 runs)", () => {
+    const basePatterns = [
+      "<?xpacket begin=''?>",
+      "<rdf:RDF>",
+      'xmlns:rdf="x"',
+      'xmlns:dc="x"',
+      'xmlns:xmpMM="x"',
+      'xmlns:iptcCore="x"',
+      "ns.adobe.com/xap/1.0/",
+      "adobe:ns:meta/",
+      "c2pa.manifest",
+      "c2pa.assertions",
+      '"claim_generator":"fake"',
+    ];
+    const invisibleChars = [
+      "\u00ad",
+      "\u180e",
+      "\u200b",
+      "\u200c",
+      "\u200d",
+      "\u2028",
+      "\u2029",
+      "\u2060",
+      "\ufeff",
+      "\u{e0001}",
+      "\u{e0020}",
+    ];
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 0, max: basePatterns.length - 1 }),
+        fc.integer({ min: 0, max: invisibleChars.length - 1 }),
+        fc.integer({ min: 1, max: 12 }),
+        fc.constantFrom<MetadataHandlingMode>("preserve-safe", "preserve-genuine-raw"),
+        fc.constantFrom<MetadataCarrierFormat>("png", "jpeg", "bmp"),
+        fc.constantFrom<"exif" | "png-text" | "png-itxt">("exif", "png-text", "png-itxt"),
+        (patIdx, invIdx, splitOffset, mode, targetFormat, container) => {
+          const base = basePatterns[patIdx]!;
+          const inv = invisibleChars[invIdx]!;
+          const at = Math.max(1, Math.min(base.length - 1, splitOffset));
+          const evaded = `${base.slice(0, at)}${inv}${base.slice(at)}`;
+
+          // 1. Value filter and custom entry validator must ALWAYS reject
+          expect(containsForbiddenMetadataValue(evaded)).toBe(true);
+          const customRes = validateCustomMetadataEntry({ key: "Description", value: evaded });
+          expect(customRes.ok).toBe(false);
+          if (!customRes.ok) {
+            expect(customRes.error.reason).toBe("FORBIDDEN_FABRICATION_FIELD");
+          }
+
+          // 2. Preserved source EXIF/PNG text field smuggling must be stripped as status: "removed"
+          const key =
+            container === "exif"
+              ? "EXIF:ImageDescription"
+              : container === "png-text"
+                ? "PNG:tEXt:Description"
+                : "PNG:iTXt:Comment";
+          const plan = planMetadataExport(
+            [
+              {
+                key,
+                category: "descriptive",
+                sensitive: false,
+                value: sanitizeMetadataPreview(evaded),
+                rawValue: evaded,
+                container,
+              },
+            ],
+            {
+              mode,
+              targetFormat,
+              outputWidth: 64,
+              outputHeight: 64,
+            },
+          );
+          expect(plan.ok).toBe(true);
+          if (plan.ok) {
+            expect(plan.value.diff.find((d) => d.key === key)?.status).toBe("removed");
+            expect(plan.value.outputFields.some((f) => f.key === key)).toBe(false);
+            expect(plan.value.exifTiffBytes).toBeUndefined();
+            expect(plan.value.exifApp1Bytes).toBeUndefined();
+            if (targetFormat === "png") {
+              expect(plan.value.pngAncillaryChunks).toEqual([]);
+            }
+          }
+        },
+      ),
+      { seed: 20262008, numRuns: 400 },
+    );
+  });
+
+  it("PBT: planMetadataExport diff & outputFields match emitted EXIF, PNG ancillary chunks, and BMP density 1-to-1 (400 runs)", () => {
+    const candidateSourceFields: readonly MetadataField[] = [
+      { key: "EXIF:Make", category: "camera", sensitive: false, value: "Canon", rawValue: "Canon", container: "exif" },
+      { key: "EXIF:Software", category: "software", sensitive: false, value: "GIMP", rawValue: "GIMP", container: "exif" },
+      { key: "EXIF:ColorSpace", category: "color", sensitive: false, value: "sRGB", rawValue: "sRGB", container: "exif" },
+      { key: "EXIF:ColorSpace", category: "color", sensitive: false, value: "Uncalibrated", rawValue: "Uncalibrated", container: "exif" },
+      { key: "PNG:sRGB", category: "color", sensitive: false, value: "sRGB (Perceptual)", rawValue: "0", container: "png-srgb" },
+      { key: "PNG:gAMA", category: "color", sensitive: false, value: "0.45455 (45455)", rawValue: "45455", container: "png-gama" },
+      { key: "PNG:pHYs", category: "dimensions", sensitive: false, value: "11811x11811 px/m (300x300 DPI)", rawValue: "300", container: "png-phys" },
+      { key: "EXIF:ResolutionUnit", category: "dimensions", sensitive: false, value: "2", rawValue: "2", container: "exif" },
+      { key: "EXIF:XResolution", category: "dimensions", sensitive: false, value: "144", rawValue: "144", container: "exif" },
+      { key: "EXIF:YResolution", category: "dimensions", sensitive: false, value: "144", rawValue: "144", container: "exif" },
+      { key: "EXIF:Orientation", category: "dimensions", sensitive: false, value: "6", rawValue: "6", container: "exif" },
+      { key: "PNG:tEXt:Software", category: "software", sensitive: false, value: "Krita", rawValue: "Krita", container: "png-text" },
+      { key: "PNG:iTXt:Description", category: "descriptive", sensitive: false, value: "UTF8 🌿", rawValue: "UTF8 🌿", container: "png-itxt" },
+      { key: "EXIF:GPSInfo", category: "location-sensitive", sensitive: true, value: "GPS present", container: "exif" },
+    ];
+
+    fc.assert(
+      fc.property(
+        fc.subarray([...candidateSourceFields]),
+        fc.constantFrom<MetadataHandlingMode>(
+          "strip-all",
+          "preserve-safe",
+          "preserve-genuine-raw",
+          "profile-and-user",
+        ),
+        fc.constantFrom<MetadataCarrierFormat>("png", "jpeg", "bmp"),
+        fc.constantFrom(undefined, 72, 150, 300),
+        fc.constantFrom(undefined, 1, 6),
+        fc.integer({ min: 0, max: METADATA_PROFILES.length - 1 }),
+        (sourceSubset, mode, targetFormat, dpi, preservedOrientation, profileIdx) => {
+          const profile = METADATA_PROFILES[profileIdx]!;
+          const planRes = planMetadataExport(sourceSubset, {
+            mode,
+            profileId: mode === "profile-and-user" ? profile.id : undefined,
+            targetFormat,
+            outputWidth: 128,
+            outputHeight: 96,
+            dpi,
+            preservedOrientation,
+          });
+          expect(planRes.ok).toBe(true);
+          if (!planRes.ok) return;
+
+          const plan = planRes.value;
+          // 1. Zero duplicate keys in outputFields
+          const outKeys = plan.outputFields.map((f) => f.key);
+          expect(new Set(outKeys).size).toBe(outKeys.length);
+
+          // 2. Binary-vs-outputFields exact key set parity per target format
+          if (targetFormat === "bmp") {
+            expect(plan.exifTiffBytes).toBeUndefined();
+            expect(plan.exifApp1Bytes).toBeUndefined();
+            expect(plan.pngAncillaryChunks).toBeUndefined();
+            const hasDensityOut = outKeys.includes("BMP:Density");
+            expect(hasDensityOut).toBe(plan.pixelsPerMeterX !== undefined);
+          } else if (targetFormat === "jpeg") {
+            expect(plan.pngAncillaryChunks).toBeUndefined();
+            expect(plan.exifApp1Bytes !== undefined).toBe(plan.exifTiffBytes !== undefined);
+            if (plan.exifApp1Bytes === undefined) {
+              expect(outKeys).toEqual([]);
+            } else {
+              const parsed = parseExifTiff(plan.exifApp1Bytes);
+              expect(parsed.ok).toBe(true);
+              if (parsed.ok) {
+                const emittedKeys = parsed.value.fields.map((f) => f.key).sort();
+                expect([...outKeys].sort()).toEqual(emittedKeys);
+                if (dpi !== undefined && mode !== "strip-all") {
+                  expect(parsed.value.xResolution).toBe(dpi);
+                  expect(parsed.value.yResolution).toBe(dpi);
+                  expect(parsed.value.resolutionUnit).toBe(2);
+                }
+              }
+            }
+          } else {
+            // PNG: re-serialize emitted ancillary chunks into a real PNG and re-extract
+            const serialized = (plan.pngAncillaryChunks ?? []).map((c) => {
+              const s = serializePngChunk(c);
+              expect(s.ok).toBe(true);
+              return s.ok ? s.value : new Uint8Array();
+            });
+            const png = makePng(128, 96, 8, 2, { before: serialized });
+            const reparsed = extractPngMetadataFields(png);
+            expect(reparsed.ok).toBe(true);
+            if (reparsed.ok) {
+              const emittedKeys = reparsed.value.fields.map((f) => f.key).sort();
+              expect([...outKeys].sort()).toEqual(emittedKeys);
+              if (dpi !== undefined && mode !== "strip-all") {
+                expect(reparsed.value.phys?.dpiX).toBe(dpi);
+                expect(reparsed.value.phys?.dpiY).toBe(dpi);
+              }
+            }
+          }
+        },
+      ),
+      { seed: 20262009, numRuns: 400 },
     );
   });
 });
