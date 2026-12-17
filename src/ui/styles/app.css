@@ -522,6 +522,7 @@ details > summary {
 
 .btn:hover:not(:disabled) {
   border-color: var(--teal);
+  color: var(--text);
 }
 
 .btn:disabled {
@@ -538,12 +539,17 @@ details > summary {
 .btn-primary:hover:not(:disabled) {
   background: var(--accent-hover);
   border-color: var(--accent-hover);
+  color: var(--accent-text);
 }
 
 .btn-danger {
   background: var(--error-bg);
   color: var(--danger);
   border-color: var(--error-border);
+}
+
+.btn-danger:hover:not(:disabled) {
+  color: var(--danger);
 }
 
 .btn-help {
@@ -706,12 +712,12 @@ select {
   border-color: var(--warn-border);
 }
 
-.notice-warn a {
+.notice-warn a:not(.btn) {
   color: var(--text);
   text-decoration: underline;
 }
 
-.notice-warn a:hover {
+.notice-warn a:not(.btn):hover {
   color: var(--warn);
 }
 

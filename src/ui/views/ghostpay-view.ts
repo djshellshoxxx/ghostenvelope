@@ -2355,6 +2355,7 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
   let openUnlockMode: UnlockMode = "password";
   let openFileSeq = 0;
   let openUnlockSeq = 0;
+  let openKeyBackupSeq = 0;
   let openInspectAbort: AbortController | null = null;
   let openUnlockAbort: AbortController | null = null;
   let openPassphraseAbort: AbortController | null = null;
@@ -2620,6 +2621,14 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
   );
 
   const stageOpenKeyBackupBytes = (bytes: Uint8Array, filename: string): void => {
+    openKeyBackupSeq++;
+    openKeyBackupAbort?.abort();
+    openKeyBackupAbort = null;
+    const wasUnlocking = openKeyBackupUnlocking;
+    if (wasUnlocking) {
+      openUnlockProgress.reset();
+      openKeyBackupUnlocking = false;
+    }
     wipeOpenKeyBackupState();
     clearChildren(openGekeyStatusArea);
 
@@ -2635,6 +2644,7 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
           "Selected file does not start with the GEKB v1 header required for encrypted .gekey backups.",
         ),
       );
+      if (wasUnlocking) updateOpenActionState();
       return;
     }
 
@@ -2644,6 +2654,7 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
     openGekeySelectedText.textContent = `${openKeyBackupName} (${formatBytes(bytes.byteLength)}) ready to unlock.`;
     openGekeyUnlockArea.hidden = false;
     openGekeyUnlockBtn.disabled = isOpenBusy();
+    if (wasUnlocking) updateOpenActionState();
   };
 
   openGekeyFileInput.addEventListener("change", () => {
@@ -2701,6 +2712,7 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
 
     const backupSnapshot = openKeyBackupBytes;
     const gen = clearGeneration;
+    const myBackupSeq = ++openKeyBackupSeq;
     const abortCtrl = new AbortController();
     openKeyBackupAbort = abortCtrl;
     openKeyBackupUnlocking = true;
@@ -2717,14 +2729,14 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
       .importKeyBackup(backupSnapshot, backupPw, {
         signal: abortCtrl.signal,
         onProgress: (pct, stage) => {
-          if (gen === clearGeneration) {
+          if (myBackupSeq === openKeyBackupSeq && gen === clearGeneration) {
             openUnlockProgress.update(pct, formatStageLabel(stage, pct));
           }
         },
       })
       .then((res) => {
         progressSignal.removeEventListener("abort", onProgressAbort);
-        if (gen !== clearGeneration) {
+        if (myBackupSeq !== openKeyBackupSeq || gen !== clearGeneration) {
           if (res.ok) wipeBytes(res.value.privateKey);
           return;
         }
@@ -2840,9 +2852,11 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
     }
 
     if (
+      !isOpenBusy() &&
       openInspection &&
       openOpenedEnvelope &&
-      openInspection.trustStatus !== "encrypted-passphrase-locked"
+      openInspection.trustStatus !== "encrypted-passphrase-locked" &&
+      checkOpenEnvelopeNotExpired(openOpenedEnvelope)
     ) {
       const sigWasValid = openInspection.trustStatus !== "invalid-signature";
       const nextTrust = classifyUnlockedTrust(
@@ -3022,19 +3036,23 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
     }
 
     openUnlockSeq++;
+    openKeyBackupSeq++;
 
-    // Abort any prior in-flight Open inspection or unlock immediately.
+    // Abort any prior in-flight Open inspection, unlock, or key backup unlock immediately.
     openInspectAbort?.abort();
     openInspectAbort = null;
     openUnlockAbort?.abort();
     openUnlockAbort = null;
     openPassphraseAbort?.abort();
     openPassphraseAbort = null;
+    openKeyBackupAbort?.abort();
+    openKeyBackupAbort = null;
     openInspectProgress.reset();
     openUnlockProgress.reset();
     openPassphraseProgress.reset();
     openInspecting = false;
     openUnlocking = false;
+    openKeyBackupUnlocking = false;
 
     clearChildren(openFileErrorBox);
     clearChildren(openFileMetaBox);
@@ -3603,6 +3621,7 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
 
     const fileSeq = ++openFileSeq;
     const unlockSeq = ++openUnlockSeq;
+    openKeyBackupSeq++;
     const gen = clearGeneration;
 
     openInspectAbort?.abort();
@@ -3611,11 +3630,14 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
     openUnlockAbort = null;
     openPassphraseAbort?.abort();
     openPassphraseAbort = null;
+    openKeyBackupAbort?.abort();
+    openKeyBackupAbort = null;
     openInspectProgress.reset();
     openUnlockProgress.reset();
     openPassphraseProgress.reset();
     openInspecting = false;
     openUnlocking = false;
+    openKeyBackupUnlocking = false;
 
     clearChildren(openFileErrorBox);
     clearChildren(openFileMetaBox);
@@ -4202,6 +4224,7 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
       createCarrierSeq++;
       openFileSeq++;
       openUnlockSeq++;
+      openKeyBackupSeq++;
       handlingOwnPolicyAction = false;
 
       // 1. Abort all active worker operations immediately.
