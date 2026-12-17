@@ -48,7 +48,9 @@ jobs:
         run: npm audit --audit-level=high
       - name: Secret-pattern check on tracked source
         run: |
-          ! grep -rnE 'BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|ghp_[A-Za-z0-9]{36}|AKIA[0-9A-Z]{16}' src/ scripts/ .github/
+          rc=0
+          grep -rnE 'BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|ghp_[A-Za-z0-9]{36}|AKIA[0-9A-Z]{16}' src/ scripts/ .github/ || rc=$?
+          test "$rc" -eq 1
       - name: Build deterministic offline release and verify 2-pass reproducibility
         run: |
           npm run build

@@ -15,7 +15,9 @@
  *     (file-picker AND ClipboardEvent paste across PNG, BMP, and JPEG), plus
  *     .gekey (GEKB v1) export/inspect/unlock/HPKE decrypt, Keyed Stego (wrong-vs-right
  *     placementKey), and Multi-File GEAR archive round-trip
- *  7. Offline Expiration Policies: single-use device-bound, concurrent 2-tab race
+ *  7. Offline Expiration Policies: H1 orphan policy cleanup (unpublished purge on field
+ *     edit & Clear Session vs. downloaded retention), composable expiration controls
+ *     (single-use + companion time expiry), single-use device-bound, concurrent 2-tab race
  *     (at most 1 succeeds), live cross-tab revocation (#open-revoked-notice clears
  *     plaintext immediately), session-only reload expiry, Wipe All Local Policy & Keys,
  *     and Corrupted-localStorage recovery UI on Verify + extract.html
@@ -27,11 +29,15 @@
  *     (javaScriptEnabled=false <noscript> banner on BOTH index.html and extract.html)
  * 10. I2P HTTP-Only Non-Secure Context Simulation (Phase 15): nested subpath
  *     /i2p-subpath/ghostenvelope/, crypto.subtle/clipboard/locks/caches/randomUUID removed,
+ *     pure-JS AES-256-GCM timing notice + one-click "Switch to XChaCha20-Poly1305" CTA,
  *     full Create & Extract on PNG + BMP (XChaCha20-Poly1305) + JPEG + device-bound policy
  *     + clipboard copy fallback verification with 0 external requests & 0 errors
- * 11. GhostPay Create -> Open -> Pinned Signer -> Bit-Exact Export
+ * 11. GhostPay Create -> Open -> Pinned Signer -> Bit-Exact Export, plus Open -> GhostPay
+ *     single-use device-bound ephemeral handoff (no 2nd extraction, pin, bit-exact export,
+ *     Clear Session wipe)
  * 12. 26-topic Offline Help (4 SVGs, zero hash mutation), Clear Session zero-leak audit,
- *     375x812 & 320x568 WCAG 2.2 AA Reflow + populated-state zero-overflow on index.html + extract.html,
+ *     375x812 & 320x568 WCAG 2.2 AA Reflow + populated-state zero-overflow + >= 44px touch
+ *     targets (.btn-help, button.chip, .help-toc-btn) on index.html + extract.html,
  *     Top-Frame clickjacking iframe guard on BOTH index.html + extract.html, and
  *     Deterministic Offline Archive extraction + SHA256SUMS + boot + offline Extract+Decrypt functional test
  */
@@ -309,6 +315,65 @@ function buildSignedGhostPayRequestFile() {
   return { gprBytes: Buffer.from(gpr, "utf8"), signer };
 }
 
+/**
+ * Seal a genuine single-use device-bound GENV v2 GhostPay payment request envelope
+ * and return its initial `ge_policy_v1:<id>` + `ge_policy_v1:__hwm` storage payloads
+ * for exercising the `Open -> GhostPay` ephemeral single-use handoff in real browsers.
+ */
+async function buildSingleUseDeviceBoundGhostPayEnvelope(gprBytes, password) {
+  const { sealDeniableEnvelope } = await import("../dist/envelope/index.js");
+  const {
+    POLICY_HWM_STORAGE_KEY,
+    bytesToLowerHex,
+    createInitialStoredRecord,
+    policyStorageKey,
+    serializeHighWaterClockRecord,
+    serializeStoredPolicyRecord,
+  } = await import("../dist/policy/index.js");
+
+  const nowMs = Date.now();
+  const sealRes = await sealDeniableEnvelope({
+    primary: {
+      kind: "ghostpay-payment-request",
+      payload: new Uint8Array(gprBytes),
+      filename: "ghostpay-request.gpr.json",
+      mimeType: "application/json",
+      password,
+      policy: {
+        maxExtractions: 1,
+        isDeviceBound: true,
+      },
+    },
+    kdfPreset: "mobile-tor",
+    nowMs,
+  });
+  assert.equal(sealRes.ok, true, "sealDeniableEnvelope for single-use GhostPay handoff failed");
+  assert.equal(
+    sealRes.value.deviceKeyRegistrations.length,
+    1,
+    "Single-use device-bound GhostPay envelope must emit 1 deviceKeyRegistration",
+  );
+  const reg = sealRes.value.deviceKeyRegistrations[0];
+  const recRes = createInitialStoredRecord({
+    policyIdHex: reg.policyIdHex,
+    isDeviceBound: true,
+    deviceKeyHex: bytesToLowerHex(reg.deviceKey),
+    maxExtractions: reg.maxExtractions,
+    expiresAtMs: reg.expiresAtMs,
+    nowMs,
+    leaseTabId: "",
+  });
+  assert.equal(recRes.ok, true, "createInitialStoredRecord for single-use GhostPay handoff failed");
+  return {
+    envelopeBytes: Buffer.from(sealRes.value.bytes),
+    policyIdHex: reg.policyIdHex,
+    storageKey: policyStorageKey(reg.policyIdHex),
+    storageValue: serializeStoredPolicyRecord(recRes.value),
+    hwmKey: POLICY_HWM_STORAGE_KEY,
+    hwmValue: serializeHighWaterClockRecord({ v: 1, maxSeenUtcMs: nowMs }),
+  };
+}
+
 function hasAllExecutables(pw, names) {
   for (const name of names) {
     try {
@@ -429,7 +494,14 @@ async function downloadProtectedCreateOutput(page, targetPath) {
   return readFileSync(targetPath);
 }
 
-/** Verify WCAG 2.2 AA landmarks and zero horizontal overflow on 375x812 viewport. */
+/** Return all non-HWM `ge_policy_v1:<id>` policy record keys in `localStorage`. */
+async function getPolicyRecordKeys(page) {
+  return page.evaluate(() =>
+    Object.keys(localStorage).filter((k) => k.startsWith("ge_policy_v1:") && k !== "ge_policy_v1:__hwm"),
+  );
+}
+
+/** Verify WCAG 2.2 AA landmarks, zero horizontal overflow, and >= 44px touch targets on mobile viewports. */
 async function assertMobileAndA11y(page, label) {
   const a11y = await page.evaluate(() => {
     const offenders = [];
@@ -443,6 +515,27 @@ async function assertMobileAndA11y(page, label) {
         );
       }
     }
+
+    const undersizedTargets = [];
+    const counts = { btnHelp: 0, buttonChip: 0, helpTocBtn: 0 };
+    const checkSelector = (selector, countKey) => {
+      for (const el of document.querySelectorAll(selector)) {
+        const style = window.getComputedStyle(el);
+        if (style.display === "none" || style.visibility === "hidden") continue;
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 && r.height === 0) continue;
+        counts[countKey]++;
+        if (r.width < 43.95 || r.height < 43.95) {
+          undersizedTargets.push(
+            `${selector}(${Math.round(r.width * 10) / 10}x${Math.round(r.height * 10) / 10})`,
+          );
+        }
+      }
+    };
+    checkSelector(".btn-help", "btnHelp");
+    checkSelector("button.chip", "buttonChip");
+    checkSelector(".help-toc-btn", "helpTocBtn");
+
     return {
       hasHeader: !!document.querySelector("header"),
       hasNav: !!document.querySelector("nav[aria-label]"),
@@ -451,6 +544,8 @@ async function assertMobileAndA11y(page, label) {
       hasSkipLink: !!document.querySelector("a.skip-link"),
       overflowPx: document.documentElement.scrollWidth - window.innerWidth,
       offenders: offenders.slice(0, 6),
+      undersizedTargets: undersizedTargets.slice(0, 10),
+      counts,
     };
   });
   assert.equal(
@@ -462,6 +557,12 @@ async function assertMobileAndA11y(page, label) {
     a11y.overflowPx <= 2,
     `Mobile horizontal overflow on [${label}]: ${a11y.overflowPx}px [${a11y.offenders.join(", ")}]`,
   );
+  assert.deepEqual(
+    a11y.undersizedTargets,
+    [],
+    `Undersized (<44px) mobile touch target(s) on [${label}]: ${a11y.undersizedTargets.join(", ")}`,
+  );
+  return a11y.counts;
 }
 
 /**
@@ -1162,12 +1263,54 @@ async function runSuiteForBrowser(
   console.log(`  [${browserName}] Multi-File GEAR v1 Archive (2 files + Hex Preview + Byte-Exact Downloads) PASSED`);
 
   // -------------------------------------------------------------------------
-  // 5. Offline Expiration, Single-Use, Device-Bound, 2-Tab Race, Cross-Tab Revocation,
-  //    Session-Only Reload Expiry, Wipe All Local Policy & Keys, and Corrupted-Storage Recovery
+  // 5. Offline Expiration, H1 Orphan Policy Cleanup, Composable Expiration, Single-Use,
+  //    Device-Bound, 2-Tab Race, Cross-Tab Revocation, Session-Only Reload Expiry,
+  //    Wipe All Local Policy & Keys, and Corrupted-Storage Recovery
   // -------------------------------------------------------------------------
   await page.getByRole("button", { name: "Clear Session" }).click();
+  assert.deepEqual(await getPolicyRecordKeys(page), [], "Section 5 must start with 0 ge_policy_v1:<id> keys");
 
-  // 5a. Single-use (maxExtractions = 1) device-bound -> opens once -> 2nd fails closed ENVELOPE_EXPIRED
+  // 5a-pre. H1 Orphan Policy Cleanup: sealing without Download purges orphan key on field edit & Clear Session;
+  //         sealing WITH Download retains the policy key cleanly across Clear Session.
+  const orphanPw = "orphan-policy-cleanup-pw-2026";
+  await page.locator('button.nav-btn[data-view="create"]').click();
+  await page.locator("#create-protocol-version").selectOption("v2");
+  await page.locator("#create-input-note").check();
+  await page.locator("#create-note-text").fill("Unpublished single-use device-bound draft");
+  await page.locator("#create-mode-standard").check();
+  await page.locator("#create-prot-password").check();
+  await page.locator("#create-pw").fill(orphanPw);
+  await page.locator("#create-pw-confirm").fill(orphanPw);
+  await page.locator("#create-expiration-mode").selectOption("single-use");
+  await page.locator("#create-device-bound").selectOption("device-bound");
+  await page.locator("#create-submit-btn").click();
+  await page.getByText(/Structurally Verified \(GENV v2\)/i).first().waitFor({ timeout: 45_000 });
+  assert.equal(
+    (await getPolicyRecordKeys(page)).length,
+    1,
+    "Sealing a device-bound single-use envelope must register 1 local policy key before download",
+  );
+
+  // Do NOT download -> modify a field -> orphan policy key MUST be purged immediately
+  await page.locator("#create-note-text").fill("Unpublished single-use device-bound draft — edited");
+  assert.equal(
+    (await getPolicyRecordKeys(page)).length,
+    0,
+    "Modifying a Create field without downloading MUST purge orphaned ge_policy_v1:<id> keys",
+  );
+
+  // Seal again without downloading -> Clear Session -> orphan policy key MUST also be purged
+  await page.locator("#create-submit-btn").click();
+  await page.getByText(/Structurally Verified \(GENV v2\)/i).first().waitFor({ timeout: 45_000 });
+  assert.equal((await getPolicyRecordKeys(page)).length, 1, "Re-sealing must register 1 local policy key");
+  await page.getByRole("button", { name: "Clear Session" }).click();
+  assert.equal(
+    (await getPolicyRecordKeys(page)).length,
+    0,
+    "Clear Session without downloading MUST purge orphaned ge_policy_v1:<id> keys",
+  );
+
+  // 5a. Single-use (maxExtractions = 1) device-bound WITH Download -> key retained -> opens once -> 2nd fails closed ENVELOPE_EXPIRED
   const singleUsePw = "single-use-e2e-password-2026";
   const singleUseNote = "Burn-after-1-read device-bound note";
   const singleUsePath = join(fixtureDir, `${browserName}-single-use.genv`);
@@ -1179,6 +1322,17 @@ async function runSuiteForBrowser(
     deviceBound: true,
     targetPath: singleUsePath,
   });
+  assert.equal(
+    (await getPolicyRecordKeys(page)).length,
+    1,
+    "Downloading a sealed device-bound envelope must retain its ge_policy_v1:<id> key",
+  );
+  await page.getByRole("button", { name: "Clear Session" }).click();
+  assert.equal(
+    (await getPolicyRecordKeys(page)).length,
+    1,
+    "Clear Session AFTER Download must retain the downloaded envelope's ge_policy_v1:<id> key",
+  );
 
   await page.locator('button.nav-btn[data-view="open"]').click();
   await page.locator("#open-file-dropzone").setInputFiles(singleUsePath);
@@ -1192,6 +1346,61 @@ async function runSuiteForBrowser(
   // 2nd open attempt MUST fail closed with ENVELOPE_EXPIRED
   await page.locator('[data-panel="open"]').getByRole("button", { name: /Authenticate & Decrypt Locally/i }).click();
   await page.locator('[data-panel="open"]').getByText(/ENVELOPE_EXPIRED/i).first().waitFor({ timeout: 25_000 });
+
+  // 5a-bis. Composable Expiration Controls: combine single-use + companion time expiry (and check reverse duration + max UI)
+  await page.getByRole("button", { name: "Clear Session" }).click();
+  const composablePw = "composable-policy-e2e-pw-2026";
+  const composableNote = `Composable single-use + 24h time expiry secret (${browserName})`;
+  const composablePath = join(fixtureDir, `${browserName}-composable-policy.genv`);
+  await page.locator('button.nav-btn[data-view="create"]').click();
+  await page.locator("#create-protocol-version").selectOption("v2");
+  // Verify duration -> companion max-extractions controls appear cleanly
+  await page.locator("#create-expiration-mode").selectOption("duration");
+  await page.locator("#create-companion-max-enabled").waitFor({ state: "visible", timeout: 5_000 });
+  await page.locator("#create-companion-max-enabled").check();
+  await page.locator("#create-companion-max-count").waitFor({ state: "visible", timeout: 5_000 });
+  // Combine single-use + companion 24h time expiry + device-bound and seal
+  await page.locator("#create-expiration-mode").selectOption("single-use");
+  await page.locator("#create-companion-time-enabled").waitFor({ state: "visible", timeout: 5_000 });
+  await page.locator("#create-companion-time-enabled").check();
+  await page.locator("#create-companion-time-mode").waitFor({ state: "visible", timeout: 5_000 });
+  await page.locator("#create-companion-time-mode").selectOption("duration");
+  await page.locator("#create-expiration-preset").selectOption("24h");
+  await page.locator("#create-device-bound").selectOption("device-bound");
+  await page.locator("#create-input-note").check();
+  await page.locator("#create-note-text").fill(composableNote);
+  await page.locator("#create-mode-standard").check();
+  await page.locator("#create-prot-password").check();
+  await page.locator("#create-pw").fill(composablePw);
+  await page.locator("#create-pw-confirm").fill(composablePw);
+  await page.locator("#create-submit-btn").click();
+  await page.getByText(/Structurally Verified \(GENV v2\)/i).first().waitFor({ timeout: 45_000 });
+  await downloadProtectedCreateOutput(page, composablePath);
+
+  await page.locator('button.nav-btn[data-view="open"]').click();
+  await page.locator("#open-file-dropzone").setInputFiles(composablePath);
+  await page.locator('[data-panel="open"]').getByText(/GENV v2/i).first().waitFor({ timeout: 15_000 });
+  await page.locator("#open-envelope-password").fill(composablePw);
+  await page.locator('[data-panel="open"]').getByRole("button", { name: /Authenticate & Decrypt Locally/i }).click();
+  await page.locator('[data-panel="open"]').getByText(/Authenticated & Decrypted Locally/i).first().waitFor({ timeout: 30_000 });
+  assert.equal(await page.locator('[data-panel="open"] pre.code-block').first().textContent(), composableNote);
+  const composableExpiryCell = (
+    await page.locator("#open-policy-summary tr", { hasText: "Expiration Time (UTC)" }).locator("td").textContent()
+  ).trim();
+  const composableLimitCell = (
+    await page.locator("#open-policy-summary tr", { hasText: "Local Extraction Limit" }).locator("td").textContent()
+  ).trim();
+  assert.match(
+    composableExpiryCell,
+    /\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC/,
+    `Composable policy summary must show UTC expiration time, got: ${composableExpiryCell}`,
+  );
+  assert.match(
+    composableLimitCell,
+    /1 of 1 used/i,
+    `Composable policy summary must show extraction count, got: ${composableLimitCell}`,
+  );
+  console.log(`  [${browserName}] H1 Orphan Policy Cleanup + Composable Expiration (Time + Extraction Limit) PASSED`);
 
   // 5b. Concurrent 2-tab race on a fresh maxExtractions = 1 device-bound envelope
   await page.getByRole("button", { name: "Clear Session" }).click();
@@ -1778,6 +1987,15 @@ async function runSuiteForBrowser(
   assert.equal(i2pCaps.caches, "undefined", "I2P simulation must remove globalThis.caches");
   assert.equal(i2pCaps.randomUUID, "undefined", "I2P simulation must remove crypto.randomUUID");
 
+  // Wave 2: Verify Plain-HTTP pure-JS AES-256-GCM timing notice & one-click switch CTA appear in Create
+  const i2pCreatePanel = i2pPage.locator('[data-panel="create"]');
+  await i2pCreatePanel
+    .getByText(/Plain-HTTP Context — Pure-JS AES-256-GCM Active/i)
+    .first()
+    .waitFor({ state: "visible", timeout: 10_000 });
+  const i2pSwitchXchachaBtn = i2pCreatePanel.getByRole("button", { name: /^Switch to XChaCha20-Poly1305$/ });
+  await i2pSwitchXchachaBtn.waitFor({ state: "visible", timeout: 5_000 });
+
   // Create GENV v2 AES-256-GCM + PNG carrier + device-bound policy over nested HTTP subpath
   const i2pPw = "i2p-eepsite-http-only-pw-2026";
   const i2pNote = `I2P HTTP-only nested subpath GENV v2 AES-256-GCM device-bound payload (${browserName})`;
@@ -1787,7 +2005,7 @@ async function runSuiteForBrowser(
   await i2pPage.locator("#create-note-text").fill(i2pNote);
   await i2pPage.locator("#create-mode-stego").check();
   await i2pPage.locator("#create-png-carrier").setInputFiles(gpsJpegPath);
-  await i2pPage.locator('[data-panel="create"]').getByText(/400 × 300/i).first().waitFor({ timeout: 15_000 });
+  await i2pCreatePanel.getByText(/400 × 300/i).first().waitFor({ timeout: 15_000 });
   await i2pPage.locator("#create-carrier-format").selectOption("png");
   await i2pPage.locator("#create-pw").fill(i2pPw);
   await i2pPage.locator("#create-pw-confirm").fill(i2pPw);
@@ -1795,7 +2013,7 @@ async function runSuiteForBrowser(
   await i2pPage.locator("#create-device-bound").selectOption("device-bound");
 
   await i2pPage.locator("#create-submit-btn").click();
-  await i2pPage.locator('[data-panel="create"]').getByText(/Verified Local Round-Trip/i).first().waitFor({ timeout: 60_000 });
+  await i2pCreatePanel.getByText(/Verified Local Round-Trip/i).first().waitFor({ timeout: 60_000 });
   const i2pPngPath = join(fixtureDir, `${browserName}-i2p-device-bound.png`);
   const i2pPngBytes = await downloadProtectedCreateOutput(i2pPage, i2pPngPath);
   assert.equal(i2pPngBytes.subarray(0, 8).toString("hex"), "89504e470d0a1a0a", "I2P PNG carrier invalid magic");
@@ -1805,20 +2023,36 @@ async function runSuiteForBrowser(
   await i2pPage.locator("#create-device-bound").selectOption("portable");
   await i2pPage.locator("#create-carrier-format").selectOption("jpeg");
   await i2pPage.locator("#create-submit-btn").click();
-  await i2pPage.locator('[data-panel="create"]').getByText(/Verified Local Round-Trip/i).first().waitFor({ timeout: 60_000 });
+  await i2pCreatePanel.getByText(/Verified Local Round-Trip/i).first().waitFor({ timeout: 60_000 });
   const i2pJpegPath = join(fixtureDir, `${browserName}-i2p-portable.jpg`);
   const i2pJpegBytes = await downloadProtectedCreateOutput(i2pPage, i2pJpegPath);
   assert.equal(i2pJpegBytes.subarray(0, 3).toString("hex"), "ffd8ff", "I2P JPEG carrier invalid magic");
 
-  // Also create a BMP carrier using constant-time pure-JS XChaCha20-Poly1305 AEAD on the I2P non-secure context
+  // Click one-click "Switch to XChaCha20-Poly1305" CTA -> verify #create-aead switches & notice clears,
+  // then create a BMP carrier using the switched constant-time pure-JS XChaCha20-Poly1305 AEAD!
   await i2pPage.locator("#create-note-text").fill(i2pXchachaNote);
-  await i2pPage.locator('[data-panel="create"] details summary').filter({ hasText: /Advanced Encryption Options/i }).click();
-  await i2pPage.locator("#create-aead").selectOption("xchacha20-poly1305");
+  await i2pSwitchXchachaBtn.click();
+  assert.equal(
+    await i2pPage.locator("#create-aead").inputValue(),
+    "xchacha20-poly1305",
+    'One-click "Switch to XChaCha20-Poly1305" CTA must switch #create-aead to xchacha20-poly1305',
+  );
+  assert.equal(
+    await i2pCreatePanel.getByText(/Plain-HTTP Context — Pure-JS AES-256-GCM Active/i).count(),
+    0,
+    "Pure-JS AES-256-GCM notice must disappear after switching to XChaCha20-Poly1305",
+  );
+  await i2pCreatePanel.locator("details summary").filter({ hasText: /Advanced Encryption Options/i }).click();
+  assert.equal(
+    await i2pPage.locator("#create-aead").inputValue(),
+    "xchacha20-poly1305",
+    "Visible #create-aead dropdown must reflect xchacha20-poly1305 after one-click CTA switch",
+  );
   await i2pPage.locator("#create-carrier-format").selectOption("bmp");
   await i2pPage.locator("#create-resize-width").fill("240");
   await i2pPage.locator("#create-resize-height").fill("180");
   await i2pPage.locator("#create-submit-btn").click();
-  await i2pPage.locator('[data-panel="create"]').getByText(/Verified Local Round-Trip/i).first().waitFor({ timeout: 60_000 });
+  await i2pCreatePanel.getByText(/Verified Local Round-Trip/i).first().waitFor({ timeout: 60_000 });
   const i2pBmpPath = join(fixtureDir, `${browserName}-i2p-xchacha.bmp`);
   const i2pBmpBytes = await downloadProtectedCreateOutput(i2pPage, i2pBmpPath);
   assert.equal(i2pBmpBytes.subarray(0, 2).toString("ascii"), "BM", "I2P BMP carrier invalid magic");
@@ -1964,6 +2198,113 @@ async function runSuiteForBrowser(
   console.log(`  [${browserName}] GhostPay Create -> Open -> Pin -> Bit-Exact Export PASSED`);
 
   // -------------------------------------------------------------------------
+  // 9b. Open -> GhostPay Single-Use Ephemeral Handoff (Wave 2)
+  //     Consume single-use device-bound GhostPay .genv in Open -> Switch to GhostPay Tab ->
+  //     pre-populated (valid signature, pin, bit-exact export) WITHOUT 2nd extraction -> Clear Session wipes cleanly!
+  // -------------------------------------------------------------------------
+  await page.getByRole("button", { name: "Clear Session" }).click();
+  const gpHandoffPw = "ghostpay-single-use-handoff-pw-2026";
+  const gpHandoff = await buildSingleUseDeviceBoundGhostPayEnvelope(gprBytes, gpHandoffPw);
+  const gpHandoffEnvPath = join(fixtureDir, `${browserName}-ghostpay-single-use-handoff.genv`);
+  writeFileSync(gpHandoffEnvPath, gpHandoff.envelopeBytes);
+
+  // Seed the sealed envelope's local device wrapping key & HWM record in localStorage
+  await page.evaluate(
+    ({ storageKey, storageValue, hwmKey, hwmValue }) => {
+      localStorage.setItem(hwmKey, hwmValue);
+      localStorage.setItem(storageKey, storageValue);
+    },
+    gpHandoff,
+  );
+
+  // Open in Open tab (consumes the 1 allowed extraction and deletes local DWK)
+  await page.locator('button.nav-btn[data-view="open"]').click();
+  await page.locator("#open-file-dropzone").setInputFiles(gpHandoffEnvPath);
+  await page.locator('[data-panel="open"]').getByText(/GENV v2/i).first().waitFor({ timeout: 15_000 });
+  await page.locator("#open-envelope-password").fill(gpHandoffPw);
+  await page.locator('[data-panel="open"]').getByRole("button", { name: /Authenticate & Decrypt Locally/i }).click();
+  await page.locator('[data-panel="open"]').getByText(/Authenticated & Decrypted Locally/i).first().waitFor({ timeout: 30_000 });
+  await page.locator("#open-policy-summary").getByText(/1 of 1 used/i).first().waitFor({ timeout: 10_000 });
+  await page.locator('[data-panel="open"]').getByText(/GhostPay Cross-View Safety Inspection/i).first().waitFor({ timeout: 15_000 });
+  await page.locator('[data-panel="open"]').getByText(/Valid Self-Signature/i).first().waitFor({ timeout: 15_000 });
+
+  // Verify the single extraction consumed & deleted the DWK in localStorage
+  const consumedRecord = await page.evaluate((k) => {
+    const raw = localStorage.getItem(k);
+    return raw ? JSON.parse(raw) : null;
+  }, gpHandoff.storageKey);
+  assert.equal(consumedRecord?.usedCount, 1, "Single-use GhostPay open must consume usedCount=1");
+  assert.equal(consumedRecord?.deviceKeyHex, undefined, "Single-use GhostPay open must delete local DWK");
+
+  // Click "Switch to GhostPay Tab" -> GhostPay -> Open MUST be pre-populated WITHOUT a 2nd extraction!
+  await page.locator('[data-panel="open"]').getByRole("button", { name: /^Switch to GhostPay Tab$/ }).click();
+  await page.locator("#gp-panel-open").waitFor({ state: "visible", timeout: 10_000 });
+  await page
+    .locator("#gp-panel-open")
+    .getByText(/Loaded Already-Decrypted GhostPay Artifact From Open Tab/i)
+    .first()
+    .waitFor({ timeout: 15_000 });
+  await page.locator("#gp-panel-open").getByText(/Valid Self-Signature/i).first().waitFor({ timeout: 15_000 });
+  await page.locator("#gp-open-policy-summary").getByText(/1 of 1 used/i).first().waitFor({ timeout: 10_000 });
+
+  // Apply out-of-band pinned signer live & export bit-for-bit unmodified artifact
+  await page.locator("#gp-open-pinned-signer").fill(signerHex);
+  await page.locator("#gp-panel-open").getByText(/Matches Your Pinned Signer Key/i).first().waitFor({ timeout: 10_000 });
+  const [gpHandoffExportDl] = await Promise.all([
+    page.waitForEvent("download"),
+    (async () => {
+      await page.locator("#gp-panel-open").getByRole("button", { name: /Export Unmodified File for GhostPay Review/i }).click();
+      await page.locator("dialog.ge-dialog[open]").getByRole("button", { name: /Export/i }).click();
+    })(),
+  ]);
+  const gpHandoffExportPath = join(fixtureDir, `${browserName}-handoff-exported-gpr.json`);
+  await gpHandoffExportDl.saveAs(gpHandoffExportPath);
+  assert.deepEqual(
+    readFileSync(gpHandoffExportPath),
+    gprBytes,
+    "Handed-off GhostPay export MUST be bit-for-bit unmodified",
+  );
+
+  // Clear Session MUST immediately wipe the handed-off artifact & pin from GhostPay -> Open
+  await page.getByRole("button", { name: "Clear Session" }).click();
+  assert.equal(
+    await page.locator("#gp-panel-open").getByText(/Loaded Already-Decrypted GhostPay Artifact From Open Tab/i).count(),
+    0,
+    "Clear Session must wipe handed-off GhostPay artifact notice",
+  );
+  assert.equal(
+    await page.locator("#gp-panel-open").getByText(/Matches Your Pinned Signer Key/i).count(),
+    0,
+    "Clear Session must wipe handed-off GhostPay verification card",
+  );
+  assert.equal(
+    await page.locator("#gp-open-policy-summary").count(),
+    0,
+    "Clear Session must wipe handed-off GhostPay policy summary",
+  );
+  assert.equal(
+    await page.locator("#gp-open-pinned-signer").inputValue(),
+    "",
+    "Clear Session must clear pinned signer input",
+  );
+
+  // Confirm single-use stayed consumed (a 2nd open attempt in Open MUST fail closed ENVELOPE_EXPIRED)
+  await page.locator('button.nav-btn[data-view="open"]').click();
+  await page.locator("#open-file-dropzone").setInputFiles(gpHandoffEnvPath);
+  await page.locator('[data-panel="open"]').getByText(/GENV v2/i).first().waitFor({ timeout: 15_000 });
+  await page.locator("#open-envelope-password").fill(gpHandoffPw);
+  await page.locator('[data-panel="open"]').getByRole("button", { name: /Authenticate & Decrypt Locally/i }).click();
+  await page.locator('[data-panel="open"]').getByText(/ENVELOPE_EXPIRED/i).first().waitFor({ timeout: 25_000 });
+
+  // Wipe local policy storage cleanly prior to Section 10's zero-storage audit
+  await page.locator('button.nav-btn[data-view="verify"]').click();
+  await page.locator("#verify-wipe-all-policies-btn").click();
+  await page.locator("dialog.ge-dialog[open]").getByRole("button", { name: /Wipe All Local Policy & Keys/i }).click();
+  await page.locator("#verify-policy-manager-card").getByText(/All Local Policy & Keys Wiped/i).first().waitFor({ timeout: 10_000 });
+  assert.equal(await page.evaluate(() => localStorage.length), 0, "Post-handoff policy wipe must clear localStorage");
+  console.log(`  [${browserName}] Open -> GhostPay Single-Use Ephemeral Handoff (No 2nd Extraction + Pin + Bit-Exact Export + Clear Session) PASSED`);
+
+  // -------------------------------------------------------------------------
   // 10. Offline Help (26 topics + 4 SVGs + zero hash mutation) & About + Zero-Leak Audit
   // -------------------------------------------------------------------------
   blockAllNetwork = true;
@@ -2014,11 +2355,14 @@ async function runSuiteForBrowser(
       placementKey,
       keyedEnvPw,
       archivePw,
+      orphanPw,
       singleUsePw,
+      composablePw,
       racePw,
       revPw,
       sessPw,
       gpPw,
+      gpHandoffPw,
     ]) {
       assert.equal(line.includes(secret), false, "Console leaked a secret password!");
     }
@@ -2027,7 +2371,7 @@ async function runSuiteForBrowser(
 
   // -------------------------------------------------------------------------
   // 11. Mobile 375x812 & 320x568 (WCAG 2.2 AA Reflow) Zero-Overflow + Populated-State Overflow
-  //     on index.html (6 views) + extract.html
+  //     + >= 44px Touch Targets (.btn-help, button.chip, .help-toc-btn) on index.html (6 views) + extract.html
   // -------------------------------------------------------------------------
   blockAllNetwork = false;
   for (const vp of [
@@ -2035,10 +2379,38 @@ async function runSuiteForBrowser(
     { width: 320, height: 568, label: "320px" },
   ]) {
     await page.setViewportSize({ width: vp.width, height: vp.height });
+    let totalBtnHelp = 0;
+    let totalHelpTocBtn = 0;
     for (const viewId of ["create", "open", "verify", "ghostpay", "help", "about"]) {
       await page.locator(`button.nav-btn[data-view="${viewId}"]`).click();
-      await assertMobileAndA11y(page, `index.html:${viewId}@${vp.label}`);
+      const counts = await assertMobileAndA11y(page, `index.html:${viewId}@${vp.label}`);
+      totalBtnHelp += counts.btnHelp;
+      totalHelpTocBtn += counts.helpTocBtn;
     }
+    assert.ok(totalBtnHelp >= 1, `Expected >= 1 visible .btn-help target verified at ${vp.label}`);
+    assert.ok(totalHelpTocBtn >= 26, `Expected >= 26 visible .help-toc-btn targets verified at ${vp.label}`);
+
+    // Actively verify `button.chip` computed box meets >= 44x44px touch target under this mobile viewport
+    const chipRect = await page.evaluate(() => {
+      const main = document.querySelector("main#main-content");
+      if (!main) return null;
+      const probe = document.createElement("button");
+      probe.type = "button";
+      probe.className = "chip";
+      probe.textContent = "X";
+      main.appendChild(probe);
+      try {
+        const r = probe.getBoundingClientRect();
+        return { width: r.width, height: r.height };
+      } finally {
+        probe.remove();
+      }
+    });
+    assert.ok(
+      chipRect && chipRect.width >= 43.95 && chipRect.height >= 43.95,
+      `button.chip touch target must be >= 44x44px at ${vp.label}, got ${JSON.stringify(chipRect)}`,
+    );
+
     await extractPage.setViewportSize({ width: vp.width, height: vp.height });
     await assertMobileAndA11y(extractPage, `extract.html@${vp.label}`);
   }
@@ -2073,7 +2445,7 @@ async function runSuiteForBrowser(
   await page.frameLocator("#ge-extract-frame").getByText("Embedded Frame Blocked").first().waitFor({ timeout: 10_000 });
 
   console.log(
-    `  [${browserName}] Offline Help (26 topics), Zero-Storage/Leak Audit, Mobile 375px+320px Reflow (Empty+Populated), & Iframe Guard PASSED`,
+    `  [${browserName}] Offline Help (26 topics), Zero-Storage/Leak Audit, Mobile 375px+320px Reflow + >=44px Touch Targets, & Iframe Guard PASSED`,
   );
 
   await assertZeroCspViolations(page, `${browserName}:main`);
