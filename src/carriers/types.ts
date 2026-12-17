@@ -93,6 +93,12 @@ export interface CarrierInspection {
   };
   readonly metadataSummary: readonly MetadataField[];
   readonly exifOrientation?: number;
+  /** Whether a structurally valid Mode 0 (`standard`) `GES1`/`GEJ1` stego header was detected. */
+  readonly hasStandardStegoHeader?: boolean;
+  /** JPEG only: whether the carrier satisfies lossless Direct Huffman-Domain Path preconditions. */
+  readonly directPathEligible?: boolean;
+  /** Eligible embedding units (opaque pixels for PNG/BMP; eligible Y-AC DCT coeffs for JPEG). */
+  readonly eligibleUnits?: number;
 }
 
 export interface CarrierEmbedResult {

@@ -36,7 +36,7 @@ import {
   type GhostPayTrustStatus,
   type GhostPayUnlockedInspection,
 } from "../../ghostpay/index.js";
-import { isNonZeroPolicyIdHex } from "../../policy/index.js";
+import { isNonZeroPolicyIdHex, type OpenedPolicySummary } from "../../policy/index.js";
 import {
   AEAD_TAG_BYTES,
   APP_BMP_LIMITS,
@@ -59,6 +59,7 @@ import {
   err,
   formatBytes,
   ok,
+  sanitizeFilename,
   wipeBytes,
   type AeadSuite,
   type Argon2Preset,
@@ -89,7 +90,7 @@ import {
   triggerLocalDownload,
   type Child,
 } from "../dom.js";
-import type { AppSession } from "../state.js";
+import type { AppSession, GhostPayHandoffPayload } from "../state.js";
 
 // --- Boundary-safe Worker Types (derived without forbidden cross-module imports) ---
 
@@ -118,6 +119,7 @@ type OpenSourceFormat = QualifiedCarrierFormat | "genv";
 type CarrierExtractSummary = Pick<CarrierExtractResult, "format" | "bitsPerUnit" | "placementMode">;
 
 const MAX_ENVELOPE_FILE_BYTES = HARD_MAX_PAYLOAD_BYTES + MAX_ENVELOPE_OVERHEAD_BYTES;
+const MAX_KEY_BACKUP_BYTES = 65_536;
 const LARGE_PADDING_STEP = 65_536;
 const RIFF_MAGIC = [0x52, 0x49, 0x46, 0x46] as const;
 const WEBP_MAGIC = [0x57, 0x45, 0x42, 0x50] as const;
@@ -165,6 +167,12 @@ function formatUtcIso(unixSec: number): string {
     return `${unixSec} (Unix seconds)`;
   }
   return date.toISOString();
+}
+
+function formatUtcMillis(epochMs: number): string {
+  const date = new Date(epochMs);
+  if (Number.isNaN(date.getTime())) return String(epochMs);
+  return date.toISOString().replace("T", " ").replace(/\.\d{3}Z$/, " UTC");
 }
 
 function matchesMagic(bytes: Uint8Array, magic: readonly number[], offset = 0): boolean {
@@ -378,11 +386,13 @@ function renderGhostPaySummaryCard(opts: SummaryCardOptions): HTMLElement {
     ),
   );
 
-  const card = el("section", { class: "card stack", "aria-live": "polite" }, titleRow);
+  const card = el("section", { class: "card stack" }, titleRow);
 
   // Mandatory trust disclosure notice (especially prominent in Open view).
   card.appendChild(
-    createNotice("warn", "Verification & Payment Boundary", GHOSTPAY_TRUST_DISCLOSURE),
+    createNotice("warn", "Verification & Payment Boundary", GHOSTPAY_TRUST_DISCLOSURE, {
+      live: false,
+    }),
   );
 
   // Critical signature / lock / chain / token / expiry warnings.
@@ -487,6 +497,9 @@ function renderGhostPaySummaryCard(opts: SummaryCardOptions): HTMLElement {
         placeholder: "Enter the GhostPay A256GCM-PW passphrase to inspect full fields...",
         showStrength: false,
         showGenerator: false,
+        onSubmit: () => {
+          unlockCallback(inlinePwField.getValue());
+        },
       });
       if (opts.registerInlinePasswordField) {
         opts.registerInlinePasswordField(inlinePwField);
@@ -724,22 +737,27 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
     ),
   );
 
-  const isolationBanner = createNotice("info", "Strict Privacy & Wallet Isolation", [
-    el(
-      "p",
-      undefined,
-      "GhostEnvelope is strictly data-only: zero GhostPay wallet access, zero transaction signing, zero RPC or network calls, and zero auto-payment. All secp256k1 signature verification and encryption run 100% locally in Web Workers, and exported files preserve bit-for-bit original bytes for independent review inside GhostPay.",
-    ),
-    el(
-      "div",
-      { class: "row" },
-      el("span", { class: "small muted" }, "GhostPay guides:"),
-      helpButton("help-ghostpay-create", "How to Create a GhostPay Invoice Envelope", onHelp),
-      el("span", { class: "small" }, "Create Guide"),
-      helpButton("help-ghostpay-open", "How to Open and Verify a GhostPay Envelope", onHelp),
-      el("span", { class: "small" }, "Open & Verify Guide"),
-    ),
-  ]);
+  const isolationBanner = createNotice(
+    "info",
+    "Strict Privacy & Wallet Isolation",
+    [
+      el(
+        "p",
+        undefined,
+        "GhostEnvelope is strictly data-only: zero GhostPay wallet access, zero transaction signing, zero RPC or network calls, and zero auto-payment. All secp256k1 signature verification and encryption run 100% locally in Web Workers, and exported files preserve bit-for-bit original bytes for independent review inside GhostPay.",
+      ),
+      el(
+        "div",
+        { class: "row" },
+        el("span", { class: "small muted" }, "GhostPay guides:"),
+        helpButton("help-ghostpay-create", "How to Create a GhostPay Invoice Envelope", onHelp),
+        el("span", { class: "small" }, "Create Guide"),
+        helpButton("help-ghostpay-open", "How to Open and Verify a GhostPay Envelope", onHelp),
+        el("span", { class: "small" }, "Open & Verify Guide"),
+      ),
+    ],
+    { live: false },
+  );
 
   // --- Accessible 2-Tab Sub-View Switcher ---
   const createTabBtn = el(
@@ -894,7 +912,7 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
     id: "gp-create-artifact-file",
     label: "Import GhostPay file (ghostpay-request.gpr.json, SignedReceipt JSON, or .txt fragment)",
     hint: "Accepts .gpr.json, .json, or .txt (#gpi=v1. fragment). Max 24 KiB request / 64 KiB receipt.",
-    accept: ".json,.gpr.json,.txt",
+    accept: ".json,.txt,application/json,text/plain,*/*",
     multiple: false,
     onFiles: (files) => {
       const file = files[0];
@@ -1090,20 +1108,25 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
     },
   });
 
-  const pngRecompressionWarning = createNotice("warn", "PNG Steganography & Recompression Warning", [
-    el(
-      "p",
-      undefined,
-      "Concealing an encrypted envelope inside a PNG hides it from casual inspection only — it does NOT guarantee undetectability against forensic steganalysis. Sharing the PNG through recompressing platforms, resizing, screenshots, or JPEG/WebP conversion WILL destroy the embedded envelope.",
-    ),
-    el(
-      "div",
-      { class: "row" },
-      el("span", { class: "small muted" }, "Learn more:"),
-      helpButton("help-recompression", "Why image recompression destroys embedded data", onHelp),
-      helpButton("help-steganography", "What steganography does and does not protect", onHelp),
-    ),
-  ]);
+  const pngRecompressionWarning = createNotice(
+    "warn",
+    "PNG Steganography & Recompression Warning",
+    [
+      el(
+        "p",
+        undefined,
+        "Concealing an encrypted envelope inside a PNG hides it from casual inspection only — it does NOT guarantee undetectability against forensic steganalysis. Sharing the PNG through recompressing platforms, resizing, screenshots, or JPEG/WebP conversion WILL destroy the embedded envelope.",
+      ),
+      el(
+        "div",
+        { class: "row" },
+        el("span", { class: "small muted" }, "Learn more:"),
+        helpButton("help-recompression", "Why image recompression destroys embedded data", onHelp),
+        helpButton("help-steganography", "What steganography does and does not protect", onHelp),
+      ),
+    ],
+    { live: false },
+  );
 
   const createPngPanel = el(
     "div",
@@ -1836,9 +1859,13 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
     if (fmt !== "png") {
       wipeBytes(readRes.value);
       const msg =
-        fmt === "jpeg" || fmt === "webp"
-          ? "Lossy JPEG/WebP images cannot be used as steganographic carriers. Select a lossless PNG image."
-          : "Selected carrier file is not a valid PNG image.";
+        fmt === "jpeg"
+          ? "GhostPay Create currently supports lossless PNG carriers (GES1) only. Select a PNG image here, or seal a JPEG carrier (GEJ1) from the main Create tab."
+          : fmt === "bmp"
+            ? "GhostPay Create currently supports lossless PNG carriers (GES1) only. Select a PNG image here, or seal a BMP carrier (GES1) from the main Create tab."
+            : fmt === "webp"
+              ? "Lossy WebP images are not supported as steganographic carriers. Select a lossless PNG image."
+              : "Selected carrier file is not a valid PNG image.";
       createCarrierErrorBox.appendChild(
         createErrorNotice({ code: "UNSUPPORTED_FORMAT", reason: "NOT_PNG_CARRIER", message: msg }, onHelp),
       );
@@ -2163,7 +2190,7 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
 
     const card = el(
       "section",
-      { class: "card stack", "aria-live": "polite" },
+      { class: "card stack" },
       el(
         "div",
         { class: "card-title-row" },
@@ -2257,6 +2284,7 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
           class: "preview-img",
           src: createOrigPreviewUrl,
           alt: "Original lossless PNG carrier preview",
+          decoding: "async",
         }),
       ),
       el(
@@ -2267,13 +2295,14 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
           class: "preview-img",
           src: createOutPreviewUrl,
           alt: "Concealed lossless PNG output preview",
+          decoding: "async",
         }),
       ),
     );
 
     const card = el(
       "section",
-      { class: "card stack", "aria-live": "polite" },
+      { class: "card stack" },
       el(
         "div",
         { class: "card-title-row" },
@@ -2291,6 +2320,7 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
         "warn",
         "Do Not Recompress This Image",
         "Transfer this PNG strictly as an unmodified file attachment. Messaging image compression, resizing, screenshots, or format conversion will permanently corrupt the hidden envelope.",
+        { live: false },
       ),
       el("div", { class: "row" }, downloadBtn),
     );
@@ -2318,16 +2348,23 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
   let openExtractInfo: CarrierExtractSummary | null = null;
   let openInspection: GhostPayInspection | null = null;
   let openInlinePwHandle: PasswordFieldHandle | null = null;
+  let openKeyBackupBytes: Uint8Array | null = null;
+  let openKeyBackupName = "";
+  let handlingOwnPolicyAction = false;
 
   let openUnlockMode: UnlockMode = "password";
   let openFileSeq = 0;
   let openUnlockSeq = 0;
+  let openKeyBackupSeq = 0;
   let openInspectAbort: AbortController | null = null;
   let openUnlockAbort: AbortController | null = null;
   let openPassphraseAbort: AbortController | null = null;
+  let openKeyBackupAbort: AbortController | null = null;
   let openInspecting = false;
   let openUnlocking = false;
-  const isOpenBusy = (): boolean => openInspecting || openUnlocking;
+  let openKeyBackupUnlocking = false;
+  const isOpenBusy = (): boolean =>
+    openInspecting || openUnlocking || openKeyBackupUnlocking;
 
   const openInspectProgress = createProgressController();
   const openUnlockProgress = createProgressController();
@@ -2357,6 +2394,14 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
     }
   };
 
+  const wipeOpenKeyBackupState = (): void => {
+    if (openKeyBackupBytes) {
+      session.releaseSecretBuffer(openKeyBackupBytes);
+      openKeyBackupBytes = null;
+    }
+    openKeyBackupName = "";
+  };
+
   const clearOpenDecryptedState = (): void => {
     if (openOpenedEnvelope) {
       wipeOpenedEnvelope(openOpenedEnvelope);
@@ -2378,7 +2423,7 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
     id: "gp-open-envelope-file",
     label: "Select an encrypted .genv envelope or concealed .png / .jpg / .bmp carrier",
     hint: "Auto-detects GENV v1/v2 envelopes and PNG, BMP, or JPEG carriers via magic bytes.",
-    accept: ".genv,.png,.jpg,.jpeg,.bmp,image/png,image/jpeg,image/bmp",
+    accept: ".genv,.png,.jpg,.jpeg,.bmp,image/png,image/jpeg,image/bmp,*/*",
     multiple: false,
     onFiles: (files) => {
       const file = files[0];
@@ -2397,6 +2442,9 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
     placeholder: "Enter the keyed placement passphrase used when embedding...",
     showStrength: false,
     showGenerator: false,
+    onSubmit: () => {
+      if (!openUnlockBtn.disabled) openUnlockBtn.click();
+    },
   });
   const openPlacementKeyWrap = el("div", { hidden: true }, openPlacementKeyField.element);
   const openKeyedSection = el(
@@ -2455,6 +2503,9 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
     showStrength: false,
     showGenerator: false,
     onChange: () => updateOpenActionState(),
+    onSubmit: () => {
+      if (!openUnlockBtn.disabled) openUnlockBtn.click();
+    },
   });
 
   const openPrivKeyInput = el(
@@ -2491,7 +2542,7 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
     "aria-live": "polite",
   });
 
-  openPrivKeyInput.addEventListener("input", () => {
+  const syncOpenPrivKeyStatus = (): void => {
     const val = openPrivKeyInput.value.trim();
     clearChildren(openPrivKeyStatus);
     if (val.length === 0) {
@@ -2511,21 +2562,259 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
       openPrivKeyStatus.appendChild(createBadge("error", parsed.error.message));
     }
     updateOpenActionState();
+  };
+
+  openPrivKeyInput.addEventListener("input", syncOpenPrivKeyStatus);
+  openPrivKeyInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.isComposing && !openUnlockBtn.disabled) {
+      event.preventDefault();
+      openUnlockBtn.click();
+    }
   });
+
+  // Encrypted Key Backup (.gekey) sub-panel inside Private Key panel
+  const openGekeyFileInput = el("input", {
+    id: "gp-open-gekey-file",
+    type: "file",
+    class: "dropzone-input",
+    accept: ".gekey,*/*",
+    tabindex: "-1",
+    "aria-hidden": "true",
+  });
+  const openGekeyPickBtn = el(
+    "button",
+    { type: "button", class: "btn" },
+    "Load Encrypted Key Backup (.gekey)",
+  );
+  openGekeyPickBtn.addEventListener("click", () => {
+    openGekeyFileInput.click();
+  });
+
+  const openGekeySelectedText = el(
+    "span",
+    { class: "small muted", role: "status", "aria-live": "polite" },
+    "No .gekey backup loaded.",
+  );
+
+  const openGekeyPasswordField = createPasswordField({
+    id: "gp-open-gekey-password",
+    label: "Key Backup Password (.gekey)",
+    placeholder: "Enter password that protects this .gekey backup...",
+    showStrength: false,
+    showGenerator: false,
+    onSubmit: () => {
+      if (!openGekeyUnlockBtn.disabled) openGekeyUnlockBtn.click();
+    },
+  });
+
+  const openGekeyUnlockBtn = el(
+    "button",
+    { type: "button", class: "btn", disabled: true },
+    "Unlock Key Backup Into Memory",
+  );
+  const openGekeyStatusArea = el("div", { class: "stack" });
+  const openGekeyUnlockArea = el(
+    "div",
+    { class: "stack", hidden: true },
+    openGekeyPasswordField.element,
+    el("div", { class: "row" }, openGekeyUnlockBtn),
+  );
+
+  const stageOpenKeyBackupBytes = (bytes: Uint8Array, filename: string): void => {
+    openKeyBackupSeq++;
+    openKeyBackupAbort?.abort();
+    openKeyBackupAbort = null;
+    const wasUnlocking = openKeyBackupUnlocking;
+    if (wasUnlocking) {
+      openUnlockProgress.reset();
+      openKeyBackupUnlocking = false;
+    }
+    wipeOpenKeyBackupState();
+    clearChildren(openGekeyStatusArea);
+
+    if (!matchesMagic(bytes, GEKB_MAGIC)) {
+      wipeBytes(bytes);
+      openGekeySelectedText.textContent = "No .gekey backup loaded.";
+      openGekeyUnlockArea.hidden = true;
+      openGekeyUnlockBtn.disabled = true;
+      openGekeyStatusArea.appendChild(
+        createNotice(
+          "error",
+          "Invalid Key Backup File",
+          "Selected file does not start with the GEKB v1 header required for encrypted .gekey backups.",
+        ),
+      );
+      if (wasUnlocking) updateOpenActionState();
+      return;
+    }
+
+    openKeyBackupBytes = bytes;
+    session.trackSecretBuffer(openKeyBackupBytes);
+    openKeyBackupName = sanitizeFilename(filename, "key-backup.gekey");
+    openGekeySelectedText.textContent = `${openKeyBackupName} (${formatBytes(bytes.byteLength)}) ready to unlock.`;
+    openGekeyUnlockArea.hidden = false;
+    openGekeyUnlockBtn.disabled = isOpenBusy();
+    if (wasUnlocking) updateOpenActionState();
+  };
+
+  openGekeyFileInput.addEventListener("change", () => {
+    const file = openGekeyFileInput.files?.[0];
+    openGekeyFileInput.value = "";
+    if (!file) return;
+    if (file.size === 0 || file.size > MAX_KEY_BACKUP_BYTES) {
+      clearChildren(openGekeyStatusArea);
+      openGekeyStatusArea.appendChild(
+        createNotice(
+          "error",
+          "Invalid Key Backup Size",
+          "A valid GEKB v1 .gekey backup is exactly 103 bytes.",
+        ),
+      );
+      return;
+    }
+    const gen = clearGeneration;
+    void readFileAsBytes(file, MAX_KEY_BACKUP_BYTES)
+      .then((bytes) => {
+        if (gen !== clearGeneration) {
+          wipeBytes(bytes);
+          return;
+        }
+        stageOpenKeyBackupBytes(bytes, file.name);
+      })
+      .catch(() => {
+        if (gen !== clearGeneration) return;
+        clearChildren(openGekeyStatusArea);
+        openGekeyStatusArea.appendChild(
+          createNotice(
+            "error",
+            "Key Backup Read Failed",
+            "Could not read the selected .gekey file locally.",
+          ),
+        );
+      });
+  });
+
+  openGekeyUnlockBtn.addEventListener("click", () => {
+    if (!openKeyBackupBytes || isOpenBusy()) return;
+    const backupPw = openGekeyPasswordField.getValue();
+    clearChildren(openGekeyStatusArea);
+
+    if (backupPw.length === 0) {
+      openGekeyStatusArea.appendChild(
+        createNotice(
+          "warn",
+          "Backup Password Required",
+          "Enter the password that protects this .gekey backup.",
+        ),
+      );
+      return;
+    }
+
+    const backupSnapshot = openKeyBackupBytes;
+    const gen = clearGeneration;
+    const myBackupSeq = ++openKeyBackupSeq;
+    const abortCtrl = new AbortController();
+    openKeyBackupAbort = abortCtrl;
+    openKeyBackupUnlocking = true;
+    openGekeyUnlockBtn.disabled = true;
+    updateOpenActionState();
+
+    const progressSignal = openUnlockProgress.start(
+      "Unlocking encrypted .gekey backup via Argon2id...",
+    );
+    const onProgressAbort = (): void => abortCtrl.abort();
+    progressSignal.addEventListener("abort", onProgressAbort, { once: true });
+
+    void workerClient
+      .importKeyBackup(backupSnapshot, backupPw, {
+        signal: abortCtrl.signal,
+        onProgress: (pct, stage) => {
+          if (myBackupSeq === openKeyBackupSeq && gen === clearGeneration) {
+            openUnlockProgress.update(pct, formatStageLabel(stage, pct));
+          }
+        },
+      })
+      .then((res) => {
+        progressSignal.removeEventListener("abort", onProgressAbort);
+        if (myBackupSeq !== openKeyBackupSeq || gen !== clearGeneration) {
+          if (res.ok) wipeBytes(res.value.privateKey);
+          return;
+        }
+        if (openKeyBackupAbort === abortCtrl) openKeyBackupAbort = null;
+        openUnlockProgress.finish();
+        openKeyBackupUnlocking = false;
+
+        if (!res.ok) {
+          openGekeyUnlockBtn.disabled = openKeyBackupBytes === null;
+          if (res.error.code === "CANCELLED") {
+            openGekeyStatusArea.appendChild(
+              createNotice("info", "Cancelled", "Encrypted key backup unlock was cancelled."),
+            );
+          } else {
+            openGekeyStatusArea.appendChild(createErrorNotice(res.error, onHelp));
+          }
+          updateOpenActionState();
+          return;
+        }
+
+        const kp = res.value;
+        try {
+          openPrivKeyInput.value = kp.privateKeyEncoded;
+          setPrivKeyRevealed(false);
+          syncOpenPrivKeyStatus();
+        } finally {
+          wipeBytes(kp.privateKey);
+        }
+
+        openGekeyPasswordField.clear();
+        wipeOpenKeyBackupState();
+        openGekeySelectedText.textContent = "Key backup unlocked into volatile memory.";
+        openGekeyUnlockArea.hidden = true;
+        openGekeyUnlockBtn.disabled = true;
+
+        openGekeyStatusArea.appendChild(
+          createNotice(
+            "ok",
+            "Key Backup Unlocked",
+            `Private key loaded into volatile memory only (fingerprint ${kp.fingerprint}). Click Extract, Decrypt & Verify GhostPay Artifact below.`,
+          ),
+        );
+        updateOpenActionState();
+      });
+  });
+
+  const openGekeySection = el(
+    "div",
+    { class: "card stack" },
+    el(
+      "div",
+      { class: "row" },
+      el("strong", undefined, "Encrypted Private Key Backup (.gekey)"),
+      helpButton("help-recovery", "Encrypted private key backups and recovery", onHelp),
+    ),
+    el("div", { class: "row" }, openGekeyFileInput, openGekeyPickBtn, openGekeySelectedText),
+    openGekeyUnlockArea,
+    openGekeyStatusArea,
+  );
 
   const openPwPanel = el("div", { class: "stack" }, openPasswordField.element);
   const openPrivKeyPanel = el(
     "div",
-    { class: "field", hidden: true },
+    { class: "stack", hidden: true },
     el(
       "div",
-      { class: "row" },
-      el("label", { for: "gp-open-private-key" }, "Recipient Private Key (gesec1..., memory-only)"),
-      helpButton("help-recipient-keys", "Recipient private keys", onHelp),
+      { class: "field" },
+      el(
+        "div",
+        { class: "row" },
+        el("label", { for: "gp-open-private-key" }, "Recipient Private Key (gesec1..., memory-only)"),
+        helpButton("help-recipient-keys", "Recipient private keys", onHelp),
+      ),
+      openPrivKeyInput,
+      el("div", { class: "row" }, openPrivKeyToggle),
+      openPrivKeyStatus,
     ),
-    openPrivKeyInput,
-    el("div", { class: "row" }, openPrivKeyToggle),
-    openPrivKeyStatus,
+    openGekeySection,
   );
 
   const openPinnedSignerInput = el(
@@ -2563,9 +2852,11 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
     }
 
     if (
+      !isOpenBusy() &&
       openInspection &&
       openOpenedEnvelope &&
-      openInspection.trustStatus !== "encrypted-passphrase-locked"
+      openInspection.trustStatus !== "encrypted-passphrase-locked" &&
+      checkOpenEnvelopeNotExpired(openOpenedEnvelope)
     ) {
       const sigWasValid = openInspection.trustStatus !== "invalid-signature";
       const nextTrust = classifyUnlockedTrust(
@@ -2641,6 +2932,7 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
   function updateOpenActionState(): void {
     const busy = isOpenBusy();
     applyPinBtn.hidden = openInspection === null || busy;
+    openGekeyUnlockBtn.disabled = openKeyBackupBytes === null || busy;
 
     if (busy) {
       openUnlockBtn.disabled = true;
@@ -2649,7 +2941,10 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
 
     if (!openFileBytes || !openFileFormat) {
       openUnlockBtn.disabled = true;
-      openReadyHint.textContent = "Select a .genv envelope or concealed PNG, JPEG, or BMP carrier first.";
+      openReadyHint.textContent =
+        openOpenedEnvelope !== null
+          ? "Showing handed-off decrypted GhostPay artifact below. Select a new .genv or carrier file above to unlock another envelope."
+          : "Select a .genv envelope or concealed PNG, JPEG, or BMP carrier first.";
       return;
     }
 
@@ -2672,7 +2967,7 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
     } else {
       if (openPrivKeyInput.value.trim().length === 0) {
         openUnlockBtn.disabled = true;
-        openReadyHint.textContent = "Enter your memory-only gesec1... private key.";
+        openReadyHint.textContent = "Enter your memory-only gesec1... private key or unlock a .gekey backup.";
         return;
       }
     }
@@ -2685,36 +2980,7 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
 
   async function handleOpenFileSelected(file: File): Promise<void> {
     const seq = ++openFileSeq;
-    openUnlockSeq++;
     const gen = clearGeneration;
-
-    // Abort any prior in-flight Open inspection or unlock immediately.
-    openInspectAbort?.abort();
-    openInspectAbort = null;
-    openUnlockAbort?.abort();
-    openUnlockAbort = null;
-    openPassphraseAbort?.abort();
-    openPassphraseAbort = null;
-    openInspectProgress.reset();
-    openUnlockProgress.reset();
-    openPassphraseProgress.reset();
-    openInspecting = false;
-    openUnlocking = false;
-
-    clearChildren(openFileErrorBox);
-    clearChildren(openFileMetaBox);
-    clearOpenDecryptedState();
-    openKeyedSection.hidden = true;
-    openKeyedCheckbox.checked = false;
-    openPlacementKeyWrap.hidden = true;
-    openPlacementKeyField.clear();
-    openFileFormat = null;
-
-    if (openFileBytes) {
-      session.releaseSecretBuffer(openFileBytes);
-      openFileBytes = null;
-    }
-    updateOpenActionState();
 
     const readRes = await readFileBounded(
       file,
@@ -2726,7 +2992,9 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
       if (readRes.ok) wipeBytes(readRes.value);
       return;
     }
+
     if (!readRes.ok) {
+      clearChildren(openFileErrorBox);
       openFileErrorBox.appendChild(createErrorNotice(readRes.error, onHelp));
       updateOpenActionState();
       return;
@@ -2734,6 +3002,74 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
 
     const bytes = readRes.value;
     const fmt = detectFileFormat(bytes);
+
+    // Friendly handling for .gekey encrypted private key backups without clearing an already-loaded envelope
+    if (fmt === "gekb") {
+      clearChildren(openFileErrorBox);
+      if (bytes.byteLength > MAX_KEY_BACKUP_BYTES) {
+        wipeBytes(bytes);
+        openFileErrorBox.appendChild(
+          createNotice(
+            "error",
+            "Invalid Key Backup Size",
+            "A valid GEKB v1 .gekey backup is exactly 103 bytes.",
+          ),
+        );
+        return;
+      }
+      stageOpenKeyBackupBytes(bytes, file.name);
+      if (!openKeyRadio.disabled) {
+        openKeyRadio.checked = true;
+        syncOpenUnlockMode();
+      }
+      openFileErrorBox.appendChild(
+        createNotice(
+          "info",
+          "Encrypted Private Key Backup (.gekey) Staged",
+          openFileBytes !== null
+            ? "This GEKB v1 .gekey backup has been staged in the Private Key section below. Enter its backup password to unlock your gesec1... key into memory."
+            : "This GEKB v1 .gekey backup has been staged in the Private Key section below. Select your .genv or image carrier above, then unlock this backup in Section 2.",
+        ),
+      );
+      updateOpenActionState();
+      return;
+    }
+
+    openUnlockSeq++;
+    openKeyBackupSeq++;
+
+    // Abort any prior in-flight Open inspection, unlock, or key backup unlock immediately.
+    openInspectAbort?.abort();
+    openInspectAbort = null;
+    openUnlockAbort?.abort();
+    openUnlockAbort = null;
+    openPassphraseAbort?.abort();
+    openPassphraseAbort = null;
+    openKeyBackupAbort?.abort();
+    openKeyBackupAbort = null;
+    openInspectProgress.reset();
+    openUnlockProgress.reset();
+    openPassphraseProgress.reset();
+    openInspecting = false;
+    openUnlocking = false;
+    openKeyBackupUnlocking = false;
+
+    clearChildren(openFileErrorBox);
+    clearChildren(openFileMetaBox);
+    clearOpenDecryptedState();
+    openKeyedSection.hidden = true;
+    openKeyedCheckbox.checked = false;
+    openPlacementKeyWrap.hidden = true;
+    openPlacementKeyField.clear();
+    openFileFormat = null;
+    openPwRadio.disabled = false;
+    openKeyRadio.disabled = false;
+
+    if (openFileBytes) {
+      session.releaseSecretBuffer(openFileBytes);
+      openFileBytes = null;
+    }
+    updateOpenActionState();
 
     if (fmt === "webp") {
       wipeBytes(bytes);
@@ -2744,23 +3080,6 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
             reason: "LOSSY_IMAGE_UNSUPPORTED",
             message:
               "WebP is not currently a supported carrier format, and lossy WebP conversion destroys steganographic data. Use a PNG, BMP, or JPEG carrier or .genv file.",
-          },
-          onHelp,
-        ),
-      );
-      updateOpenActionState();
-      return;
-    }
-
-    if (fmt === "gekb") {
-      wipeBytes(bytes);
-      openFileErrorBox.appendChild(
-        createErrorNotice(
-          {
-            code: "UNSUPPORTED_FORMAT",
-            reason: "KEY_BACKUP_NOT_ENVELOPE",
-            message:
-              "This file is a GhostEnvelope encrypted key backup (.gekey / GEKB), not an encrypted GhostPay envelope.",
           },
           onHelp,
         ),
@@ -2936,14 +3255,19 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
           ]),
         );
 
-        // Pre-select matching unlock credential mode when unambiguous.
+        // Disable unavailable credential slots and auto-select matching unlock mode.
+        openPwRadio.disabled = !env.hasPasswordSlot;
+        openKeyRadio.disabled = env.recipientKeySlotCount === 0;
         if (env.hasPasswordSlot && env.recipientKeySlotCount === 0) {
           openPwRadio.checked = true;
-          syncOpenUnlockMode();
         } else if (!env.hasPasswordSlot && env.recipientKeySlotCount > 0) {
           openKeyRadio.checked = true;
-          syncOpenUnlockMode();
+        } else if (openPwRadio.checked && openPwRadio.disabled && !openKeyRadio.disabled) {
+          openKeyRadio.checked = true;
+        } else if (openKeyRadio.checked && openKeyRadio.disabled && !openPwRadio.disabled) {
+          openPwRadio.checked = true;
         }
+        syncOpenUnlockMode();
       }
     } finally {
       progressSignal.removeEventListener("abort", onProgressAbort);
@@ -2981,6 +3305,180 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
       return false;
     }
     return true;
+  }
+
+  function renderOpenPolicySection(
+    policy: OpenedPolicySummary,
+    opened: OpenedEnvelopeType,
+  ): HTMLElement {
+    const policyActionFeedback = el("div", { class: "stack" });
+
+    const enforcementClassLabel = policy.expireOnSessionEnd
+      ? "Session-Only (Device-Bound in Volatile Tab RAM — expires on Clear Session or tab close)"
+      : policy.isDeviceBound
+        ? "Device-Bound (Local Key Retained in This Browser Profile)"
+        : "Password-Portable (Best-Effort Local Policy — portable across devices unless expired)";
+
+    const expiryDesc =
+      policy.expiresAtMs > 0
+        ? `${formatUtcMillis(policy.expiresAtMs)} (evaluated locally against wall clock & high-water clock)`
+        : "No time expiration";
+
+    const extractionDesc =
+      policy.maxExtractions > 0
+        ? `${policy.usedExtractions} of ${policy.maxExtractions} used (${policy.remainingExtractions ?? 0} remaining in this browser profile)`
+        : "Unlimited";
+
+    const rows: HTMLTableRowElement[] = [
+      makeKvRow("Enforcement Class", enforcementClassLabel),
+      makeKvRow("Expiration Time (UTC)", expiryDesc),
+      makeKvRow("Local Extraction Limit", extractionDesc),
+    ];
+
+    const hasManageableId = isNonZeroPolicyIdHex(policy.policyIdHex);
+    if (hasManageableId) {
+      rows.push(makeKvRow("Opaque Policy ID", el("span", { class: "mono" }, policy.policyIdHex)));
+    }
+
+    const section = el(
+      "section",
+      { id: "gp-open-policy-summary", class: "card stack" },
+      el(
+        "div",
+        { class: "card-title-row" },
+        el("h3", undefined, "Expiration & Local Enforcement Policy"),
+        createBadge(
+          policy.expireOnSessionEnd || policy.isDeviceBound ? "info" : "ok",
+          policy.expireOnSessionEnd
+            ? "Session-Only"
+            : policy.isDeviceBound
+              ? "Device-Bound"
+              : "Password-Portable",
+        ),
+      ),
+      el("table", { class: "kv-table" }, el("tbody", undefined, ...rows)),
+    );
+
+    if (policy.remainingExtractions === 0) {
+      section.appendChild(
+        createNotice(
+          "warn",
+          "Final Allowed Extraction Reached",
+          policy.isDeviceBound
+            ? "This was the final allowed extraction in this browser profile. Its local device key has been deleted so subsequent openings are blocked."
+            : "This was the final allowed extraction tracked in this browser profile. Subsequent openings in this browser profile are blocked (password-portable copies on other devices keep independent local counters).",
+        ),
+      );
+    }
+
+    if (hasManageableId) {
+      const actionButtons: HTMLElement[] = [];
+
+      const revokeBtn = el(
+        "button",
+        {
+          id: "gp-open-revoke-locally-btn",
+          type: "button",
+          class: "btn btn-danger",
+        },
+        "Revoke Locally",
+      );
+      revokeBtn.addEventListener("click", () => {
+        const myGen = clearGeneration;
+        void showConfirmDialog({
+          title: "Revoke Envelope Locally?",
+          message:
+            "Block future openings of this envelope in this browser profile and wipe the currently displayed GhostPay artifact?",
+          details: [
+            `Opaque Policy ID: ${policy.policyIdHex}`,
+            policy.isDeviceBound
+              ? "Deletes any retained local device key AND marks this envelope revoked in this browser profile (assuming no external profile backup exists)."
+              : "Writes a non-secret local revocation tombstone to block opening in this browser profile only. This is NOT cryptographic erasure of password-portable file copies.",
+            "Currently displayed decrypted GhostPay details will be wiped immediately from memory.",
+          ],
+          confirmLabel: "Revoke Locally",
+          danger: true,
+        }).then((confirmed) => {
+          if (!confirmed || myGen !== clearGeneration || openOpenedEnvelope !== opened) return;
+          clearChildren(policyActionFeedback);
+          let res: ReturnType<typeof session.policyManager.revokePolicy>;
+          handlingOwnPolicyAction = true;
+          try {
+            res = session.policyManager.revokePolicy(policy.policyIdHex);
+          } finally {
+            handlingOwnPolicyAction = false;
+          }
+          if (!res.ok) {
+            policyActionFeedback.appendChild(createErrorNotice(res.error, onHelp));
+            return;
+          }
+          if (openOpenedEnvelope === opened) {
+            wipeOpenDecryptedForPolicyEvent(
+              "GhostPay Envelope Revoked Locally",
+              policy.isDeviceBound
+                ? "This envelope was revoked locally and its local device key was deleted. Decrypted GhostPay details were immediately wiped from memory."
+                : "A local revocation tombstone was saved for this browser profile (best-effort; not cryptographic erasure of external copies). Decrypted GhostPay details were immediately wiped from memory.",
+            );
+          }
+        });
+      });
+      actionButtons.push(revokeBtn);
+
+      if (policy.isDeviceBound && policy.remainingExtractions !== 0) {
+        const deleteKeyBtn = el(
+          "button",
+          {
+            id: "gp-open-delete-local-key-btn",
+            type: "button",
+            class: "btn btn-danger",
+          },
+          "Delete Local Key",
+        );
+        deleteKeyBtn.addEventListener("click", () => {
+          const myGen = clearGeneration;
+          void showConfirmDialog({
+            title: "Delete Local Device Key?",
+            message:
+              "Permanently delete the retained local device key for this envelope and wipe the currently displayed GhostPay artifact?",
+            details: [
+              `Opaque Policy ID: ${policy.policyIdHex}`,
+              policy.expireOnSessionEnd
+                ? "Zeros and removes the volatile session RAM key immediately."
+                : "Deletes the retained 32-byte device wrapping key from this browser profile immediately (subject to OS/profile backups).",
+              "Once deleted, this device-bound envelope cannot be reopened even with the password.",
+            ],
+            confirmLabel: "Delete Local Key",
+            danger: true,
+          }).then((confirmed) => {
+            if (!confirmed || myGen !== clearGeneration || openOpenedEnvelope !== opened) return;
+            clearChildren(policyActionFeedback);
+            let res: ReturnType<typeof session.policyManager.deleteDeviceKey>;
+            handlingOwnPolicyAction = true;
+            try {
+              res = session.policyManager.deleteDeviceKey(policy.policyIdHex);
+            } finally {
+              handlingOwnPolicyAction = false;
+            }
+            if (!res.ok) {
+              policyActionFeedback.appendChild(createErrorNotice(res.error, onHelp));
+              return;
+            }
+            if (openOpenedEnvelope === opened) {
+              wipeOpenDecryptedForPolicyEvent(
+                "Local Device Key Deleted",
+                "The local device key for this envelope has been deleted and decrypted GhostPay details were immediately wiped from memory.",
+              );
+            }
+          });
+        });
+        actionButtons.push(deleteKeyBtn);
+      }
+
+      section.appendChild(el("div", { class: "row" }, ...actionButtons));
+      section.appendChild(policyActionFeedback);
+    }
+
+    return section;
   }
 
   function renderOpenVerificationAndExport(
@@ -3036,6 +3534,8 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
         void handleOpenGhostPayPassphraseUnlock(passphrase);
       },
     });
+
+    const policySection = opened.policy ? renderOpenPolicySection(opened.policy, opened) : null;
 
     const exportFilename = canonicalExportFilename(inspection.artifactType);
     const isInvalidSig = inspection.trustStatus === "invalid-signature";
@@ -3108,8 +3608,175 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
       el("div", { class: "row" }, exportBtn),
     );
 
-    openResultContainer.append(summaryCard, exportCard);
+    if (policySection) {
+      openResultContainer.append(summaryCard, policySection, exportCard);
+    } else {
+      openResultContainer.append(summaryCard, exportCard);
+    }
     updateOpenActionState();
+  }
+
+  async function handleHandedOffGhostPayArtifact(handoff: GhostPayHandoffPayload): Promise<void> {
+    setActiveSubView("open");
+
+    const fileSeq = ++openFileSeq;
+    const unlockSeq = ++openUnlockSeq;
+    openKeyBackupSeq++;
+    const gen = clearGeneration;
+
+    openInspectAbort?.abort();
+    openInspectAbort = null;
+    openUnlockAbort?.abort();
+    openUnlockAbort = null;
+    openPassphraseAbort?.abort();
+    openPassphraseAbort = null;
+    openKeyBackupAbort?.abort();
+    openKeyBackupAbort = null;
+    openInspectProgress.reset();
+    openUnlockProgress.reset();
+    openPassphraseProgress.reset();
+    openInspecting = false;
+    openUnlocking = false;
+    openKeyBackupUnlocking = false;
+
+    clearChildren(openFileErrorBox);
+    clearChildren(openFileMetaBox);
+    clearOpenDecryptedState();
+    openDropzone.reset();
+    openKeyedSection.hidden = true;
+    openKeyedCheckbox.checked = false;
+    openPlacementKeyWrap.hidden = true;
+    openPlacementKeyField.clear();
+    openFileFormat = null;
+    openPwRadio.disabled = false;
+    openKeyRadio.disabled = false;
+
+    if (openFileBytes) {
+      session.releaseSecretBuffer(openFileBytes);
+      openFileBytes = null;
+    }
+
+    if (
+      handoff.policy &&
+      handoff.policy.expiresAtMs > 0 &&
+      session.policyManager.isPolicyExpiredNow(handoff.policy.expiresAtMs)
+    ) {
+      session.releaseSecretBuffer(handoff.payloadBytes);
+      openResultContainer.appendChild(
+        createNotice(
+          "warn",
+          "GhostPay Envelope Expired Locally",
+          "This envelope's authenticated expiration timestamp has now passed. The handed-off GhostPay artifact was immediately wiped from memory.",
+        ),
+      );
+      updateOpenActionState();
+      return;
+    }
+
+    const opened: OpenedEnvelopeType = {
+      authenticated: true,
+      kind: handoff.kind,
+      filename: handoff.filename,
+      mimeType: "application/json",
+      payload: handoff.payloadBytes,
+      aead: handoff.aead,
+      padded: handoff.padded,
+      ...(handoff.envelopeVersion !== undefined ? { envelopeVersion: handoff.envelopeVersion } : {}),
+      ...(handoff.policy ? { policy: handoff.policy } : {}),
+    };
+    trackOpenedEnvelope(opened);
+
+    openFileMetaBox.appendChild(
+      createNotice(
+        "info",
+        "Loaded Already-Decrypted GhostPay Artifact From Open Tab",
+        `Transferred "${sanitizeFilename(handoff.filename, "ghostpay-artifact.json")}" (${formatBytes(handoff.payloadBytes.byteLength)}) directly in tab memory — no second extraction required (single-use and max-extraction counters are preserved). Clear Session wipes this handoff immediately.`,
+      ),
+    );
+
+    if (opened.payload.byteLength > MAX_RECEIPT_JSON_BYTES) {
+      wipeOpenedEnvelope(opened);
+      openUnlockErrorBox.appendChild(
+        createErrorNotice(
+          {
+            code: "GHOSTPAY_VALIDATION_FAILED",
+            reason: "PAYLOAD_NOT_GHOSTPAY",
+            message:
+              "Handed-off payload exceeds GhostPay's 64 KiB artifact ceiling.",
+          },
+          onHelp,
+        ),
+      );
+      updateOpenActionState();
+      return;
+    }
+
+    const pinRaw = openPinnedSignerInput.value.trim();
+    const validPin = pinRaw.length > 0 && validatePinnedSigner(pinRaw).ok ? pinRaw : undefined;
+
+    const abortCtrl = new AbortController();
+    openUnlockAbort = abortCtrl;
+    openUnlocking = true;
+    updateOpenActionState();
+    const progressSignal = openUnlockProgress.start(
+      "Validating handed-off GhostPay artifact & secp256k1 signature...",
+    );
+    const onProgressAbort = (): void => abortCtrl.abort();
+    progressSignal.addEventListener("abort", onProgressAbort, { once: true });
+
+    const isCurrentJob = (): boolean =>
+      fileSeq === openFileSeq && unlockSeq === openUnlockSeq && gen === clearGeneration;
+
+    try {
+      const gpRes = await workerClient.inspectGhostPay(opened.payload, {
+        ...(validPin !== undefined ? { pinnedSigner: validPin } : {}),
+        signal: abortCtrl.signal,
+        onProgress: (pct, stage) => {
+          if (isCurrentJob()) {
+            openUnlockProgress.update(pct, formatStageLabel(stage, pct));
+          }
+        },
+      });
+
+      if (!isCurrentJob()) {
+        wipeOpenedEnvelope(opened);
+        if (gpRes.ok) wipeBytes(gpRes.value.rawCanonicalBytes);
+        return;
+      }
+
+      if (!gpRes.ok) {
+        wipeOpenedEnvelope(opened);
+        if (gpRes.error.code === "CANCELLED") {
+          openUnlockErrorBox.appendChild(
+            createNotice("info", "Operation Cancelled", "GhostPay verification was cancelled."),
+          );
+        } else {
+          openUnlockErrorBox.appendChild(createErrorNotice(gpRes.error, onHelp));
+        }
+        return;
+      }
+
+      openOpenedEnvelope = opened;
+      openExtractInfo = handoff.extractedFromCarrier ?? null;
+      openInspection = gpRes.value;
+      session.trackSecretBuffer(openInspection.rawCanonicalBytes);
+      renderOpenVerificationAndExport(openOpenedEnvelope, openInspection);
+    } finally {
+      progressSignal.removeEventListener("abort", onProgressAbort);
+      if (isCurrentJob()) {
+        if (openUnlockAbort === abortCtrl) openUnlockAbort = null;
+        openUnlockProgress.finish();
+        openUnlocking = false;
+        updateOpenActionState();
+      }
+    }
+  }
+
+  function consumePendingHandoff(): void {
+    if (session.getState().activeView !== "ghostpay") return;
+    const handoff = session.consumeGhostPayHandoff();
+    if (!handoff) return;
+    void handleHandedOffGhostPayArtifact(handoff);
   }
 
   async function handleOpenUnlock(): Promise<void> {
@@ -3249,6 +3916,20 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
           );
         } else {
           openUnlockErrorBox.appendChild(createErrorNotice(openRes.error, onHelp));
+          if (
+            openRes.error.code === "STORAGE_UNAVAILABLE" ||
+            openRes.error.reason === "POLICY_RECORD_CORRUPTED"
+          ) {
+            const jumpBtn = el(
+              "button",
+              { type: "button", class: "btn btn-primary" },
+              "Open Local Policy Manager",
+            );
+            jumpBtn.addEventListener("click", () => {
+              session.navigateToPolicyManager();
+            });
+            openUnlockErrorBox.appendChild(el("div", { class: "row" }, jumpBtn));
+          }
         }
         return;
       }
@@ -3468,6 +4149,7 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
 
   session.trackViewUnsubscribe(
     session.policyManager.subscribe((event) => {
+      if (handlingOwnPolicyAction) return;
       const opened = openOpenedEnvelope;
       if (!opened || !opened.policy) return;
 
@@ -3531,6 +4213,7 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
   session.trackViewUnsubscribe(
     session.subscribe(() => {
       syncModeVisibility();
+      consumePendingHandoff();
     }),
   );
 
@@ -3541,6 +4224,8 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
       createCarrierSeq++;
       openFileSeq++;
       openUnlockSeq++;
+      openKeyBackupSeq++;
+      handlingOwnPolicyAction = false;
 
       // 1. Abort all active worker operations immediately.
       createValidateAbort?.abort();
@@ -3553,6 +4238,8 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
       openUnlockAbort = null;
       openPassphraseAbort?.abort();
       openPassphraseAbort = null;
+      openKeyBackupAbort?.abort();
+      openKeyBackupAbort = null;
 
       createValidateProgress.reset();
       createCarrierProgress.reset();
@@ -3566,6 +4253,7 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
       createSealing = false;
       openInspecting = false;
       openUnlocking = false;
+      openKeyBackupUnlocking = false;
 
       // 2. Wipe and release all owned byte buffers & revoke tracked object URLs.
       if (createSourceBytes) {
@@ -3589,6 +4277,7 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
         openFileBytes = null;
       }
       openFileFormat = null;
+      wipeOpenKeyBackupState();
       clearOpenDecryptedState();
 
       // 3. Reset all form inputs, dropzones, and secret fields.
@@ -3618,11 +4307,19 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
       openKeyedCheckbox.checked = false;
       openPlacementKeyWrap.hidden = true;
       openPlacementKeyField.clear();
+      openPwRadio.disabled = false;
+      openKeyRadio.disabled = false;
       openPwRadio.checked = true;
       openPasswordField.clear();
       openPrivKeyInput.value = "";
       setPrivKeyRevealed(false);
       clearChildren(openPrivKeyStatus);
+      openGekeyFileInput.value = "";
+      openGekeyPasswordField.clear();
+      openGekeySelectedText.textContent = "No .gekey backup loaded.";
+      openGekeyUnlockArea.hidden = true;
+      openGekeyUnlockBtn.disabled = true;
+      clearChildren(openGekeyStatusArea);
       openPinnedSignerInput.value = "";
       clearChildren(openPinnedSignerStatus);
 
@@ -3645,10 +4342,11 @@ export function renderGhostPayView(session: AppSession): HTMLElement {
     }),
   );
 
-  // Initialize default UI hints & Beginner/Advanced visibility.
+  // Initialize default UI hints, Beginner/Advanced visibility & any pending Open -> GhostPay handoff.
   syncModeVisibility();
   updateCreateSealAvailability();
   updateOpenActionState();
+  consumePendingHandoff();
 
   return el("div", { class: "stack" }, viewHeader, isolationBanner, tablist, createPanel, openPanel);
 }

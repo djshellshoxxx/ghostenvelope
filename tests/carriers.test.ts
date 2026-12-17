@@ -772,4 +772,135 @@ describe("Unified CarrierAdapter registry, PNG/BMP/JPEG adapters, cross-format, 
     const exifRes = buildExifTiff({ make: "Test" }, { outputWidth: 100, outputHeight: 100 });
     expect(exifRes.ok).toBe(true);
   });
+
+  it("exposes hasStandardStegoHeader, directPathEligible, and eligibleUnits on CarrierInspection (MEDIUM F9) and supports strip-all on >4-IFD JPEGs (MEDIUM F10)", () => {
+    // Clean covers: hasStandardStegoHeader === false, eligibleUnits > 0
+    for (const [carrier, expectDirect] of [
+      [samplePng, undefined],
+      [sampleBmp, undefined],
+      [sampleJpeg, true],
+    ] as const) {
+      const insp = inspectCarrier(carrier);
+      expect(insp.ok).toBe(true);
+      if (!insp.ok) continue;
+      expect(insp.value.hasStandardStegoHeader).toBe(false);
+      expect(insp.value.eligibleUnits).toBeGreaterThan(0);
+      expect(insp.value.directPathEligible).toBe(expectDirect);
+    }
+
+    // Embedded Mode 0 (standard): hasStandardStegoHeader === true across PNG, BMP, JPEG
+    for (const [src, fmt] of [
+      [samplePng, "png"],
+      [sampleBmp, "bmp"],
+      [sampleJpeg, "jpeg"],
+    ] as const) {
+      const embStd = embedEnvelopeInCarrier(src, genvV1Bytes, { format: fmt });
+      expect(embStd.ok).toBe(true);
+      if (!embStd.ok) continue;
+      const inspStd = inspectCarrier(embStd.value.outputBytes);
+      expect(inspStd.ok).toBe(true);
+      if (inspStd.ok) {
+        expect(inspStd.value.hasStandardStegoHeader).toBe(true);
+        expect(inspStd.value.eligibleUnits).toBeGreaterThan(0);
+      }
+
+      // Embedded Mode 1 (keyed): hasStandardStegoHeader === false (plausibly indistinguishable from clean cover)
+      const embKeyed = embedEnvelopeInCarrier(src, genvV1Bytes, {
+        format: fmt,
+        placementKey: "carrier-inspect-key",
+      });
+      expect(embKeyed.ok).toBe(true);
+      if (!embKeyed.ok) continue;
+      const inspKeyed = inspectCarrier(embKeyed.value.outputBytes);
+      expect(inspKeyed.ok).toBe(true);
+      if (inspKeyed.ok) {
+        expect(inspKeyed.value.hasStandardStegoHeader).toBe(false);
+      }
+    }
+
+    // Unified embedEnvelopeInCarrier (strip-all) succeeds on a >4-IFD JPEG and allows maxDurationMs up to 90_000
+    const tiff5Ifds = new Uint8Array(8 + 5 * 6);
+    tiff5Ifds.set([0x49, 0x49, 0x2a, 0x00, 8, 0, 0, 0], 0);
+    for (let i = 0; i < 4; i++) {
+      tiff5Ifds[8 + i * 6 + 2] = (8 + (i + 1) * 6) & 0xff;
+    }
+    const exifHeader = new TextEncoder().encode("Exif\0\0");
+    const app1Payload = new Uint8Array(exifHeader.length + tiff5Ifds.length);
+    app1Payload.set(exifHeader, 0);
+    app1Payload.set(tiff5Ifds, exifHeader.length);
+    const segLen = app1Payload.length + 2;
+    const smartphoneJpeg = new Uint8Array(sampleJpeg.length + 4 + app1Payload.length);
+    smartphoneJpeg.set(sampleJpeg.subarray(0, 2), 0);
+    smartphoneJpeg[2] = 0xff;
+    smartphoneJpeg[3] = 0xe1;
+    smartphoneJpeg[4] = (segLen >>> 8) & 0xff;
+    smartphoneJpeg[5] = segLen & 0xff;
+    smartphoneJpeg.set(app1Payload, 6);
+    smartphoneJpeg.set(sampleJpeg.subarray(2), 6 + app1Payload.length);
+
+    // Inspect succeeds end-to-end on >4-IFD JPEG, flags sensitive JPEG:MalformedAPP1Exif, and disables direct path
+    const inspSmart = inspectCarrier(smartphoneJpeg);
+    expect(inspSmart.ok).toBe(true);
+    if (inspSmart.ok) {
+      expect(inspSmart.value.format).toBe("jpeg");
+      expect(inspSmart.value.directPathEligible).toBe(false);
+      const malField = inspSmart.value.metadataSummary.find(
+        (f) => f.key === "JPEG:MalformedAPP1Exif",
+      );
+      expect(malField).toBeDefined();
+      expect(malField?.sensitive).toBe(true);
+    }
+
+    // decodeCarrierToRgba8 also tolerates >4-IFD JPEG and wipes intermediate DCT blocks on success
+    const origFill = Int16Array.prototype.fill;
+    let wipedDctBlocksCount = 0;
+    Int16Array.prototype.fill = function (value: number, start?: number, end?: number) {
+      if (value === 0 && this.length >= 64) {
+        wipedDctBlocksCount++;
+      }
+      return origFill.call(this, value, start, end);
+    };
+    let decSmart;
+    try {
+      decSmart = decodeCarrierToRgba8(smartphoneJpeg);
+    } finally {
+      Int16Array.prototype.fill = origFill;
+    }
+    expect(decSmart.ok).toBe(true);
+    expect(wipedDctBlocksCount).toBeGreaterThanOrEqual(3);
+    if (decSmart.ok) {
+      expect(decSmart.value.sourceFormat).toBe("jpeg");
+      expect(decSmart.value.rgba.length).toBe(decSmart.value.width * decSmart.value.height * 4);
+    }
+
+    const embRes = embedEnvelopeInCarrier(smartphoneJpeg, genvV1Bytes, {
+      format: "jpeg",
+      maxDurationMs: 90_000,
+    });
+    expect(embRes.ok).toBe(true);
+    if (embRes.ok) {
+      expect(embRes.value.roundTripVerified).toBe(true);
+      const extRes = extractEnvelopeFromCarrier(embRes.value.outputBytes);
+      expect(extRes.ok).toBe(true);
+      if (extRes.ok) expect(extRes.value.envelopeBytes).toEqual(genvV1Bytes);
+
+      // Extract also succeeds when malformed >4-IFD APP1 is re-injected onto an embedded JPEG
+      const embeddedWithMalformedExif = new Uint8Array(
+        embRes.value.outputBytes.length + 4 + app1Payload.length,
+      );
+      embeddedWithMalformedExif.set(embRes.value.outputBytes.subarray(0, 2), 0);
+      embeddedWithMalformedExif[2] = 0xff;
+      embeddedWithMalformedExif[3] = 0xe1;
+      embeddedWithMalformedExif[4] = (segLen >>> 8) & 0xff;
+      embeddedWithMalformedExif[5] = segLen & 0xff;
+      embeddedWithMalformedExif.set(app1Payload, 6);
+      embeddedWithMalformedExif.set(
+        embRes.value.outputBytes.subarray(2),
+        6 + app1Payload.length,
+      );
+      const extMalRes = extractEnvelopeFromCarrier(embeddedWithMalformedExif);
+      expect(extMalRes.ok).toBe(true);
+      if (extMalRes.ok) expect(extMalRes.value.envelopeBytes).toEqual(genvV1Bytes);
+    }
+  });
 });

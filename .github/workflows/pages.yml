@@ -17,8 +17,12 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      sha256sums_b64: ${{ steps.record-sums.outputs.sha256sums_b64 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version-file: .nvmrc
@@ -32,13 +36,38 @@ jobs:
           npm run check:boundaries
           npm run check:licenses
           npm test
-      - name: Build static web bundle and deterministic offline distribution
+      - name: Audit production dependencies
+        run: npm audit --audit-level=high
+      - name: Secret-pattern check on tracked source
+        run: |
+          rc=0
+          grep -rnE 'BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|ghp_[A-Za-z0-9]{36}|AKIA[0-9A-Z]{16}' src/ scripts/ .github/ || rc=$?
+          test "$rc" -eq 1
+      - name: Build static web bundle and verify 2-pass deterministic offline distribution
         run: |
           npm run build
           npm run build:offline
           npm run check:dist
           (cd dist-offline && sha256sum -c SHA256SUMS.txt)
           (cd dist-web/offline && sha256sum -c SHA256SUMS.txt)
+          cp dist-offline/SHA256SUMS.txt /tmp/ge-pages-sums-1.txt
+          npm run build:offline
+          npm run check:dist
+          diff -u /tmp/ge-pages-sums-1.txt dist-offline/SHA256SUMS.txt
+          diff -u dist-offline/SHA256SUMS.txt dist-web/offline/SHA256SUMS.txt
+          rm -rf /tmp/ge-pages-tar /tmp/ge-pages-zip /tmp/ge-pages-sums-1.txt
+          mkdir -p /tmp/ge-pages-tar /tmp/ge-pages-zip
+          tar -xzf dist-offline/ghostenvelope-offline.tar.gz -C /tmp/ge-pages-tar
+          (cd /tmp/ge-pages-tar/ghostenvelope-offline && sha256sum -c MANIFEST.sha256)
+          python3 -m zipfile -e dist-offline/ghostenvelope-offline.zip /tmp/ge-pages-zip
+          (cd /tmp/ge-pages-zip/ghostenvelope-offline && sha256sum -c MANIFEST.sha256)
+          rm -rf /tmp/ge-pages-tar /tmp/ge-pages-zip
+      - name: Record verified SHA256SUMS.txt for post-deploy parity check
+        id: record-sums
+        run: |
+          set -euo pipefail
+          SUMS_B64="$(base64 -w 0 dist-web/offline/SHA256SUMS.txt)"
+          echo "sha256sums_b64=${SUMS_B64}" >> "${GITHUB_OUTPUT}"
       - name: Configure GitHub Pages
         uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
       - name: Upload static site artifact
@@ -57,45 +86,209 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
-      - name: Post-deploy live smoke check
+      - name: Post-deploy live CSP, SHA-384 SRI, and offline SHA-256 verification
         env:
           PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+          EXPECTED_SHA256SUMS_B64: ${{ needs.build.outputs.sha256sums_b64 }}
         run: |
           set -euo pipefail
           URL="${PAGE_URL%/}/"
           echo "Verifying live GitHub Pages deployment at ${URL}"
-          verify_live_html() {
-            local target_url="$1"
-            local out_file="$2"
-            local fetched=0
-            for attempt in 1 2 3 4 5; do
-              if curl -fsSL "${target_url}" -o "${out_file}"; then
-                fetched=1
-                break
-              fi
-              sleep 5
-            done
-            if [ "${fetched}" -ne 1 ]; then
-              echo "Failed to fetch ${target_url}"
-              exit 1
-            fi
-            grep -q "default-src 'none'" "${out_file}"
-            grep -q "script-src 'self'" "${out_file}"
-            grep -q "style-src 'self'" "${out_file}"
-            grep -q "img-src 'self' blob:" "${out_file}"
-            grep -q "connect-src 'none'" "${out_file}"
-            grep -q "worker-src 'self'" "${out_file}"
-            grep -q "form-action 'none'" "${out_file}"
-            grep -q "base-uri 'none'" "${out_file}"
-            grep -q "object-src 'none'" "${out_file}"
-            grep -q 'integrity="sha384-' "${out_file}"
-            ! grep -qE "'unsafe-inline'|'unsafe-eval'" "${out_file}"
-            ! grep -iE '<(script|link|img|iframe|source|object|embed)[^>]+(src|href)="(https?:)?//' "${out_file}"
-            grep -q "<noscript>" "${out_file}"
+          python3 - "${URL}" <<'PY'
+          import base64
+          import hashlib
+          from html.parser import HTMLParser
+          import os
+          import re
+          import sys
+          import time
+          from urllib.parse import urljoin
+          from urllib.request import Request, urlopen
+
+          base_url = sys.argv[1]
+
+          expected_sums_b64 = os.environ.get("EXPECTED_SHA256SUMS_B64", "").strip()
+          assert expected_sums_b64, "EXPECTED_SHA256SUMS_B64 env var is empty"
+          expected_sums_bytes = base64.b64decode(expected_sums_b64, validate=True)
+          assert len(expected_sums_bytes) > 0, "Decoded EXPECTED_SHA256SUMS_B64 is empty"
+
+          EXPECTED_CSP = {
+              "default-src": ["'none'"],
+              "script-src": ["'self'"],
+              "style-src": ["'self'"],
+              "img-src": ["'self'", "blob:"],
+              "worker-src": ["'self'"],
+              "connect-src": ["'none'"],
+              "form-action": ["'none'"],
+              "base-uri": ["'none'"],
+              "object-src": ["'none'"],
           }
-          verify_live_html "${URL}" /tmp/live-index.html
-          verify_live_html "${URL}extract.html" /tmp/live-extract.html
-          curl -fsSL "${URL}offline/SHA256SUMS.txt" -o /tmp/live-sums.txt
-          grep -q "ghostenvelope-offline.tar.gz" /tmp/live-sums.txt
-          grep -q "ghostenvelope-offline.zip" /tmp/live-sums.txt
-          echo "Live GitHub Pages CSP, SRI (index.html + extract.html), and offline distribution verification PASSED."
+
+          def fetch_bytes(url: str) -> bytes:
+              last_err = None
+              for attempt in range(1, 6):
+                  try:
+                      req = Request(url, headers={"Cache-Control": "no-cache"})
+                      with urlopen(req, timeout=20) as resp:
+                          if resp.status != 200:
+                              raise RuntimeError(f"HTTP {resp.status} for {url}")
+                          return resp.read()
+                  except Exception as exc:
+                      last_err = exc
+                      if attempt < 5:
+                          time.sleep(5)
+              raise RuntimeError(f"Failed to fetch {url}: {last_err}")
+
+          # Wait for GitHub Pages CDN propagation until live offline/SHA256SUMS.txt
+          # matches the build job's exact output byte-for-byte before checking SRI & archives.
+          sums_url = urljoin(base_url, "offline/SHA256SUMS.txt")
+          sums_bytes = b""
+          last_sums_err = None
+          for attempt in range(1, 6):
+              try:
+                  req = Request(sums_url, headers={"Cache-Control": "no-cache"})
+                  with urlopen(req, timeout=20) as resp:
+                      if resp.status != 200:
+                          raise RuntimeError(f"HTTP {resp.status} for {sums_url}")
+                      sums_bytes = resp.read()
+                  if sums_bytes == expected_sums_bytes:
+                      print(
+                          f"Verified live offline/SHA256SUMS.txt matches build output byte-for-byte (attempt {attempt}/5)."
+                      )
+                      break
+                  last_sums_err = (
+                      f"Live offline/SHA256SUMS.txt SHA-256 ({hashlib.sha256(sums_bytes).hexdigest()}) "
+                      f"!= build output ({hashlib.sha256(expected_sums_bytes).hexdigest()})"
+                  )
+              except Exception as exc:
+                  last_sums_err = str(exc)
+              if attempt < 5:
+                  time.sleep(5)
+          else:
+              raise AssertionError(
+                  f"Live offline/SHA256SUMS.txt did not match build output after 5 attempts: {last_sums_err}"
+              )
+
+          class EntryParser(HTMLParser):
+              def __init__(self) -> None:
+                  super().__init__()
+                  self.csp_values: list[str] = []
+                  self.scripts: list[dict[str, str]] = []
+                  self.links: list[dict[str, str]] = []
+                  self.active_external: list[str] = []
+                  self.has_noscript = False
+
+              def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+                  t = tag.lower()
+                  attr_map = {k.lower(): (v or "") for k, v in attrs}
+                  if t == "noscript":
+                      self.has_noscript = True
+                  elif t == "meta" and attr_map.get("http-equiv", "").lower() == "content-security-policy":
+                      self.csp_values.append(attr_map.get("content", ""))
+                  elif t == "script":
+                      self.scripts.append(attr_map)
+                  elif t == "link":
+                      self.links.append(attr_map)
+                  if t in {"script", "link", "img", "iframe", "source", "object", "embed"}:
+                      for key in ("src", "href"):
+                          val = attr_map.get(key, "").strip()
+                          if re.match(r"^(?:https?:)?//", val, re.IGNORECASE):
+                              self.active_external.append(f"<{t} {key}={val}>")
+
+          def verify_csp(label: str, csp_values: list[str]) -> None:
+              assert len(csp_values) == 1, f"{label}: expected 1 CSP meta tag, found {len(csp_values)}"
+              csp = csp_values[0].strip()
+              assert not re.search(r"'unsafe-inline'|'unsafe-eval'|\*", csp, re.IGNORECASE), (
+                  f"{label}: CSP contains forbidden unsafe/wildcard directive: {csp}"
+              )
+              parsed: dict[str, list[str]] = {}
+              for raw in csp.split(";"):
+                  seg = raw.strip()
+                  if not seg:
+                      continue
+                  parts = seg.split()
+                  name = parts[0].lower()
+                  assert name != "upgrade-insecure-requests", f"{label}: upgrade-insecure-requests forbidden"
+                  assert name not in parsed, f"{label}: duplicate CSP directive {name}"
+                  parsed[name] = parts[1:]
+              assert set(parsed.keys()) == set(EXPECTED_CSP.keys()), (
+                  f"{label}: CSP directive set mismatch {sorted(parsed.keys())} != {sorted(EXPECTED_CSP.keys())}"
+              )
+              for name, expected_tokens in EXPECTED_CSP.items():
+                  assert len(parsed[name]) == len(expected_tokens) and set(parsed[name]) == set(expected_tokens), (
+                      f"{label}: CSP directive {name} mismatch: {parsed[name]} != {expected_tokens}"
+                  )
+
+          def verify_sri_asset(label: str, rel_ref: str, attrs: dict[str, str]) -> None:
+              integrity = attrs.get("integrity", "")
+              crossorigin = attrs.get("crossorigin", "").lower()
+              assert integrity.startswith("sha384-"), f"{label}: {rel_ref} missing sha384 SRI ({integrity!r})"
+              assert crossorigin == "anonymous", f"{label}: {rel_ref} missing crossorigin='anonymous'"
+              asset_url = urljoin(base_url, rel_ref)
+              data = fetch_bytes(asset_url)
+              actual = "sha384-" + base64.b64encode(hashlib.sha384(data).digest()).decode("ascii")
+              assert actual == integrity, f"{label}: live SRI mismatch for {rel_ref} ({actual} != {integrity})"
+
+          for entry in ("", "extract.html"):
+              label = entry or "index.html"
+              html_bytes = fetch_bytes(urljoin(base_url, entry))
+              parser = EntryParser()
+              parser.feed(html_bytes.decode("utf-8"))
+              verify_csp(label, parser.csp_values)
+              assert parser.has_noscript, f"{label}: missing <noscript> banner"
+              assert not parser.active_external, f"{label}: external active assets: {parser.active_external}"
+
+              ext_scripts = [s for s in parser.scripts if "src" in s]
+              inline_scripts = [s for s in parser.scripts if "src" not in s]
+              assert not inline_scripts, f"{label}: inline <script> tag forbidden"
+              assert len(ext_scripts) >= 1, f"{label}: expected >= 1 external script"
+              for s in ext_scripts:
+                  verify_sri_asset(label, s["src"], s)
+
+              stylesheets = [l for l in parser.links if l.get("rel", "").lower() == "stylesheet" and "href" in l]
+              preloads = [l for l in parser.links if l.get("rel", "").lower() == "modulepreload" and "href" in l]
+              assert len(stylesheets) >= 1, f"{label}: expected >= 1 stylesheet"
+              for l in stylesheets:
+                  verify_sri_asset(label, l["href"], l)
+              preload_hrefs = [l["href"] for l in preloads]
+              assert any(re.search(r"crypto-worker-[A-Za-z0-9_-]+\.js$", h) for h in preload_hrefs), (
+                  f"{label}: missing crypto-worker modulepreload"
+              )
+              assert any(re.search(r"stego-worker-[A-Za-z0-9_-]+\.js$", h) for h in preload_hrefs), (
+                  f"{label}: missing stego-worker modulepreload"
+              )
+              assert any(re.search(r"policy-store-[A-Za-z0-9_-]+\.js$", h) for h in preload_hrefs), (
+                  f"{label}: missing policy-store transitive modulepreload"
+              )
+              for l in preloads:
+                  verify_sri_asset(label, l["href"], l)
+              print(f"Verified live {label}: CSP exact, {len(ext_scripts)} script(s), {len(stylesheets)} CSS, {len(preloads)} modulepreload(s) SHA-384 SRI matched.")
+
+          sums_text = sums_bytes.decode("utf-8")
+          entries: dict[str, str] = {}
+          for line in sums_text.splitlines():
+              line = line.strip()
+              if not line:
+                  continue
+              digest, fname = re.split(r"\s+", line, maxsplit=1)
+              assert re.fullmatch(r"[0-9a-f]{64}", digest), f"Malformed SHA-256 digest in SHA256SUMS.txt: {line}"
+              entries[fname] = digest
+
+          for required_file in (
+              "ghostenvelope-offline.tar.gz",
+              "ghostenvelope-offline.zip",
+              "OFFLINE_README.txt",
+              "THIRD_PARTY_LICENSES.txt",
+          ):
+              assert required_file in entries, f"Missing {required_file} in live offline/SHA256SUMS.txt"
+
+          for fname, expected_sha256 in entries.items():
+              payload = fetch_bytes(urljoin(base_url, f"offline/{fname}"))
+              actual_sha256 = hashlib.sha256(payload).hexdigest()
+              assert actual_sha256 == expected_sha256, (
+                  f"Live offline/{fname} SHA-256 mismatch ({actual_sha256} != {expected_sha256})"
+              )
+              print(f"Verified live offline/{fname}: SHA-256 {actual_sha256} matched SHA256SUMS.txt.")
+
+          print("Live GitHub Pages build-parity SHA256SUMS, CSP, SHA-384 SRI (index.html + extract.html), and offline SHA-256 verification PASSED.")
+          PY

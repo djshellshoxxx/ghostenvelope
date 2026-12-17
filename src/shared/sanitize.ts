@@ -113,7 +113,9 @@ export function sanitizeFilename(raw: string | undefined | null, fallback = "dec
   let out = trimDotsAndSpaces(truncateUtf8Bytes(base, 200));
   if (out.length === 0 || out === "." || out === "..") return fallback;
   if (WINDOWS_RESERVED_RE.test(out)) {
-    out = `_${truncateUtf8Bytes(out, 199)}`;
+    const truncated = trimDotsAndSpaces(truncateUtf8Bytes(out, 199));
+    if (truncated.length === 0 || truncated === "." || truncated === "..") return fallback;
+    out = `_${truncated}`;
   }
   return out.length > 0 && out !== "." && out !== ".." ? out : fallback;
 }

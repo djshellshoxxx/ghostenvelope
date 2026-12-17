@@ -167,16 +167,27 @@ describe("Offline 26-topic Help knowledge base (PR-030)", () => {
     expect(meta).toContain("synthetic-preset");
     expect(meta).toContain("unsupported-by-format");
 
-    // Tor Browser + I2P plain-HTTP pure-JS AES timing caveat
+    // Tor Browser + I2P plain-HTTP pure-JS AES timing caveat & Tor Safer loopback guidance
     const tor = topicText("help-tor");
     expect(tor).toContain(".i2p");
     expect(tor).toContain("not hardware constant-time");
     expect(tor).toContain("xchacha20-poly1305");
+    expect(tor).toContain("socks");
+    expect(tor).toContain(".onion");
+    expect(tor).toContain("air-gapped browser");
 
-    // Standalone extractor extract.html in offline guide
+    // Standalone extractor extract.html & air-gapped loopback guidance in offline guide
     const offline = topicText("help-offline");
     expect(offline).toContain("extract.html");
     expect(offline).toContain("sha256sums.txt");
+    expect(offline).toContain("air-gapped browser");
+    expect(offline).toContain("tor browser safer");
+
+    // Topic 8 GhostPay Create/Open carrier alignment
+    const gpCreate = topicText("help-ghostpay-create");
+    expect(gpCreate).toContain("concealed png");
+    expect(gpCreate).toContain("main create view");
+    expect(gpCreate).toContain("ghostpay open");
 
     // All 13 error codes including v2 ENVELOPE_EXPIRED & STORAGE_UNAVAILABLE
     const errs = topicText("help-errors");

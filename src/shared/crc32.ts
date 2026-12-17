@@ -21,8 +21,11 @@ function getTable(): Uint32Array {
 
 export function crc32(bytes: Uint8Array, start = 0, end = bytes.length): number {
   const table = getTable();
+  const len = bytes.length;
+  const s = Number.isNaN(start) ? 0 : Math.max(0, Math.min(len, Math.trunc(start)));
+  const e = Number.isNaN(end) ? len : Math.max(s, Math.min(len, Math.trunc(end)));
   let c = 0xffffffff;
-  for (let i = start; i < end; i++) {
+  for (let i = s; i < e; i++) {
     c = table[(c ^ bytes[i]!) & 0xff]! ^ (c >>> 8);
   }
   return (c ^ 0xffffffff) >>> 0;

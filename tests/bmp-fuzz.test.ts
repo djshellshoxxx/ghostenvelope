@@ -218,6 +218,13 @@ describe("BMP codec & steganography seeded fast-check fuzzing (3,100 runs)", () 
 
           expect(dec.value.width).toBe(width);
           expect(dec.value.height).toBe(height);
+          const expectedPpm = dpi !== undefined ? Math.max(1, Math.round(dpi / 0.0254)) : 0;
+          expect(dec.value.info.pixelsPerMeterX).toBe(expectedPpm);
+          expect(dec.value.info.pixelsPerMeterY).toBe(expectedPpm);
+          if (dpi !== undefined) {
+            expect(Math.round(dec.value.info.pixelsPerMeterX * 0.0254)).toBe(dpi);
+            expect(Math.round(dec.value.info.pixelsPerMeterY * 0.0254)).toBe(dpi);
+          }
           // Compare exact pixel equality accounting for canonical RGB zeroing on alpha === 0
           for (let i = 0; i < rgba.length; i += 4) {
             const a = rgba[i + 3]!;
@@ -235,6 +242,70 @@ describe("BMP codec & steganography seeded fast-check fuzzing (3,100 runs)", () 
         },
       ),
       { numRuns: 700, seed: 20260403 },
+    );
+  });
+
+  it("embedEnvelopeInBmp -> extractEnvelopeFromBmp round-trips across randomized dimensions, alpha, LSB depth, DPI, and placement modes (300 runs)", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 8, max: 44 }),
+        fc.integer({ min: 8, max: 44 }),
+        fc.integer({ min: 0, max: 70 }), // transparent percentage
+        fc.constantFrom(1 as const, 2 as const),
+        fc.constantFrom("standard" as const, "keyed" as const),
+        fc.option(fc.integer({ min: 72, max: 300 }), { nil: undefined }),
+        fc.integer({ min: 1, max: 0x7fffffff }),
+        (width, height, transparentPct, lsbDepth, placement, dpi, seed) => {
+          const rgba = makePatternedRgba(width, height, seed);
+          let s = seed >>> 0;
+          let opaqueCount = 0;
+          for (let p = 0; p < width * height; p++) {
+            s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+            if (s % 100 < transparentPct) {
+              rgba[p * 4 + 3] = (s >>> 8) % 2 === 0 ? 0 : 128;
+            } else {
+              rgba[p * 4 + 3] = 255;
+              opaqueCount++;
+            }
+          }
+          const enc = encodeRgba8ToBmp(width, height, rgba, dpi !== undefined ? { dpi } : undefined);
+          expect(enc.ok).toBe(true);
+          if (!enc.ok) return;
+
+          const insp = inspectBmpCarrier(enc.value);
+          expect(insp.ok).toBe(true);
+          if (!insp.ok) return;
+          expect(insp.value.eligiblePixels).toBe(opaqueCount);
+          const expectedCap = lsbDepth === 1 ? insp.value.capacity1BitBytes : insp.value.capacity2BitBytes;
+
+          const placementKey = placement === "keyed" ? FUZZ_PLACEMENT_KEY : undefined;
+          const emb = embedEnvelopeInBmp(enc.value, validEnvelope, {
+            lsbDepth,
+            placement,
+            placementKey,
+            dpi,
+          });
+          assertWellFormedResult(emb);
+
+          if (validEnvelope.length > expectedCap) {
+            expect(emb.ok).toBe(false);
+            if (!emb.ok) expect(emb.error.code).toBe("CAPACITY_EXCEEDED");
+          } else {
+            expect(emb.ok).toBe(true);
+            if (!emb.ok) return;
+            expect(emb.value.verifiedRoundTrip).toBe(true);
+            expect(emb.value.eligiblePixels).toBe(opaqueCount);
+            const ext = extractEnvelopeFromBmp(emb.value.outputBmp, { placement, placementKey });
+            expect(ext.ok).toBe(true);
+            if (ext.ok) {
+              expect(ext.value.envelopeBytes).toEqual(validEnvelope);
+              expect(ext.value.lsbDepth).toBe(lsbDepth);
+              expect(ext.value.placement).toBe(placement);
+            }
+          }
+        },
+      ),
+      { numRuns: 300, seed: 20260405 },
     );
   });
 

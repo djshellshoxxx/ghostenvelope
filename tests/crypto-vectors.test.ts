@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
+import fc from "fast-check";
 import { createCipheriv, createDecipheriv, createHash, hkdfSync } from "node:crypto";
 import { argon2id } from "@noble/hashes/argon2.js";
 import {
@@ -521,6 +522,210 @@ describe("Cryptographic Known-Answer Vectors & Invariants", () => {
       expect(isAllZeroConstantTime(large.subarray(0, 64))).toBe(false);
       expect(isAllZeroConstantTime(large.subarray(65_536, 65_600))).toBe(false);
       expect(isAllZeroConstantTime(large.subarray(131_072))).toBe(false);
+    });
+  });
+
+  describe("Seeded Property-Based Cryptographic Oracles & Tamper Rejection", () => {
+    const CRYPTO_PBT_SEED = 20261217;
+
+    it("Web Crypto vs @noble AES-256-GCM produces bit-identical ciphertexts and cross-decrypts (150 runs)", async () => {
+      await fc.assert(
+        fc.asyncProperty(
+          fc.uint8Array({ minLength: 32, maxLength: 32 }),
+          fc.uint8Array({ minLength: 12, maxLength: 12 }),
+          fc.uint8Array({ minLength: 0, maxLength: 4_096 }),
+          fc.option(fc.uint8Array({ minLength: 0, maxLength: 256 }), { nil: undefined }),
+          async (key, nonce, plaintext, aad) => {
+            const webEnc = await aes256GcmEncrypt(key, nonce, plaintext, aad);
+            const nobleEnc = aes256GcmEncryptNoble(key, nonce, plaintext, aad);
+            expect(webEnc.ok).toBe(true);
+            expect(nobleEnc.ok).toBe(true);
+            if (!webEnc.ok || !nobleEnc.ok) return;
+
+            expect(webEnc.value).toEqual(nobleEnc.value);
+            expect(webEnc.value.byteLength).toBe(plaintext.byteLength + 16);
+
+            const webDec = await aes256GcmDecrypt(key, nonce, nobleEnc.value, aad);
+            const nobleDec = aes256GcmDecryptNoble(key, nonce, webEnc.value, aad);
+            expect(webDec.ok).toBe(true);
+            expect(nobleDec.ok).toBe(true);
+            if (!webDec.ok || !nobleDec.ok) return;
+
+            expect(webDec.value).toEqual(plaintext);
+            expect(nobleDec.value).toEqual(plaintext);
+          },
+        ),
+        { seed: CRYPTO_PBT_SEED, numRuns: 150 },
+      );
+    });
+
+    it("rejects any 1-bit tamper in ciphertext/tag, AAD, nonce, or key across all AEAD suites (150 runs)", async () => {
+      await fc.assert(
+        fc.asyncProperty(
+          fc.constantFrom<"xchacha20-poly1305" | "aes-256-gcm" | "chacha20-poly1305">(
+            "xchacha20-poly1305",
+            "aes-256-gcm",
+            "chacha20-poly1305",
+          ),
+          fc.uint8Array({ minLength: 32, maxLength: 32 }),
+          fc.uint8Array({ minLength: 24, maxLength: 24 }),
+          fc.uint8Array({ minLength: 0, maxLength: 2_048 }),
+          fc.uint8Array({ minLength: 0, maxLength: 128 }),
+          fc.integer({ min: 0, max: 0x7fff_ffff }),
+          fc.integer({ min: 0, max: 7 }),
+          async (suite, key, nonce24, plaintext, aad, indexSeed, bitPos) => {
+            const bitMask = 1 << bitPos;
+            const nonce = suite === "xchacha20-poly1305" ? nonce24 : nonce24.subarray(0, 12);
+
+            const encRes =
+              suite === "chacha20-poly1305"
+                ? chacha20Poly1305Encrypt(key, nonce, plaintext, aad)
+                : await aeadEncrypt(suite, key, nonce, plaintext, aad);
+            expect(encRes.ok).toBe(true);
+            if (!encRes.ok) return;
+
+            const decrypt = async (
+              k: Uint8Array,
+              n: Uint8Array,
+              ct: Uint8Array,
+              a: Uint8Array,
+            ) =>
+              suite === "chacha20-poly1305"
+                ? chacha20Poly1305Decrypt(k, n, ct, a)
+                : await aeadDecrypt(suite, k, n, ct, a);
+
+            // Roundtrip exact equality.
+            const okDec = await decrypt(key, nonce, encRes.value, aad);
+            expect(okDec.ok).toBe(true);
+            if (!okDec.ok) return;
+            expect(okDec.value).toEqual(plaintext);
+
+            // 1. 1-bit flip in ciphertext or authentication tag.
+            const badCt = new Uint8Array(encRes.value);
+            const ctPos = indexSeed % badCt.length;
+            badCt[ctPos] = badCt[ctPos]! ^ bitMask;
+            const rCt = await decrypt(key, nonce, badCt, aad);
+            expect(rCt.ok).toBe(false);
+            if (!rCt.ok) expect(rCt.error.code).toBe("AUTHENTICATION_FAILED");
+
+            // 2. 1-bit flip in AAD (or append 1 byte if AAD was empty).
+            const badAad = aad.length > 0 ? new Uint8Array(aad) : new Uint8Array([bitMask]);
+            if (aad.length > 0) {
+              const aadPos = indexSeed % badAad.length;
+              badAad[aadPos] = badAad[aadPos]! ^ bitMask;
+            }
+            const rAad = await decrypt(key, nonce, encRes.value, badAad);
+            expect(rAad.ok).toBe(false);
+            if (!rAad.ok) expect(rAad.error.code).toBe("AUTHENTICATION_FAILED");
+
+            // 3. 1-bit flip in nonce.
+            const badNonce = new Uint8Array(nonce);
+            const noncePos = indexSeed % badNonce.length;
+            badNonce[noncePos] = badNonce[noncePos]! ^ bitMask;
+            const rNonce = await decrypt(key, badNonce, encRes.value, aad);
+            expect(rNonce.ok).toBe(false);
+            if (!rNonce.ok) expect(rNonce.error.code).toBe("AUTHENTICATION_FAILED");
+
+            // 4. 1-bit flip in key.
+            const badKey = new Uint8Array(key);
+            const keyPos = indexSeed % badKey.length;
+            badKey[keyPos] = badKey[keyPos]! ^ bitMask;
+            const rKey = await decrypt(badKey, nonce, encRes.value, aad);
+            expect(rKey.ok).toBe(false);
+            if (!rKey.ok) expect(rKey.error.code).toBe("AUTHENTICATION_FAILED");
+          },
+        ),
+        { seed: CRYPTO_PBT_SEED + 1, numRuns: 150 },
+      );
+    });
+
+    it("HPKE Base satisfies open(seal(x)) == x and rejects 1-bit ciphertext, AAD, info, and enc tampering (100 runs)", () => {
+      fc.assert(
+        fc.property(
+          fc.uint8Array({ minLength: 32, maxLength: 32 }),
+          fc.uint8Array({ minLength: 32, maxLength: 32 }),
+          fc.uint8Array({ minLength: 0, maxLength: 128 }),
+          fc.uint8Array({ minLength: 0, maxLength: 128 }),
+          fc.uint8Array({ minLength: 0, maxLength: 512 }),
+          fc.integer({ min: 0, max: 0x7fff_ffff }),
+          fc.integer({ min: 0, max: 7 }),
+          (ikmR, ikmE, info, aad, plaintext, indexSeed, bitPos) => {
+            const bitMask = 1 << bitPos;
+            const rec = deriveKeyPairX25519(ikmR);
+            const eph = deriveKeyPairX25519(ikmE);
+
+            const sealed = hpkeSealBase(rec.publicKey, info, aad, plaintext, eph.privateKey);
+            expect(sealed.ok).toBe(true);
+            if (!sealed.ok) return;
+
+            const opened = hpkeOpenBase(
+              sealed.value.enc,
+              rec.privateKey,
+              info,
+              aad,
+              sealed.value.ciphertext,
+            );
+            expect(opened.ok).toBe(true);
+            if (!opened.ok) return;
+            expect(opened.value).toEqual(plaintext);
+
+            // 1-bit ciphertext/tag tamper.
+            const badCt = new Uint8Array(sealed.value.ciphertext);
+            const ctPos = indexSeed % badCt.length;
+            badCt[ctPos] = badCt[ctPos]! ^ bitMask;
+            const rCt = hpkeOpenBase(sealed.value.enc, rec.privateKey, info, aad, badCt);
+            expect(rCt.ok).toBe(false);
+            if (!rCt.ok) expect(rCt.error.code).toBe("AUTHENTICATION_FAILED");
+
+            // 1-bit AAD tamper.
+            const badAad = aad.length > 0 ? new Uint8Array(aad) : new Uint8Array([bitMask]);
+            if (aad.length > 0) {
+              const aadPos = indexSeed % badAad.length;
+              badAad[aadPos] = badAad[aadPos]! ^ bitMask;
+            }
+            const rAad = hpkeOpenBase(
+              sealed.value.enc,
+              rec.privateKey,
+              info,
+              badAad,
+              sealed.value.ciphertext,
+            );
+            expect(rAad.ok).toBe(false);
+            if (!rAad.ok) expect(rAad.error.code).toBe("AUTHENTICATION_FAILED");
+
+            // 1-bit info tamper.
+            const badInfo = info.length > 0 ? new Uint8Array(info) : new Uint8Array([bitMask]);
+            if (info.length > 0) {
+              const infoPos = indexSeed % badInfo.length;
+              badInfo[infoPos] = badInfo[infoPos]! ^ bitMask;
+            }
+            const rInfo = hpkeOpenBase(
+              sealed.value.enc,
+              rec.privateKey,
+              badInfo,
+              aad,
+              sealed.value.ciphertext,
+            );
+            expect(rInfo.ok).toBe(false);
+            if (!rInfo.ok) expect(rInfo.error.code).toBe("AUTHENTICATION_FAILED");
+
+            // 1-bit enc tamper.
+            const badEnc = new Uint8Array(sealed.value.enc);
+            const encPos = indexSeed % badEnc.length;
+            badEnc[encPos] = badEnc[encPos]! ^ bitMask;
+            const rEnc = hpkeOpenBase(
+              badEnc,
+              rec.privateKey,
+              info,
+              aad,
+              sealed.value.ciphertext,
+            );
+            expect(rEnc.ok).toBe(false);
+            if (!rEnc.ok) expect(rEnc.error.code).toBe("AUTHENTICATION_FAILED");
+          },
+        ),
+        { seed: CRYPTO_PBT_SEED + 2, numRuns: 100 },
+      );
     });
   });
 });

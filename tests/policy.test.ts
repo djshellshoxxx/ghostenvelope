@@ -15,6 +15,7 @@ import {
   bytesToLowerHex,
   evaluateCasVerification,
   evaluateEffectiveClock,
+  isValidDeviceKeyHex,
   lowerHexToBytes,
   parseHighWaterClockRecord,
   parseStoredPolicyRecord,
@@ -3225,6 +3226,192 @@ describe("Phase 9–16 Security & Red-Team Regressions (RT-01, SEC-03, RT-05, SE
 
       storage.throwOnSet = null;
     }
+  });
+});
+
+describe("Audit Regression Hardening (HIGH-1, MEDIUM-1, LOW-2)", () => {
+  it("HIGH-1: createEnvelopePolicyHooks forwards AbortSignal cleanly without burning single-use claims", async () => {
+    const storage = new FakeStorage();
+    const id = makePolicyIdHex(230);
+    const dwk = makeDeviceKey(230);
+
+    let abortDuringSettle: (() => void) | null = null;
+    const mgr = new LocalPolicyManager({
+      storage,
+      eventSource: null,
+      nowMs: () => BASE_NOW,
+      settleWindowMs: DEFAULT_LEASE_SETTLE_WINDOW_MS,
+      sleep: async () => {
+        abortDuringSettle?.();
+        await Promise.resolve();
+      },
+    });
+
+    expect(
+      mgr.registerSealedPolicy({
+        policyIdHex: id,
+        expiresAtMs: 0,
+        maxExtractions: 1,
+        isDeviceBound: true,
+        expireOnSessionEnd: false,
+        deviceKey: dwk,
+      }).ok,
+    ).toBe(true);
+
+    const hooks = mgr.createEnvelopePolicyHooks();
+    const policy = makeAuthPolicy({ policyIdHex: id, maxExtractions: 1, isDeviceBound: true });
+
+    // 1. Pre-aborted signal passed via createEnvelopePolicyHooks().claimPolicy() -> CANCELLED with ZERO writes.
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const writesBefore = storage.setCalls;
+    const r1 = await hooks.claimPolicy!(policy, preAborted.signal);
+    expect(r1.ok).toBe(false);
+    if (!r1.ok) {
+      expect(r1.code).toBe("STORAGE_UNAVAILABLE");
+      expect(r1.reason).toBe("CANCELLED");
+    }
+    expect(storage.setCalls).toBe(writesBefore);
+    // Single-use DWK must remain intact.
+    const keyAfterPreAbort = await hooks.resolveDeviceKey!(id);
+    expect(keyAfterPreAbort.ok).toBe(true);
+    if (keyAfterPreAbort.ok) expect(keyAfterPreAbort.deviceKey).toEqual(dwk);
+
+    // 2. Mid-settle abort via createEnvelopePolicyHooks().claimPolicy() -> CANCELLED cleanly.
+    const midAbort = new AbortController();
+    abortDuringSettle = () => midAbort.abort();
+    const r2 = await hooks.claimPolicy!(policy, midAbort.signal);
+    abortDuringSettle = null;
+    expect(r2.ok).toBe(false);
+    if (!r2.ok) {
+      expect(r2.code).toBe("STORAGE_UNAVAILABLE");
+      expect(r2.reason).toBe("CANCELLED");
+    }
+
+    // 3. Subsequent non-aborted claim on a fresh single-use envelope succeeds via the same hook!
+    const id2 = makePolicyIdHex(231);
+    const dwk2 = makeDeviceKey(231);
+    expect(
+      mgr.registerSealedPolicy({
+        policyIdHex: id2,
+        expiresAtMs: 0,
+        maxExtractions: 1,
+        isDeviceBound: true,
+        expireOnSessionEnd: false,
+        deviceKey: dwk2,
+      }).ok,
+    ).toBe(true);
+    const r3 = await hooks.claimPolicy!(
+      makeAuthPolicy({ policyIdHex: id2, maxExtractions: 1, isDeviceBound: true }),
+      new AbortController().signal,
+    );
+    expect(r3.ok).toBe(true);
+  });
+
+  it("MEDIUM-1: revokePolicy succeeds on un-recorded portable envelopes even when __hwm is corrupted", async () => {
+    const storage = new FakeStorage();
+    const corruptedHwm = "{not-valid-json-hwm";
+    storage.data.set(POLICY_HWM_STORAGE_KEY, corruptedHwm);
+
+    const mgr = new LocalPolicyManager({
+      storage,
+      eventSource: null,
+      nowMs: () => BASE_NOW,
+      settleWindowMs: 0,
+    });
+
+    const portableId = makePolicyIdHex(232);
+    // Portable envelope has NO prior localStorage record.
+    expect(storage.data.has(policyStorageKey(portableId))).toBe(false);
+
+    const revokeRes = mgr.revokePolicy(portableId);
+    expect(revokeRes.ok).toBe(true);
+
+    // Corrupted __hwm MUST be left untouched (never silently overwritten or reset).
+    expect(storage.data.get(POLICY_HWM_STORAGE_KEY)).toBe(corruptedHwm);
+
+    // Portable tombstone MUST exist with revoked = true.
+    const rawTombstone = storage.data.get(policyStorageKey(portableId));
+    expect(rawTombstone).toBeDefined();
+    const parsed = parseStoredPolicyRecord(rawTombstone!, portableId);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.value.mode).toBe("ledger");
+      expect(parsed.value.revoked).toBe(true);
+      expect(parsed.value.deviceKeyHex).toBeUndefined();
+    }
+
+    // Subsequent claimPolicy on the portable `never` envelope MUST fail closed as revoked!
+    const claimRes = await mgr.claimPolicy(makeAuthPolicy({ policyIdHex: portableId }));
+    expect(claimRes.ok).toBe(false);
+    if (!claimRes.ok) {
+      expect(claimRes.code).toBe("ENVELOPE_EXPIRED");
+      expect(claimRes.reason).toBe("REVOKED_LOCALLY");
+    }
+
+    // Revoking an already-recorded device-bound envelope under corrupted __hwm also purges DWK.
+    const dbId = makePolicyIdHex(233);
+    const dwk = makeDeviceKey(233);
+    const dwkHex = bytesToLowerHex(dwk);
+    storage.data.set(
+      policyStorageKey(dbId),
+      serializeStoredPolicyRecord({
+        v: 1,
+        mode: "device-bound",
+        policyIdHex: dbId,
+        deviceKeyHex: dwkHex,
+        usedCount: 0,
+        maxCount: 2,
+        expiresAtMs: 0,
+        revoked: false,
+        revSeq: 0,
+        leaseTabId: "",
+        updatedAtMs: BASE_NOW,
+      }),
+    );
+    const revokeDb = mgr.revokePolicy(dbId);
+    expect(revokeDb.ok).toBe(true);
+    expect(storage.data.get(POLICY_HWM_STORAGE_KEY)).toBe(corruptedHwm);
+    expect(storage.data.get(policyStorageKey(dbId))!).not.toContain(dwkHex);
+    expect(mgr.resolveDeviceKey(dbId).ok).toBe(false);
+  });
+
+  it("LOW-2: branchless bytesToLowerHex, lowerHexToBytes, and isValidDeviceKeyHex handle all byte values and boundaries", () => {
+    // All 256 byte values roundtrip identically against Buffer.from(...).toString('hex').
+    const allBytes = new Uint8Array(256);
+    for (let i = 0; i < 256; i++) allBytes[i] = i;
+    const hex = bytesToLowerHex(allBytes);
+    expect(hex).toBe(Buffer.from(allBytes).toString("hex"));
+    const decoded = lowerHexToBytes(hex, 256);
+    expect(decoded).toEqual(allBytes);
+    expect(lowerHexToBytes(hex)).toEqual(allBytes);
+    expect(lowerHexToBytes("")).toEqual(new Uint8Array(0));
+    expect(lowerHexToBytes("", 0)).toEqual(new Uint8Array(0));
+
+    // Boundary invalid ASCII characters around '0'..'9' (0x30..0x39) and 'a'..'f' (0x61..0x66).
+    for (const badChar of ["/", ":", "@", "A", "F", "`", "g", " ", "\x00", "\uffff"]) {
+      expect(lowerHexToBytes(`${badChar}0`)).toBeNull();
+      expect(lowerHexToBytes(`0${badChar}`)).toBeNull();
+      expect(isValidDeviceKeyHex(`${badChar}${"1".repeat(63)}`)).toBe(false);
+      expect(isValidDeviceKeyHex(`${"1".repeat(63)}${badChar}`)).toBe(false);
+    }
+
+    // Odd length and expectedByteLength mismatch return null.
+    expect(lowerHexToBytes("abc")).toBeNull();
+    expect(lowerHexToBytes("abcd", 1)).toBeNull();
+    expect(lowerHexToBytes("abcd", 3)).toBeNull();
+    expect(lowerHexToBytes("abcd", -1)).toBeNull();
+    expect(lowerHexToBytes("ABCD")).toBeNull();
+
+    // isValidDeviceKeyHex: all-zero rejected; single non-zero nibble at index 0 or 63 accepted.
+    expect(isValidDeviceKeyHex("0".repeat(64))).toBe(false);
+    expect(isValidDeviceKeyHex(`1${"0".repeat(63)}`)).toBe(true);
+    expect(isValidDeviceKeyHex(`${"0".repeat(63)}f`)).toBe(true);
+    expect(isValidDeviceKeyHex(`${"0".repeat(31)}a${"0".repeat(32)}`)).toBe(true);
+    expect(isValidDeviceKeyHex("a".repeat(63))).toBe(false);
+    expect(isValidDeviceKeyHex("a".repeat(65))).toBe(false);
+    expect(isValidDeviceKeyHex(null)).toBe(false);
+    expect(isValidDeviceKeyHex(12345)).toBe(false);
   });
 });
 

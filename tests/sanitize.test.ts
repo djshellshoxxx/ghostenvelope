@@ -1,3 +1,4 @@
+import { crc32 as nodeCrc32 } from "node:zlib";
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
@@ -18,6 +19,10 @@ import {
   wipeBytes,
 } from "../src/shared/index.js";
 
+const WINDOWS_RESERVED_CHECK_RE =
+  /^(?:con|prn|aux|nul|com[1-9\u00b2\u00b3\u00b9]|lpt[1-9\u00b2\u00b3\u00b9])(?:\s*(?:\..*)?)?$/i;
+const utf8Encoder = new TextEncoder();
+
 describe("shared constants & crc32", () => {
   it("MIN_GENV_V1_BYTES equals exact frozen 182 bytes", () => {
     expect(MIN_GENV_V1_BYTES).toBe(182);
@@ -27,6 +32,35 @@ describe("shared constants & crc32", () => {
     const bytes = new TextEncoder().encode("123456789");
     expect(crc32(bytes)).toBe(0xcbf43926);
     expect(crc24(bytes)).toBe(0xf43926);
+  });
+
+  it("property: crc32 matches node:zlib.crc32 differential oracle across arbitrary slices and out-of-range bounds", () => {
+    fc.assert(
+      fc.property(
+        fc.uint8Array({ minLength: 0, maxLength: 512 }),
+        fc.oneof(fc.integer({ min: -32, max: 600 }), fc.constant(Number.NaN)),
+        fc.oneof(fc.integer({ min: -32, max: 600 }), fc.constant(Number.NaN)),
+        (bytes, start, end) => {
+          const clampedStart = Number.isNaN(start)
+            ? 0
+            : Math.max(0, Math.min(bytes.length, Math.trunc(start)));
+          const clampedEnd = Number.isNaN(end)
+            ? bytes.length
+            : Math.max(clampedStart, Math.min(bytes.length, Math.trunc(end)));
+          const expected = nodeCrc32(bytes.subarray(clampedStart, clampedEnd)) >>> 0;
+
+          expect(crc32(bytes, start, end)).toBe(expected);
+          expect(crc24(bytes, start, end)).toBe(expected & 0x00ffffff);
+        },
+      ),
+      { seed: 20260002, numRuns: 1_000 },
+    );
+
+    // Explicit out-of-bounds slice regression (LOW 1.6)
+    const sample = utf8Encoder.encode("123456789");
+    expect(crc32(sample, -100, 1_000)).toBe(0xcbf43926);
+    expect(crc32(sample, 50, 100)).toBe(0);
+    expect(crc32(sample, 6, 2)).toBe(0);
   });
 });
 
@@ -75,16 +109,70 @@ describe("filename & MIME hygiene", () => {
     expect(isValidEnvelopeFilename("a".repeat(256))).toBe(false);
   });
 
-  it("property: sanitizeFilename always returns valid safe non-empty basename", () => {
+  it("property: sanitizeFilename is strictly idempotent, <= 200 UTF-8 bytes, never ends with dot/space, and excludes Windows reserved names", () => {
+    const reservedBoundaryArb = fc
+      .tuple(
+        fc.constantFrom("con", "CON", "prn", "aux", "nul", "com1", "com\u00b2", "lpt9"),
+        fc.constantFrom(".", " ", " .", ".."),
+        fc.string({ minLength: 185, maxLength: 205 }),
+        fc.constantFrom(".z", " z", "...a", "   x"),
+      )
+      .map(([prefix, sep, mid, tail]) => `${prefix}${sep}${mid}${tail}`);
+
+    const rawFilenameArb = fc.oneof(
+      fc.string({ maxLength: 300 }),
+      fc.fullUnicodeString({ maxLength: 260 }),
+      reservedBoundaryArb,
+    );
+
     fc.assert(
-      fc.property(fc.string({ maxLength: 300 }), (raw) => {
+      fc.property(rawFilenameArb, (raw) => {
         const clean = sanitizeFilename(raw);
         expect(clean.length).toBeGreaterThan(0);
         expect(isValidEnvelopeFilename(clean, false)).toBe(true);
+        expect(utf8Encoder.encode(clean).byteLength).toBeLessThanOrEqual(200);
         expect(clean.includes("/")).toBe(false);
         expect(clean.includes("\\")).toBe(false);
+        expect(/^[.\s]|[.\s]$/.test(clean)).toBe(false);
+        expect(WINDOWS_RESERVED_CHECK_RE.test(clean)).toBe(false);
+        // Strict idempotence invariant:
+        expect(sanitizeFilename(clean)).toBe(clean);
       }),
-      { seed: 20260001, numRuns: 1000 },
+      { seed: 20260001, numRuns: 1500 },
+    );
+
+    // Explicit MEDIUM 1.3 regression: Windows-reserved 200-byte name truncated to 199 exposing trailing dot
+    const tricky = "con." + "a".repeat(194) + ".z";
+    const cleaned = sanitizeFilename(tricky);
+    expect(cleaned).toBe("_con." + "a".repeat(194));
+    expect(cleaned.endsWith(".")).toBe(false);
+    expect(utf8Encoder.encode(cleaned).byteLength).toBeLessThanOrEqual(200);
+    expect(sanitizeFilename(cleaned)).toBe(cleaned);
+  });
+
+  it("property: encodeUtf8Strict and decodeUtf8Strict round-trip valid Unicode and reject lone surrogates", () => {
+    fc.assert(
+      fc.property(fc.fullUnicodeString({ maxLength: 256 }), (text) => {
+        const encoded = encodeUtf8Strict(text);
+        expect(encoded).not.toBeNull();
+        if (encoded === null) return;
+        expect(decodeUtf8Strict(encoded)).toBe(text);
+      }),
+      { seed: 20260003, numRuns: 1_000 },
+    );
+
+    fc.assert(
+      fc.property(
+        fc.fullUnicodeString({ maxLength: 32 }),
+        fc.integer({ min: 0xd800, max: 0xdfff }),
+        fc.fullUnicodeString({ maxLength: 32 }),
+        (prefix, loneCode, suffix) => {
+          const broken = `${prefix}${String.fromCharCode(loneCode)}${suffix}`;
+          expect(hasLoneSurrogate(broken)).toBe(true);
+          expect(encodeUtf8Strict(broken)).toBeNull();
+        },
+      ),
+      { seed: 20260004, numRuns: 500 },
     );
   });
 

@@ -112,13 +112,33 @@ describe("structure-aware fuzz", () => {
       }),
       { seed: 20261009, numRuns: 4000 },
     ));
-  it("arbitrary limit overrides: valid ones never throw, result consistent", () =>
+  it("arbitrary limit overrides: exact acceptance predicate for maxPixels and maxDecodedBytes", () => {
+    const cleanInfo = v(base);
+    expect(cleanInfo.ok).toBe(true);
+    if (!cleanInfo.ok) return;
+    const { pixelCount, estimatedDecodedBytes } = cleanInfo.info;
+
     fc.assert(
-      fc.property(fc.integer({ min: 1, max: 2 ** 31 }), fc.integer({ min: 1, max: 2 ** 31 }), fc.uint8Array({ maxLength: 200 }), (maxPixels, maxDecodedBytes, junk) => {
-        const r = v(cat(base, junk), { maxPixels, maxDecodedBytes });
-        if (r.ok) { expect(r.info.pixelCount).toBeLessThanOrEqual(maxPixels); expect(r.info.estimatedDecodedBytes).toBeLessThanOrEqual(maxDecodedBytes); }
-        return wellFormed(r);
-      }),
+      fc.property(
+        fc.integer({ min: 1, max: 64 }),
+        fc.integer({ min: 1, max: 512 }),
+        (maxPixels, maxDecodedBytes) => {
+          const r = v(base, { maxPixels, maxDecodedBytes });
+          expect(wellFormed(r)).toBe(true);
+          const expectedOk = pixelCount <= maxPixels && estimatedDecodedBytes <= maxDecodedBytes;
+          expect(r.ok).toBe(expectedOk);
+          if (r.ok) {
+            expect(r.info.pixelCount).toBe(pixelCount);
+            expect(r.info.estimatedDecodedBytes).toBe(estimatedDecodedBytes);
+          } else if (pixelCount > maxPixels) {
+            expect(r.error.reason).toBe("TOO_MANY_PIXELS");
+          } else {
+            expect(r.error.reason).toBe("DECODED_MEMORY_EXCEEDED");
+          }
+          return true;
+        },
+      ),
       { seed: 20261010, numRuns: 2000 },
-    ));
+    );
+  });
 });

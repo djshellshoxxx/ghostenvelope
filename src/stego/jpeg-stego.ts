@@ -28,6 +28,7 @@ import {
 import { inspectEnvelope } from "../envelope/index.js";
 import {
   DEFAULT_JPEG_QUALITY,
+  MAX_JPEG_CODEC_DURATION_MS,
   applyExifOrientationRgba8,
   dctToRgba8,
   decodeJpegDct,
@@ -246,20 +247,81 @@ export function computeJpegCapacityFromBlocks(yBlocks: Int16Array): JpegCapacity
   };
 }
 
+function startJpegDeadline(codecOpts?: JpegDecodeOptions): Result<number | undefined> {
+  const maxDurationMs = codecOpts?.maxDurationMs;
+  if (maxDurationMs === undefined) return ok(undefined);
+  if (
+    typeof maxDurationMs !== "number" ||
+    !Number.isSafeInteger(maxDurationMs) ||
+    maxDurationMs < 1 ||
+    maxDurationMs > MAX_JPEG_CODEC_DURATION_MS
+  ) {
+    return err(
+      "RESOURCE_LIMIT",
+      "INVALID_LIMITS",
+      "JPEG maxDurationMs must be a positive integer within bounds.",
+    );
+  }
+  return ok(performance.now() + maxDurationMs);
+}
+
+function remainingJpegDurationMs(deadlineMs: number | undefined): number | undefined {
+  if (deadlineMs === undefined) return undefined;
+  const rem = Math.floor(deadlineMs - performance.now());
+  return rem < 1 ? 0 : Math.min(MAX_JPEG_CODEC_DURATION_MS, rem);
+}
+
+function withRemainingJpegCodecOpts(
+  codecOpts: JpegDecodeOptions | undefined,
+  deadlineMs: number | undefined,
+): { readonly opts: JpegDecodeOptions | undefined; readonly timedOut: boolean } {
+  const rem = remainingJpegDurationMs(deadlineMs);
+  if (rem === undefined) return { opts: codecOpts, timedOut: false };
+  if (rem < 1) return { opts: codecOpts, timedOut: true };
+  return {
+    opts: { ...codecOpts, maxDurationMs: rem },
+    timedOut: false,
+  };
+}
+
+function wipeDecodedJpegBlocks(dct: DecodedJpegDct): void {
+  for (const comp of dct.components) {
+    comp.blocks.fill(0);
+  }
+}
+
 /**
  * Compute the 32-byte LSB-invariant cover digest `dctTopHash` for `GEJ1` Mode 1 keyed
  * placement per docs/CARRIER_FORMATS.md §5.2:
  *
  * `SHA-256(u32BE(width) || u32BE(height) || u32BE(E) || [signByte, (maskedMag >> 8), (maskedMag & 0xFF)]...)`
  * streamed through a single `<= 64 KiB` scratch buffer over every Y-AC coefficient in
- * strict block raster order (`by, bx, k = 1..63`).
+ * strict block raster order (`by, bx, k = 1..63`). Checks optional `signal?.aborted`
+ * every ~64 KiB flush (returning `null` if cancelled).
  */
 export function computeJpegDctTopHash(
   width: number,
   height: number,
   eligibleCoeffs: number,
   yBlocks: Int16Array,
-): Uint8Array {
+): Uint8Array;
+export function computeJpegDctTopHash(
+  width: number,
+  height: number,
+  eligibleCoeffs: number,
+  yBlocks: Int16Array,
+  signal: AbortSignal | undefined,
+): Uint8Array | null;
+export function computeJpegDctTopHash(
+  width: number,
+  height: number,
+  eligibleCoeffs: number,
+  yBlocks: Int16Array,
+  signal?: AbortSignal,
+): Uint8Array | null {
+  if (signal?.aborted) {
+    return null;
+  }
   const numBlocks = Math.floor(yBlocks.length / 64);
   const prefix = new Uint8Array(12);
   const scratch = new Uint8Array(DCT_TOP_HASH_SCRATCH_BYTES);
@@ -283,10 +345,16 @@ export function computeJpegDctTopHash(
         scratch[cursor++] = (maskedMag >>> 8) & 0xff;
         scratch[cursor++] = maskedMag & 0xff;
         if (cursor === DCT_TOP_HASH_SCRATCH_BYTES) {
+          if (signal?.aborted) {
+            return null;
+          }
           hasher.update(scratch);
           cursor = 0;
         }
       }
+    }
+    if (signal?.aborted) {
+      return null;
     }
     if (cursor > 0) {
       hasher.update(scratch.subarray(0, cursor));
@@ -347,38 +415,80 @@ class SequentialCoeffSequence implements CoeffSequence {
   }
 }
 
+/**
+ * Compact `Uint32Array(numBlocks)` (`<= 1 MiB` at 16 Mpx) per-block prefix-sum
+ * lookup for keyed `GEJ1` coefficient selection, replacing a flat 48 MiB
+ * `Uint32Array(eligibleCoeffs)` allocation.
+ */
+function buildEligibleCoeffBlockPrefixSums(yBlocks: Int16Array): Uint32Array {
+  const numBlocks = Math.floor(yBlocks.length / 64);
+  const prefixSums = new Uint32Array(numBlocks);
+  let running = 0;
+  for (let b = 0; b < numBlocks; b++) {
+    const base = b * 64;
+    for (let k = 1; k < 64; k++) {
+      const c = yBlocks[base + k]!;
+      const mag = c < 0 ? -c : c;
+      if (mag >= 2 && mag <= 1023) {
+        running++;
+      }
+    }
+    prefixSums[b] = running;
+  }
+  return prefixSums;
+}
+
 class KeyedCoeffSequence implements CoeffSequence {
   private readonly perm: SparsePixelPermutation;
+  private readonly yBlocks: Int16Array;
+  private readonly blockPrefixSums: Uint32Array;
+  private readonly numBlocks: number;
 
-  constructor(perm: SparsePixelPermutation) {
+  constructor(
+    perm: SparsePixelPermutation,
+    yBlocks: Int16Array,
+    blockPrefixSums: Uint32Array,
+  ) {
     this.perm = perm;
+    this.yBlocks = yBlocks;
+    this.blockPrefixSums = blockPrefixSums;
+    this.numBlocks = blockPrefixSums.length;
   }
 
   nextCoeffIndex(): number {
-    return this.perm.nextPixelIndex();
+    const ord = this.perm.nextEligibleOrdinal();
+    let lo = 0;
+    let hi = this.numBlocks - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (this.blockPrefixSums[mid]! > ord) {
+        hi = mid;
+      } else {
+        lo = mid + 1;
+      }
+    }
+    const prev = lo > 0 ? this.blockPrefixSums[lo - 1]! : 0;
+    let remaining = ord - prev;
+    const base = lo * 64;
+    const blocks = this.yBlocks;
+    for (let k = 1; k < 64; k++) {
+      const idx = base + k;
+      const c = blocks[idx]!;
+      const mag = c < 0 ? -c : c;
+      if (mag >= 2 && mag <= 1023) {
+        if (remaining === 0) {
+          return idx;
+        }
+        remaining--;
+      }
+    }
+    throw new RangeError("Eligible JPEG coefficient ordinal out of bounds.");
   }
 
   wipe(): void {
     this.perm.wipe();
+    this.blockPrefixSums.fill(0);
   }
-}
-
-function collectEligibleCoeffIndices(yBlocks: Int16Array, eligibleCoeffs: number): Uint32Array {
-  const indices = new Uint32Array(eligibleCoeffs);
-  const numBlocks = Math.floor(yBlocks.length / 64);
-  let cursor = 0;
-  for (let b = 0; b < numBlocks && cursor < eligibleCoeffs; b++) {
-    const base = b * 64;
-    for (let k = 1; k < 64 && cursor < eligibleCoeffs; k++) {
-      const idx = base + k;
-      const c = yBlocks[idx]!;
-      const mag = c < 0 ? -c : c;
-      if (mag >= 2 && mag <= 1023) {
-        indices[cursor++] = idx;
-      }
-    }
-  }
-  return indices;
 }
 
 function resolvePlacementOptions(
@@ -428,9 +538,14 @@ function createCoeffSequence(
   height: number,
   eligibleCoeffs: number,
   yBlocks: Int16Array,
+  signal?: AbortSignal,
 ): Result<CoeffSequence> {
   if (placement === "standard") {
     return ok(new SequentialCoeffSequence(yBlocks, eligibleCoeffs));
+  }
+
+  if (signal?.aborted) {
+    return err("CANCELLED", "PERM_CANCELLED", "JPEG keyed permutation derivation cancelled.");
   }
 
   const keyRes = validatePasswordBytes(placementKey);
@@ -449,7 +564,11 @@ function createCoeffSequence(
   let prngSeed: Uint8Array | undefined;
 
   try {
-    dctTopHash = computeJpegDctTopHash(width, height, eligibleCoeffs, yBlocks);
+    const hashRes = computeJpegDctTopHash(width, height, eligibleCoeffs, yBlocks, signal);
+    if (hashRes === null) {
+      return err("CANCELLED", "PERM_CANCELLED", "JPEG keyed permutation derivation cancelled.");
+    }
+    dctTopHash = hashRes;
 
     salt = new Uint8Array(GEJ1_PERM_SALT_BYTES);
     salt.set(GEJ1_PERM_SALT_DOMAIN, 0);
@@ -463,11 +582,13 @@ function createCoeffSequence(
 
     const chachaKey = prngSeed.subarray(0, 32);
     const chachaNonce = prngSeed.subarray(32, 44);
-    const eligibleIndices = collectEligibleCoeffIndices(yBlocks, eligibleCoeffs);
+    const blockPrefixSums = buildEligibleCoeffBlockPrefixSums(yBlocks);
 
     return ok(
       new KeyedCoeffSequence(
-        new SparsePixelPermutation(chachaKey, chachaNonce, eligibleCoeffs, eligibleIndices),
+        new SparsePixelPermutation(chachaKey, chachaNonce, eligibleCoeffs, null),
+        yBlocks,
+        blockPrefixSums,
       ),
     );
   } finally {
@@ -491,18 +612,22 @@ function buildGej1Header(placement: PlacementMode, payloadLength: number): Uint8
   return header;
 }
 
+type CoeffLoopStopReason = "ok" | "cancelled" | "timeout";
+
 function embedBytesInCoeffs(
   yBlocks: Int16Array,
   seq: CoeffSequence,
   data: Uint8Array,
   metrics: { modifiedCoeffs: number },
   signal?: AbortSignal,
-): boolean {
+  deadlineMs?: number,
+): CoeffLoopStopReason {
   let modified = metrics.modifiedCoeffs;
   const len = data.length;
   for (let i = 0; i < len; i++) {
-    if ((i & ABORT_CHECK_BYTE_MASK) === 0 && signal?.aborted) {
-      return false;
+    if ((i & ABORT_CHECK_BYTE_MASK) === 0) {
+      if (signal?.aborted) return "cancelled";
+      if (deadlineMs !== undefined && performance.now() >= deadlineMs) return "timeout";
     }
     const byteVal = data[i]!;
     for (let shift = 7; shift >= 0; shift--) {
@@ -517,7 +642,7 @@ function embedBytesInCoeffs(
     }
   }
   metrics.modifiedCoeffs = modified;
-  return true;
+  return "ok";
 }
 
 function extractBytesFromCoeffs(
@@ -525,12 +650,22 @@ function extractBytesFromCoeffs(
   seq: CoeffSequence,
   byteLength: number,
   signal?: AbortSignal,
-): Uint8Array | null {
+  deadlineMs?: number,
+):
+  | { readonly status: "ok"; readonly bytes: Uint8Array }
+  | { readonly status: "cancelled" }
+  | { readonly status: "timeout" } {
   const out = new Uint8Array(byteLength);
   for (let i = 0; i < byteLength; i++) {
-    if ((i & ABORT_CHECK_BYTE_MASK) === 0 && signal?.aborted) {
-      wipeBytes(out);
-      return null;
+    if ((i & ABORT_CHECK_BYTE_MASK) === 0) {
+      if (signal?.aborted) {
+        wipeBytes(out);
+        return { status: "cancelled" };
+      }
+      if (deadlineMs !== undefined && performance.now() >= deadlineMs) {
+        wipeBytes(out);
+        return { status: "timeout" };
+      }
     }
     let byteVal = 0;
     for (let bit = 0; bit < 8; bit++) {
@@ -539,7 +674,7 @@ function extractBytesFromCoeffs(
     }
     out[i] = byteVal;
   }
-  return out;
+  return { status: "ok", bytes: out };
 }
 
 function hasValidStandardGej1Header(yBlocks: Int16Array, eligibleCoeffs: number): boolean {
@@ -549,8 +684,12 @@ function hasValidStandardGej1Header(yBlocks: Int16Array, eligibleCoeffs: number)
   const seq = new SequentialCoeffSequence(yBlocks, eligibleCoeffs);
   let header: Uint8Array | null = null;
   try {
-    header = extractBytesFromCoeffs(yBlocks, seq, GEJ1_HEADER_BYTES);
-    if (header === null || !hasGej1Magic(header)) {
+    const headerRes = extractBytesFromCoeffs(yBlocks, seq, GEJ1_HEADER_BYTES);
+    if (headerRes.status !== "ok") {
+      return false;
+    }
+    header = headerRes.bytes;
+    if (!hasGej1Magic(header)) {
       return false;
     }
     const storedCrc24 = (header[9]! << 16) | (header[10]! << 8) | header[11]!;
@@ -578,8 +717,9 @@ function hasValidStandardGej1Header(yBlocks: Int16Array, eligibleCoeffs: number)
  * Evaluate strict Direct Huffman-Domain Path eligibility per docs/CARRIER_FORMATS.md §5.2:
  * Returns `true` ONLY when source is SOF0/SOF1/SOF2, all DQT tables are 8-bit (`Pq === 0`),
  * color space is Y/YCbCr (not Adobe APP14 RGB), all decoded AC coeffs satisfy `|c| <= 1023`,
- * all DC diffs fit Baseline `[-2047, 2047]`, `exifOrientation` is absent or `1` (or
- * `applyExifOrientation === false`), and no transform / quality / subsampling change is requested.
+ * all DC diffs fit Baseline `[-2047, 2047]`, `exifOrientation` is absent or `1` without
+ * malformed EXIF (or `applyExifOrientation === false`), and no transform / quality /
+ * subsampling change is requested.
  */
 export function isDirectJpegPathEligible(
   dct: DecodedJpegDct,
@@ -602,8 +742,8 @@ export function isDirectJpegPathEligible(
   }
   if (
     options?.applyExifOrientation !== false &&
-    dct.exifOrientation !== undefined &&
-    dct.exifOrientation !== 1
+    (dct.hasMalformedExif === true ||
+      (dct.exifOrientation !== undefined && dct.exifOrientation !== 1))
   ) {
     return false;
   }
@@ -632,27 +772,34 @@ export function inspectJpegCarrier(
     return err("CANCELLED", "INSPECT_CANCELLED", "JPEG carrier inspection cancelled.");
   }
 
-  const dctRes = decodeJpegDct(jpegBytes, options);
+  const dctRes = decodeJpegDct(jpegBytes, {
+    ...options,
+    tolerantExif: options?.tolerantExif ?? true,
+  });
   if (!dctRes.ok) return dctRes;
   const dct = dctRes.value;
-  const yBlocks = dct.components[0]!.blocks;
-  const { eligibleCoeffs, capacityBytes } = computeJpegCapacityFromBlocks(yBlocks);
-  const hasStandardStegoHeader = hasValidStandardGej1Header(yBlocks, eligibleCoeffs);
+  try {
+    const yBlocks = dct.components[0]!.blocks;
+    const { eligibleCoeffs, capacityBytes } = computeJpegCapacityFromBlocks(yBlocks);
+    const hasStandardStegoHeader = hasValidStandardGej1Header(yBlocks, eligibleCoeffs);
 
-  return ok({
-    width: dct.width,
-    height: dct.height,
-    fileBytes: dct.fileBytes,
-    frameType: dct.frameType,
-    colorSpace: dct.colorSpace,
-    subsampling: dct.subsampling,
-    eligibleCoeffs,
-    capacityBytes,
-    hasStandardStegoHeader,
-    directPathEligible: isDirectJpegPathEligible(dct),
-    exifOrientation: dct.exifOrientation,
-    metadataFields: dct.metadataFields,
-  });
+    return ok({
+      width: dct.width,
+      height: dct.height,
+      fileBytes: dct.fileBytes,
+      frameType: dct.frameType,
+      colorSpace: dct.colorSpace,
+      subsampling: dct.subsampling,
+      eligibleCoeffs,
+      capacityBytes,
+      hasStandardStegoHeader,
+      directPathEligible: isDirectJpegPathEligible(dct),
+      exifOrientation: dct.exifOrientation,
+      metadataFields: dct.metadataFields,
+    });
+  } finally {
+    wipeDecodedJpegBlocks(dct);
+  }
 }
 
 function validateEnvelopeForEmbed(envelopeBytes: Uint8Array): Result<Uint8Array> {
@@ -701,6 +848,10 @@ export function extractEnvelopeFromJpeg(
   codecOpts?: JpegDecodeOptions,
   onProgress?: StegoProgressCallback,
 ): Result<JpegStegoExtractResult> {
+  const deadlineRes = startJpegDeadline(codecOpts);
+  if (!deadlineRes.ok) return deadlineRes;
+  const deadlineMs = deadlineRes.value;
+
   if (extractOpts !== undefined && (extractOpts === null || typeof extractOpts !== "object")) {
     return err("MALFORMED_CARRIER", "INVALID_STEGO_OPTIONS", "Steganography options must be an object.");
   }
@@ -712,8 +863,16 @@ export function extractEnvelopeFromJpeg(
 
   onProgress?.(10, "decoding");
 
-  // Step 2: Decode JPEG DCT grid under APP_JPEG_LIMITS.
-  const dctRes = decodeJpegDct(jpegBytes, codecOpts);
+  const decodeBudget = withRemainingJpegCodecOpts(codecOpts, deadlineMs);
+  if (decodeBudget.timedOut) {
+    return err("RESOURCE_LIMIT", "DECODE_TIMEOUT", "JPEG decoding time limit exceeded.");
+  }
+
+  // Step 2: Decode JPEG DCT grid under APP_JPEG_LIMITS (tolerantExif defaults to true for extraction).
+  const dctRes = decodeJpegDct(jpegBytes, {
+    ...decodeBudget.opts,
+    tolerantExif: codecOpts?.tolerantExif ?? true,
+  });
   if (!dctRes.ok) return dctRes;
 
   onProgress?.(55, "extracting");
@@ -724,6 +883,13 @@ export function extractEnvelopeFromJpeg(
   let header: Uint8Array | null = null;
 
   try {
+    if (codecOpts?.signal?.aborted) {
+      return err("CANCELLED", "EXTRACT_CANCELLED", "JPEG steganographic extraction cancelled.");
+    }
+    if (deadlineMs !== undefined && performance.now() >= deadlineMs) {
+      return err("RESOURCE_LIMIT", "DECODE_TIMEOUT", "JPEG extraction time limit exceeded.");
+    }
+
     // Step 3: Count eligible Y-AC coefficients E (2 <= |c| <= 1023); require E >= 96.
     const { eligibleCoeffs, capacityBytes } = computeJpegCapacityFromBlocks(yBlocks);
     if (eligibleCoeffs < GEJ1_HEADER_COEFFS) {
@@ -741,15 +907,31 @@ export function extractEnvelopeFromJpeg(
       dct.height,
       eligibleCoeffs,
       yBlocks,
+      codecOpts?.signal,
     );
-    if (!seqRes.ok) return seqRes;
+    if (!seqRes.ok) {
+      if (seqRes.error.code === "CANCELLED") {
+        return err("CANCELLED", "EXTRACT_CANCELLED", "JPEG steganographic extraction cancelled.");
+      }
+      return seqRes;
+    }
     seq = seqRes.value;
 
     // Step 4: Extract 12-byte header from seq[0, 96) MSB-first and verify "GEJ1" magic.
-    header = extractBytesFromCoeffs(yBlocks, seq, GEJ1_HEADER_BYTES, codecOpts?.signal);
-    if (header === null) {
+    const headerRes = extractBytesFromCoeffs(
+      yBlocks,
+      seq,
+      GEJ1_HEADER_BYTES,
+      codecOpts?.signal,
+      deadlineMs,
+    );
+    if (headerRes.status === "cancelled") {
       return err("CANCELLED", "EXTRACT_CANCELLED", "JPEG steganographic extraction cancelled.");
     }
+    if (headerRes.status === "timeout") {
+      return err("RESOURCE_LIMIT", "DECODE_TIMEOUT", "JPEG extraction time limit exceeded.");
+    }
+    header = headerRes.bytes;
     if (!hasGej1Magic(header)) {
       return err(
         "MALFORMED_CARRIER",
@@ -800,10 +982,20 @@ export function extractEnvelopeFromJpeg(
     }
 
     // Step 9: Extract payloadLength bytes from seq[96, 96 + payloadLength * 8).
-    const envelopeBytes = extractBytesFromCoeffs(yBlocks, seq, payloadLength, codecOpts?.signal);
-    if (envelopeBytes === null) {
+    const bodyRes = extractBytesFromCoeffs(
+      yBlocks,
+      seq,
+      payloadLength,
+      codecOpts?.signal,
+      deadlineMs,
+    );
+    if (bodyRes.status === "cancelled") {
       return err("CANCELLED", "EXTRACT_CANCELLED", "JPEG steganographic extraction cancelled.");
     }
+    if (bodyRes.status === "timeout") {
+      return err("RESOURCE_LIMIT", "DECODE_TIMEOUT", "JPEG extraction time limit exceeded.");
+    }
+    const envelopeBytes = bodyRes.bytes;
 
     // Step 10: Verify extracted bytes pass inspectEnvelope outer framing (GENV v1 or v2).
     const envCheck = inspectEnvelope(envelopeBytes);
@@ -828,6 +1020,7 @@ export function extractEnvelopeFromJpeg(
   } finally {
     wipeBytes(header);
     seq?.wipe();
+    wipeDecodedJpegBlocks(dct);
   }
 }
 
@@ -847,12 +1040,14 @@ function embedIntoDctAndVerify(
     readonly dpi?: number;
     readonly exifApp1Bytes?: Uint8Array;
     readonly codecOpts?: JpegDecodeOptions;
+    readonly deadlineMs?: number;
     readonly onProgress?: StegoProgressCallback;
     readonly wipeDctBlocks?: boolean;
   },
 ): Result<JpegStegoEmbedResult> {
   const { width, height } = dctInput;
   const yBlocks = dctInput.components[0]!.blocks;
+  const deadlineMs = encodeOpts.deadlineMs;
   let seq: CoeffSequence | undefined;
   let header: Uint8Array | undefined;
   let outputJpeg: Uint8Array | undefined;
@@ -862,6 +1057,14 @@ function embedIntoDctAndVerify(
   const metrics = { modifiedCoeffs: 0 };
 
   try {
+    const signal = encodeOpts.codecOpts?.signal;
+    if (signal?.aborted) {
+      return err("CANCELLED", "EMBED_CANCELLED", "JPEG steganographic embedding cancelled.");
+    }
+    if (deadlineMs !== undefined && performance.now() >= deadlineMs) {
+      return err("RESOURCE_LIMIT", "ENCODE_TIMEOUT", "JPEG encoding time limit exceeded.");
+    }
+
     const cap = computeJpegCapacityFromBlocks(yBlocks);
     eligibleCoeffs = cap.eligibleCoeffs;
     capacityMaxBytes = cap.capacityBytes;
@@ -882,16 +1085,29 @@ function embedIntoDctAndVerify(
       height,
       eligibleCoeffs,
       yBlocks,
+      signal,
     );
-    if (!seqRes.ok) return seqRes;
+    if (!seqRes.ok) {
+      if (seqRes.error.code === "CANCELLED") {
+        return err("CANCELLED", "EMBED_CANCELLED", "JPEG steganographic embedding cancelled.");
+      }
+      return seqRes;
+    }
     seq = seqRes.value;
 
-    const signal = encodeOpts.codecOpts?.signal;
-    if (!embedBytesInCoeffs(yBlocks, seq, header, metrics, signal)) {
+    const hdrStatus = embedBytesInCoeffs(yBlocks, seq, header, metrics, signal, deadlineMs);
+    if (hdrStatus === "cancelled") {
       return err("CANCELLED", "EMBED_CANCELLED", "JPEG steganographic embedding cancelled.");
     }
-    if (!embedBytesInCoeffs(yBlocks, seq, envelope, metrics, signal)) {
+    if (hdrStatus === "timeout") {
+      return err("RESOURCE_LIMIT", "ENCODE_TIMEOUT", "JPEG encoding time limit exceeded.");
+    }
+    const bodyStatus = embedBytesInCoeffs(yBlocks, seq, envelope, metrics, signal, deadlineMs);
+    if (bodyStatus === "cancelled") {
       return err("CANCELLED", "EMBED_CANCELLED", "JPEG steganographic embedding cancelled.");
+    }
+    if (bodyStatus === "timeout") {
+      return err("RESOURCE_LIMIT", "ENCODE_TIMEOUT", "JPEG encoding time limit exceeded.");
     }
 
     seq.wipe();
@@ -904,11 +1120,17 @@ function embedIntoDctAndVerify(
     const limitsRes = resolveJpegLimits(encodeOpts.codecOpts?.limits);
     if (!limitsRes.ok) return limitsRes;
 
+    const encRemaining = remainingJpegDurationMs(deadlineMs);
+    if (encRemaining !== undefined && encRemaining < 1) {
+      return err("RESOURCE_LIMIT", "ENCODE_TIMEOUT", "JPEG encoding time limit exceeded.");
+    }
+
     const encodedRes = encodeDctToBaselineJpeg(dctInput, {
       dpi: encodeOpts.dpi,
       exifApp1Bytes: encodeOpts.exifApp1Bytes,
       maxFileBytes: limitsRes.value.maxFileBytes,
       signal,
+      maxDurationMs: encRemaining,
     });
     if (encodeOpts.wipeDctBlocks) {
       wipeJpegDctInputBlocks(dctInput);
@@ -925,12 +1147,18 @@ function embedIntoDctAndVerify(
 
   encodeOpts.onProgress?.(80, "verifying");
 
+  const verifyBudget = withRemainingJpegCodecOpts(encodeOpts.codecOpts, deadlineMs);
+  if (verifyBudget.timedOut) {
+    wipeBytes(outputJpeg);
+    return err("RESOURCE_LIMIT", "DECODE_TIMEOUT", "JPEG verification time limit exceeded.");
+  }
+
   // Mandatory local round-trip verification (docs/CARRIER_FORMATS.md §1.4 & §5.2).
   const verifyExtractOpts: JpegStegoExtractOptions =
     placement === "keyed"
       ? { placement: "keyed", placementKey }
       : { placement: "standard" };
-  const verifyRes = extractEnvelopeFromJpeg(outputJpeg, verifyExtractOpts, encodeOpts.codecOpts);
+  const verifyRes = extractEnvelopeFromJpeg(outputJpeg, verifyExtractOpts, verifyBudget.opts);
   if (!verifyRes.ok) {
     wipeBytes(outputJpeg);
     if (verifyRes.error.code === "CANCELLED" || verifyRes.error.code === "RESOURCE_LIMIT") {
@@ -992,6 +1220,10 @@ export function embedEnvelopeInOwnedJpegDct(
 ): Result<JpegStegoEmbedResult> {
   let completed = false;
   try {
+    const deadlineRes = startJpegDeadline(codecOpts);
+    if (!deadlineRes.ok) return deadlineRes;
+    const deadlineMs = deadlineRes.value;
+
     const limitsRes = resolveJpegLimits(codecOpts?.limits);
     if (!limitsRes.ok) return limitsRes;
 
@@ -1036,16 +1268,121 @@ export function embedEnvelopeInOwnedJpegDct(
       dpi: embedOpts?.dpi,
       exifApp1Bytes: embedOpts?.exifApp1Bytes,
       codecOpts,
+      deadlineMs,
       onProgress,
       wipeDctBlocks: true,
     });
   } finally {
     if (!completed) {
-      for (const comp of dct.components) {
-        comp.blocks.fill(0);
-      }
+      wipeDecodedJpegBlocks(dct);
     }
   }
+}
+
+function runEmbedRgba8ToJpeg(
+  width: number,
+  height: number,
+  rgba: Uint8Array,
+  envelopeBytes: Uint8Array,
+  takeOwnership: boolean,
+  embedOpts?: JpegRgbaStegoEmbedOptions,
+  codecOpts?: JpegDecodeOptions,
+  onProgress?: StegoProgressCallback,
+): Result<JpegStegoEmbedResult> {
+  let ownedWiped = false;
+  try {
+    const deadlineRes = startJpegDeadline(codecOpts);
+    if (!deadlineRes.ok) return deadlineRes;
+    const deadlineMs = deadlineRes.value;
+
+    const limitsRes = resolveJpegLimits(codecOpts?.limits);
+    if (!limitsRes.ok) return limitsRes;
+
+    const envRes = validateEnvelopeForEmbed(envelopeBytes);
+    if (!envRes.ok) return envRes;
+    const envelope = envRes.value;
+
+    if (embedOpts !== undefined && (embedOpts === null || typeof embedOpts !== "object")) {
+      return err("MALFORMED_CARRIER", "INVALID_STEGO_OPTIONS", "Steganography options must be an object.");
+    }
+
+    const placementCheck = resolvePlacementOptions(embedOpts?.placement, embedOpts?.placementKey);
+    if (!placementCheck.ok) return placementCheck;
+    const { placement, placementKey } = placementCheck.value;
+
+    const qualityRes = validateJpegQuality(embedOpts?.jpegQuality ?? DEFAULT_JPEG_QUALITY);
+    if (!qualityRes.ok) return qualityRes;
+
+    const subsampling = embedOpts?.jpegSubsampling ?? "4:2:0";
+    if (subsampling !== "4:4:4" && subsampling !== "4:2:0") {
+      return err(
+        "UNSUPPORTED_FORMAT",
+        "INVALID_SUBSAMPLING",
+        "JPEG chroma subsampling must be '4:2:0' or '4:4:4'.",
+      );
+    }
+
+    onProgress?.(15, "decoding");
+
+    const fdctRemaining = remainingJpegDurationMs(deadlineMs);
+    if (fdctRemaining !== undefined && fdctRemaining < 1) {
+      return err("RESOURCE_LIMIT", "ENCODE_TIMEOUT", "JPEG encoding time limit exceeded.");
+    }
+
+    const dctRes = encodeRgba8ToDct(width, height, rgba, {
+      quality: qualityRes.value,
+      subsampling,
+      signal: codecOpts?.signal,
+      maxDurationMs: fdctRemaining,
+    });
+    // Wipe caller-owned RGBA working buffer immediately after FDCT (-64 MiB peak before JPEG encode + verify).
+    if (takeOwnership && isUint8Array(rgba) && !isSharedBuffer(rgba)) {
+      wipeBytes(rgba);
+      ownedWiped = true;
+    }
+    if (!dctRes.ok) return dctRes;
+
+    onProgress?.(40, "embedding");
+
+    return embedIntoDctAndVerify(dctRes.value, envelope, placement, placementKey, "transcode", {
+      dpi: embedOpts?.dpi,
+      exifApp1Bytes: embedOpts?.exifApp1Bytes,
+      codecOpts,
+      deadlineMs,
+      onProgress,
+      wipeDctBlocks: true,
+    });
+  } finally {
+    if (takeOwnership && !ownedWiped && isUint8Array(rgba) && !isSharedBuffer(rgba)) {
+      wipeBytes(rgba);
+    }
+  }
+}
+
+/**
+ * Ownership-taking variant of `embedEnvelopeInRgba8ToJpeg`: wipes and releases
+ * `ownedRgba` immediately after `encodeRgba8ToDct` (eliminating up to 64 MiB peak
+ * RAM overlap with JPEG Huffman encoding and mandatory round-trip verification).
+ */
+export function embedEnvelopeInOwnedRgba8ToJpeg(
+  width: number,
+  height: number,
+  ownedRgba: Uint8Array,
+  envelopeBytes: Uint8Array,
+  embedOpts?: JpegRgbaStegoEmbedOptions,
+  codecOpts?: JpegDecodeOptions,
+  onProgress?: StegoProgressCallback,
+): Result<JpegStegoEmbedResult> {
+  return runEmbedRgba8ToJpeg(
+    width,
+    height,
+    ownedRgba,
+    envelopeBytes,
+    true,
+    embedOpts,
+    codecOpts,
+    onProgress,
+  );
 }
 
 /**
@@ -1053,6 +1390,7 @@ export function embedEnvelopeInOwnedJpegDct(
  * `jpegSubsampling`), embed a structurally valid encrypted `GENV` v1/v2 envelope directly
  * into quantized Y-AC coefficients (`GEJ1`, zero post-embed quantization loss), encode as
  * canonical Baseline `SOF0` JPEG, and verify local round-trip before returning.
+ * Does not mutate caller's `rgba` buffer.
  */
 export function embedEnvelopeInRgba8ToJpeg(
   width: number,
@@ -1063,51 +1401,16 @@ export function embedEnvelopeInRgba8ToJpeg(
   codecOpts?: JpegDecodeOptions,
   onProgress?: StegoProgressCallback,
 ): Result<JpegStegoEmbedResult> {
-  const limitsRes = resolveJpegLimits(codecOpts?.limits);
-  if (!limitsRes.ok) return limitsRes;
-
-  const envRes = validateEnvelopeForEmbed(envelopeBytes);
-  if (!envRes.ok) return envRes;
-  const envelope = envRes.value;
-
-  if (embedOpts !== undefined && (embedOpts === null || typeof embedOpts !== "object")) {
-    return err("MALFORMED_CARRIER", "INVALID_STEGO_OPTIONS", "Steganography options must be an object.");
-  }
-
-  const placementCheck = resolvePlacementOptions(embedOpts?.placement, embedOpts?.placementKey);
-  if (!placementCheck.ok) return placementCheck;
-  const { placement, placementKey } = placementCheck.value;
-
-  const qualityRes = validateJpegQuality(embedOpts?.jpegQuality ?? DEFAULT_JPEG_QUALITY);
-  if (!qualityRes.ok) return qualityRes;
-
-  const subsampling = embedOpts?.jpegSubsampling ?? "4:2:0";
-  if (subsampling !== "4:4:4" && subsampling !== "4:2:0") {
-    return err(
-      "UNSUPPORTED_FORMAT",
-      "INVALID_SUBSAMPLING",
-      "JPEG chroma subsampling must be '4:2:0' or '4:4:4'.",
-    );
-  }
-
-  onProgress?.(15, "decoding");
-
-  const dctRes = encodeRgba8ToDct(width, height, rgba, {
-    quality: qualityRes.value,
-    subsampling,
-    signal: codecOpts?.signal,
-  });
-  if (!dctRes.ok) return dctRes;
-
-  onProgress?.(40, "embedding");
-
-  return embedIntoDctAndVerify(dctRes.value, envelope, placement, placementKey, "transcode", {
-    dpi: embedOpts?.dpi,
-    exifApp1Bytes: embedOpts?.exifApp1Bytes,
+  return runEmbedRgba8ToJpeg(
+    width,
+    height,
+    rgba,
+    envelopeBytes,
+    false,
+    embedOpts,
     codecOpts,
     onProgress,
-    wipeDctBlocks: true,
-  });
+  );
 }
 
 /**
@@ -1126,6 +1429,10 @@ export function embedEnvelopeInJpeg(
   codecOpts?: JpegDecodeOptions,
   onProgress?: StegoProgressCallback,
 ): Result<JpegStegoEmbedResult> {
+  const deadlineRes = startJpegDeadline(codecOpts);
+  if (!deadlineRes.ok) return deadlineRes;
+  const deadlineMs = deadlineRes.value;
+
   const limitsRes = resolveJpegLimits(codecOpts?.limits);
   if (!limitsRes.ok) return limitsRes;
 
@@ -1159,7 +1466,17 @@ export function embedEnvelopeInJpeg(
 
   onProgress?.(10, "decoding");
 
-  const dctRes = decodeJpegDct(jpegBytes, codecOpts);
+  const decodeBudget = withRemainingJpegCodecOpts(codecOpts, deadlineMs);
+  if (decodeBudget.timedOut) {
+    return err("RESOURCE_LIMIT", "DECODE_TIMEOUT", "JPEG decoding time limit exceeded.");
+  }
+
+  // Allow strip-all embedding (no preserved EXIF output) to succeed on real-world smartphone
+  // JPEGs with >4 IFDs while conservatively disabling the direct path on malformed EXIF.
+  const dctRes = decodeJpegDct(jpegBytes, {
+    ...decodeBudget.opts,
+    tolerantExif: codecOpts?.tolerantExif ?? (embedOpts?.exifApp1Bytes === undefined),
+  });
   if (!dctRes.ok) return dctRes;
   const dct = dctRes.value;
 
@@ -1185,19 +1502,24 @@ export function embedEnvelopeInJpeg(
       dpi: embedOpts?.dpi,
       exifApp1Bytes: embedOpts?.exifApp1Bytes,
       codecOpts,
+      deadlineMs,
       onProgress,
       wipeDctBlocks: true,
     });
   }
 
+  const idctRemaining = remainingJpegDurationMs(deadlineMs);
+  if (idctRemaining !== undefined && idctRemaining < 1) {
+    wipeDecodedJpegBlocks(dct);
+    return err("RESOURCE_LIMIT", "DECODE_TIMEOUT", "JPEG decoding time limit exceeded.");
+  }
+
   // Transcode Path: IDCT -> optional EXIF orientation normalization -> FDCT+Quantize -> GEJ1 -> SOF0.
   const rgbaRes = dctToRgba8(dct, {
     signal: codecOpts?.signal,
-    maxDurationMs: codecOpts?.maxDurationMs,
+    maxDurationMs: idctRemaining,
   });
-  for (const comp of dct.components) {
-    comp.blocks.fill(0);
-  }
+  wipeDecodedJpegBlocks(dct);
   if (!rgbaRes.ok) return rgbaRes;
 
   let workingRgba: Uint8Array | undefined = rgbaRes.value.rgba;
@@ -1213,6 +1535,9 @@ export function embedEnvelopeInJpeg(
       dct.exifOrientation >= 2 &&
       dct.exifOrientation <= 8
     ) {
+      if (deadlineMs !== undefined && performance.now() >= deadlineMs) {
+        return err("RESOURCE_LIMIT", "ENCODE_TIMEOUT", "JPEG encoding time limit exceeded.");
+      }
       const oriented = applyExifOrientationRgba8(
         outW,
         outH,
@@ -1231,10 +1556,20 @@ export function embedEnvelopeInJpeg(
       targetRgba = orientedRgba;
     }
 
-    return embedEnvelopeInRgba8ToJpeg(
+    const transcodeBudget = withRemainingJpegCodecOpts(codecOpts, deadlineMs);
+    if (transcodeBudget.timedOut) {
+      return err("RESOURCE_LIMIT", "ENCODE_TIMEOUT", "JPEG encoding time limit exceeded.");
+    }
+
+    // Transfer ownership so targetRgba is wiped immediately after FDCT.
+    const owned = targetRgba;
+    if (owned === workingRgba) workingRgba = undefined;
+    if (owned === orientedRgba) orientedRgba = undefined;
+
+    return embedEnvelopeInOwnedRgba8ToJpeg(
       outW,
       outH,
-      targetRgba,
+      owned,
       envelope,
       {
         placement,
@@ -1244,7 +1579,7 @@ export function embedEnvelopeInJpeg(
         dpi: embedOpts?.dpi,
         exifApp1Bytes: embedOpts?.exifApp1Bytes,
       },
-      codecOpts,
+      transcodeBudget.opts,
       onProgress,
     );
   } finally {

@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import fc from "fast-check";
 import {
   decodeBech32m,
+  encodeBech32m,
   exportEncryptedKeyBackup,
   generateKeyPair,
   importEncryptedKeyBackup,
@@ -17,6 +18,7 @@ import {
 } from "../src/envelope/index.js";
 
 const FUZZ_SEED = 20260410;
+const BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 
 describe("Seeded Fast-Check Fuzzing (5,000+ Runs)", () => {
   it("inspectEnvelope never throws on 1,500 arbitrary random inputs", () => {
@@ -150,6 +152,53 @@ describe("Seeded Fast-Check Fuzzing (5,000+ Runs)", () => {
     );
   });
 
+  it("GEAR archive property: unpackArchive(packArchive(files)) == files (250 runs)", () => {
+    const mimeArb = fc.constantFrom(
+      "text/plain",
+      "application/octet-stream",
+      "application/json",
+      "image/png",
+      "",
+    );
+    const fileListArb = fc
+      .array(
+        fc.record({
+          baseName: fc.stringMatching(/^[a-zA-Z0-9_-]{1,24}$/),
+          ext: fc.constantFrom(".txt", ".bin", ".json", ""),
+          mimeType: mimeArb,
+          bytes: fc.uint8Array({ minLength: 0, maxLength: 512 }),
+        }),
+        { minLength: 1, maxLength: 12 },
+      )
+      .map((items) =>
+        items.map((item, idx) => ({
+          filename: `${idx}_${item.baseName}${item.ext}`,
+          mimeType: item.mimeType,
+          bytes: item.bytes,
+        })),
+      );
+
+    fc.assert(
+      fc.property(fileListArb, (files) => {
+        const packed = packArchive(files);
+        expect(packed.ok).toBe(true);
+        if (!packed.ok) return;
+
+        const unpacked = unpackArchive(packed.value);
+        expect(unpacked.ok).toBe(true);
+        if (!unpacked.ok) return;
+
+        expect(unpacked.value).toHaveLength(files.length);
+        for (let i = 0; i < files.length; i++) {
+          expect(unpacked.value[i]!.filename).toBe(files[i]!.filename);
+          expect(unpacked.value[i]!.mimeType).toBe(files[i]!.mimeType);
+          expect(unpacked.value[i]!.bytes).toEqual(files[i]!.bytes);
+        }
+      }),
+      { seed: FUZZ_SEED + 5, numRuns: 250 },
+    );
+  });
+
   it("importEncryptedKeyBackup never throws on 1,000 random and structurally mutated GEKB v1 buffers", async () => {
     const kp = generateKeyPair();
     const validRes = await exportEncryptedKeyBackup(kp.privateKey, "fuzz-backup-pw", "mobile-tor");
@@ -195,6 +244,105 @@ describe("Seeded Fast-Check Fuzzing (5,000+ Runs)", () => {
         }
       }),
       { seed: FUZZ_SEED + 3, numRuns: 1_000 },
+    );
+  });
+
+  it("GEKB v1 property: any byte mutation across salt/nonce/ciphertext/tag offsets 14..102 fails with AUTHENTICATION_FAILED (20 runs)", async () => {
+    const kp = generateKeyPair();
+    const validRes = await exportEncryptedKeyBackup(kp.privateKey, "gekb-body-pw", "mobile-tor");
+    expect(validRes.ok).toBe(true);
+    if (!validRes.ok) return;
+    const valid = validRes.value;
+
+    // Cover every region (salt 14..29, nonce 30..53, ciphertext 54..86, tag 87..102) deterministically.
+    await fc.assert(
+      fc.asyncProperty(
+        fc.oneof(
+          fc.integer({ min: 14, max: 29 }),
+          fc.integer({ min: 30, max: 53 }),
+          fc.integer({ min: 54, max: 86 }),
+          fc.integer({ min: 87, max: 102 }),
+        ),
+        fc.integer({ min: 1, max: 255 }),
+        async (offset, mask) => {
+          const mutated = new Uint8Array(valid);
+          mutated[offset] = mutated[offset]! ^ mask;
+          const res = await importEncryptedKeyBackup(mutated, "gekb-body-pw");
+          expect(res.ok).toBe(false);
+          if (!res.ok) {
+            expect(res.error.code).toBe("AUTHENTICATION_FAILED");
+          }
+        },
+      ),
+      { seed: FUZZ_SEED + 6, numRuns: 20 },
+    );
+  }, 30_000);
+
+  it("Bech32m property: roundtrip, mixed-case rejection, and 1..4-char substitution detection (500 runs)", () => {
+    const hrpArb = fc.stringMatching(/^[a-z]{1,12}$/);
+    const caseArb = hrpArb.chain((hrp) => {
+      const maxDataWords = 90 - hrp.length - 1 - 6;
+      const maxBytes = Math.floor((maxDataWords * 5) / 8);
+      return fc.record({
+        hrp: fc.constant(hrp),
+        data: fc.uint8Array({ minLength: 0, maxLength: Math.min(40, maxBytes) }),
+        errorCount: fc.integer({ min: 1, max: 4 }),
+        errorSeed: fc.integer({ min: 0, max: 0x7fffffff }),
+      });
+    });
+
+    fc.assert(
+      fc.property(caseArb, ({ hrp, data, errorCount, errorSeed }) => {
+        const encoded = encodeBech32m(hrp, data);
+        expect(encoded.length).toBeLessThanOrEqual(90);
+
+        // Exact lowercase & uppercase round-trips.
+        const decLower = decodeBech32m(encoded);
+        expect(decLower.ok).toBe(true);
+        if (!decLower.ok) return;
+        expect(decLower.value.hrp).toBe(hrp);
+        expect(decLower.value.data).toEqual(data);
+
+        const decUpper = decodeBech32m(encoded.toUpperCase());
+        expect(decUpper.ok).toBe(true);
+        if (decUpper.ok) {
+          expect(decUpper.value.hrp).toBe(hrp);
+          expect(decUpper.value.data).toEqual(data);
+        }
+
+        // Mixed-case rejection: uppercase the first HRP letter while leaving the rest lowercase.
+        const mixed = encoded[0]!.toUpperCase() + encoded.slice(1);
+        const decMixed = decodeBech32m(mixed);
+        expect(decMixed.ok).toBe(false);
+        if (!decMixed.ok) {
+          expect(decMixed.error.code).toBe("INVALID_KEY");
+          expect(decMixed.error.reason).toBe("BECH32M_MIXED_CASE");
+        }
+
+        // BIP-350 guarantees detection of ANY 1..4 character substitutions in the data+checksum part.
+        const sep = encoded.lastIndexOf("1");
+        const dataChars = encoded.slice(sep + 1).split("");
+        const k = Math.min(errorCount, dataChars.length);
+        const chosen = new Set<number>();
+        let rng = errorSeed >>> 0;
+        while (chosen.size < k) {
+          rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
+          chosen.add(rng % dataChars.length);
+        }
+        for (const pos of chosen) {
+          const origIdx = BECH32_CHARSET.indexOf(dataChars[pos]!);
+          rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
+          const delta = 1 + (rng % (BECH32_CHARSET.length - 1));
+          dataChars[pos] = BECH32_CHARSET[(origIdx + delta) % BECH32_CHARSET.length]!;
+        }
+        const mutated = `${encoded.slice(0, sep + 1)}${dataChars.join("")}`;
+        const decMut = decodeBech32m(mutated);
+        expect(decMut.ok).toBe(false);
+        if (!decMut.ok) {
+          expect(decMut.error.code).toBe("INVALID_KEY");
+        }
+      }),
+      { seed: FUZZ_SEED + 7, numRuns: 500 },
     );
   });
 

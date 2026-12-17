@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { createCipheriv, createHash, hkdfSync } from "node:crypto";
 import {
   AEAD_TAG_BYTES,
@@ -1739,6 +1739,65 @@ describe("GhostEnvelope GENV v2 Ephemeral Deniable Envelopes", () => {
       const hugeInsp = inspectEnvelope(huge);
       expect(hugeInsp.ok).toBe(false);
       if (!hugeInsp.ok) expect(hugeInsp.error.code).toBe("RESOURCE_LIMIT");
+    });
+
+    it("MEDIUM-2 / LOW-1: validates policyHooks before passwordUtf8 allocation and wipes policy secrets on prepareCompartment error paths", async () => {
+      const kp = generateKeyPair();
+      const sealed = await sealDeniableEnvelope({
+        kdfPreset: "mobile-tor",
+        primary: {
+          kind: "note",
+          payload: enc.encode("zeroize-ordering-check"),
+          x25519PublicKeys: [kp.publicKey],
+        },
+      });
+      expect(sealed.ok).toBe(true);
+      if (!sealed.ok) return;
+
+      // 1. Invalid policyHooks (direct or via options) MUST fail BEFORE validatePasswordBytes allocates passwordUtf8.
+      // Passing an empty password proves policyHooks validation ran first (STORAGE_UNAVAILABLE vs INVALID_KEY).
+      const badDirect = await openEnvelope(
+        sealed.value.bytes,
+        { type: "password", password: "" },
+        undefined,
+        { policyHooks: null as unknown as EnvelopePolicyHooks },
+      );
+      expect(badDirect.ok).toBe(false);
+      if (!badDirect.ok) {
+        expect(badDirect.error.code).toBe("STORAGE_UNAVAILABLE");
+        expect(badDirect.error.reason).toBe("POLICY_HOOK_FAILED");
+      }
+
+      // 2. prepareCompartment error path AFTER resolveCompartmentPolicy wipes 16-byte policyId/deviceKeyId and 32-byte localDwk.
+      const fillSpy = vi.spyOn(Uint8Array.prototype, "fill");
+      try {
+        const failedSeal = await sealDeniableEnvelope({
+          primary: {
+            kind: "note",
+            payload: new Uint8Array([0xff, 0xfe]), // invalid UTF-8 triggers error AFTER policy resolution
+            x25519PublicKeys: [kp.publicKey],
+            policy: { isDeviceBound: true },
+          },
+        });
+        expect(failedSeal.ok).toBe(false);
+        if (!failedSeal.ok) {
+          expect(failedSeal.error.code).toBe("MALFORMED_PAYLOAD");
+          expect(failedSeal.error.reason).toBe("INVALID_NOTE_UTF8");
+        }
+
+        const zeroWiped16Count = fillSpy.mock.calls.filter((args, idx) => {
+          const inst = fillSpy.mock.instances[idx];
+          return args[0] === 0 && inst instanceof Uint8Array && inst.byteLength === 16;
+        }).length;
+        const zeroWiped32 = fillSpy.mock.calls.some((args, idx) => {
+          const inst = fillSpy.mock.instances[idx];
+          return args[0] === 0 && inst instanceof Uint8Array && inst.byteLength === 32;
+        });
+        expect(zeroWiped16Count).toBeGreaterThanOrEqual(2); // policyId & deviceKeyId
+        expect(zeroWiped32).toBe(true); // localDwk
+      } finally {
+        fillSpy.mockRestore();
+      }
     });
   });
 });

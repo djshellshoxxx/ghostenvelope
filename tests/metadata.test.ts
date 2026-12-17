@@ -26,6 +26,8 @@ import {
   getProfilesByCategory,
   isForbiddenFabricationKey,
   isProfileId,
+  isValidPngLatin1Text,
+  isValidPngUtf8Text,
   parseExifTiff,
   pixelsPerMeterToDpi,
   planMetadataExport,
@@ -35,10 +37,13 @@ import {
   validateCustomMetadataFields,
   wrapExifApp1,
   type MetadataField,
+  type MetadataFieldStatus,
   type ProfileId,
 } from "../src/metadata/index.js";
+import { containsForbiddenMetadataValue } from "../src/metadata/key-guard.js";
 import { validatePngPreflight } from "../src/png/index.js";
 import { APP_PNG_LIMITS } from "../src/shared/index.js";
+import { createMetadataStatusBadge } from "../src/ui/components/metadata-inspector.js";
 import { be32, cat, chunk, makePng } from "./fixtures.js";
 
 function u16Bytes(val: number, le: boolean): number[] {
@@ -1463,5 +1468,643 @@ describe("Metadata Inspector, Scrubber & Anti-Fabrication Guards (src/metadata/i
     expect(benignRes.value.truncatedFieldCount).toBe(2);
     expect(benignRes.value.hasSensitiveFields).toBe(false);
     expect(benignRes.value.fields.find((f) => f.key === "PNG:TruncatedMetadata")?.sensitive).toBe(false);
+  });
+
+  it("F7: blocks invisible/format Unicode characters, NFKD-evaded XMP/RDF/C2PA values, and preserved-source smuggling", () => {
+    // 1. Invisible & format Unicode chars rejected across validator and PNG text codecs
+    const invisibleChars = [
+      "\u00ad",
+      "\u180e",
+      "\u200b",
+      "\u200c",
+      "\u200d",
+      "\u2028",
+      "\u2029",
+      "\u2060",
+      "\ufeff",
+      "\u{e0001}",
+      "\u{e0041}",
+    ];
+    for (const ch of invisibleChars) {
+      const text = `clean${ch}text`;
+      expect(isValidPngUtf8Text(text)).toBe(false);
+      const valRes = validateCustomMetadataEntry({ key: "Description", value: text });
+      expect(valRes.ok).toBe(false);
+      if (!valRes.ok) {
+        expect(valRes.error.reason).toBe("INVALID_METADATA_VALUE");
+      }
+      const chunkRes = buildPngAncillaryChunks({ textEntries: [{ keyword: "Description", value: text }] });
+      expect(chunkRes.ok).toBe(false);
+    }
+    expect(isValidPngLatin1Text("soft\u00adhyphen")).toBe(false);
+
+    // 2. Invisible Unicode + NFKD evasion of XMP / RDF / C2PA patterns caught by containsForbiddenMetadataValue
+    const smuggledPayloads = [
+      "<?x\u200bpacket begin=''?>",
+      "c2\u200bpa.manifest",
+      "c\u00b2pa.actions",
+      "<\u00adrdf:RDF>",
+      "＜？ｘｐａｃｋｅｔ",
+      'xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"',
+      'xmlns:dc="http://purl.org/dc/elements/1.1/"',
+      'xmlns:xmpMM="http://ns.adobe.com/xap/1.0/mm/"',
+      'xmlns:iptcCore="http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/"',
+      "http://ns.adobe.com/xap/1.0/",
+      "adobe:ns:meta/",
+      "c2pa.ingredients.v2",
+      '"claim_generator": "FakeDevice/1.0"',
+      '"claim_\u{e0020}generator": "TagSmuggle"',
+    ];
+    for (const payload of smuggledPayloads) {
+      expect(containsForbiddenMetadataValue(payload), `expected forbidden: ${payload}`).toBe(true);
+      const valRes = validateCustomMetadataEntry({ key: "Description", value: payload });
+      expect(valRes.ok).toBe(false);
+      if (!valRes.ok) {
+        expect(valRes.error.reason).toBe("FORBIDDEN_FABRICATION_FIELD");
+      }
+    }
+
+    // 3. Preserved-source smuggling stripped cleanly as status: "removed" in preserve-safe & preserve-genuine-raw
+    const smuggledSource: readonly MetadataField[] = [
+      {
+        key: "EXIF:ImageDescription",
+        category: "descriptive",
+        sensitive: false,
+        value: "<?xpacket begin=''?>",
+        rawValue: "<?x\u200bpacket begin=''?>",
+        container: "exif",
+      },
+      {
+        key: "EXIF:Make",
+        category: "camera",
+        sensitive: false,
+        value: "c2pa.manifest",
+        rawValue: "c2pa.manifest.v2",
+        container: "exif",
+      },
+      {
+        key: "EXIF:Artist",
+        category: "identifier-sensitive",
+        sensitive: true,
+        value: "<rdf:RDF>",
+        rawValue: "<rdf:RDF xmlns:dc='x'>",
+        container: "exif",
+      },
+      {
+        key: "PNG:tEXt:Description",
+        category: "descriptive",
+        sensitive: false,
+        value: '"claim_generator":"x"',
+        rawValue: '{"claim_generator":"FakeSigner"}',
+        container: "png-text",
+      },
+      {
+        key: "PNG:iTXt:Comment",
+        category: "descriptive",
+        sensitive: false,
+        value: "c2pa.assertions",
+        rawValue: "c2\u200bpa.assertions",
+        container: "png-itxt",
+      },
+      {
+        key: "PNG:tEXt:Software",
+        category: "software",
+        sensitive: false,
+        value: "GIMP",
+        rawValue: "GIMP",
+        container: "png-text",
+      },
+    ];
+
+    for (const mode of ["preserve-safe", "preserve-genuine-raw"] as const) {
+      for (const targetFormat of ["png", "jpeg", "bmp"] as const) {
+        const plan = planMetadataExport(smuggledSource, {
+          mode,
+          targetFormat,
+          outputWidth: 64,
+          outputHeight: 64,
+          allowConfirmedSensitiveKeys: ["EXIF:Artist"],
+        });
+        expect(plan.ok).toBe(true);
+        if (!plan.ok) continue;
+
+        const diffByKey = new Map(plan.value.diff.map((d) => [d.key, d]));
+        for (const badKey of [
+          "EXIF:ImageDescription",
+          "EXIF:Make",
+          "EXIF:Artist",
+          "PNG:tEXt:Description",
+          "PNG:iTXt:Comment",
+        ]) {
+          expect(diffByKey.get(badKey)?.status, `${mode}/${targetFormat}/${badKey}`).toBe("removed");
+          expect(plan.value.outputFields.some((f) => f.key === badKey)).toBe(false);
+        }
+        // Benign Software field still survives on PNG/JPEG
+        if (targetFormat === "png") {
+          expect(plan.value.outputFields.some((f) => f.key === "PNG:tEXt:Software")).toBe(true);
+        } else if (targetFormat === "jpeg") {
+          expect(plan.value.outputFields.some((f) => f.key === "EXIF:Software")).toBe(true);
+        }
+      }
+    }
+
+    // 4. PNG extraction marks smuggled XMP/C2PA values in benign tEXt/iTXt chunks as sensitive
+    const enc = new TextEncoder();
+    const smugglePng = makePng(4, 4, 8, 2, {
+      before: [
+        chunk("tEXt", enc.encode("Description\0<rdf:RDF xmlns:rdf='x'></rdf:RDF>")),
+        chunk("iTXt", cat(enc.encode("Comment\0"), Uint8Array.from([0, 0, 0, 0]), enc.encode("c2\u200bpa.manifest"))),
+      ],
+    });
+    const ext = extractPngMetadataFields(smugglePng);
+    expect(ext.ok).toBe(true);
+    if (ext.ok) {
+      expect(ext.value.hasSensitiveFields).toBe(true);
+      expect(ext.value.fields.find((f) => f.key === "PNG:tEXt:Description")?.sensitive).toBe(true);
+      expect(ext.value.fields.find((f) => f.key === "PNG:iTXt:Comment")?.sensitive).toBe(true);
+    }
+  });
+
+  it("F8: expands PII/provenance/FourCC key blocking and detects non-ASCII & unparsed sensitive EXIF tags", () => {
+    const newForbiddenKeys = [
+      "HostComputer",
+      "DocumentName",
+      "CreateDate",
+      "ModifyDate",
+      "Timestamp",
+      "OffsetTimeOriginal",
+      "SubSecTimeOriginal",
+      "DigitalSourceType",
+      "ClaimGenerator",
+      "CaptureID",
+      "AssetID",
+      "jumd",
+      "c2cl",
+      "c2as",
+      "c2cs",
+      "PNG:tEXt:jumd",
+      "EXIF:HostComputer",
+    ];
+    for (const key of newForbiddenKeys) {
+      expect(isForbiddenFabricationKey(key), `expected ${key} blocked`).toBe(true);
+      expect(validateCustomMetadataEntry({ key, value: "test" }).ok).toBe(false);
+    }
+
+    // Verify ZERO conflicts with all 35 compatibility profiles' legitimate suggestedTextKeys / make / software keys
+    for (const profile of METADATA_PROFILES) {
+      for (const suggested of profile.metadataPreset.suggestedTextKeys ?? []) {
+        expect(isForbiddenFabricationKey(suggested), `profile ${profile.id} key ${suggested}`).toBe(false);
+      }
+    }
+
+    // 1. Non-ASCII-typed (UNDEFINED=7 and BYTE=1) encodings of sensitive tags MUST set hasSensitiveFields=true
+    const nonAsciiSensitiveCases: ReadonlyArray<{
+      readonly name: string;
+      readonly ifd0: RawIfdEntrySpec[];
+      readonly exifIfd?: RawIfdEntrySpec[];
+      readonly expectedKey: string;
+    }> = [
+      {
+        name: "Artist (UNDEFINED)",
+        ifd0: [{ tag: EXIF_TAG.ARTIST, type: 7, count: 6, externalBytes: asciiBytes("Alice") }],
+        expectedKey: "EXIF:Artist",
+      },
+      {
+        name: "Copyright (BYTE)",
+        ifd0: [{ tag: EXIF_TAG.COPYRIGHT, type: 1, count: 8, externalBytes: asciiBytes("2026 Me") }],
+        expectedKey: "EXIF:Copyright",
+      },
+      {
+        name: "CameraOwnerName (UNDEFINED)",
+        ifd0: [],
+        exifIfd: [{ tag: EXIF_TAG.CAMERA_OWNER_NAME, type: 7, count: 6, externalBytes: asciiBytes("Owner") }],
+        expectedKey: "EXIF:CameraOwnerName",
+      },
+      {
+        name: "BodySerialNumber (BYTE)",
+        ifd0: [],
+        exifIfd: [{ tag: EXIF_TAG.BODY_SERIAL_NUMBER, type: 1, count: 9, externalBytes: asciiBytes("SN123456") }],
+        expectedKey: "EXIF:BodySerialNumber",
+      },
+      {
+        name: "LensSerialNumber (UNDEFINED)",
+        ifd0: [],
+        exifIfd: [{ tag: EXIF_TAG.LENS_SERIAL_NUMBER, type: 7, count: 9, externalBytes: asciiBytes("LN654321") }],
+        expectedKey: "EXIF:LensSerialNumber",
+      },
+      {
+        name: "ImageUniqueID (BYTE)",
+        ifd0: [],
+        exifIfd: [{ tag: EXIF_TAG.IMAGE_UNIQUE_ID, type: 1, count: 9, externalBytes: asciiBytes("deadbeef") }],
+        expectedKey: "EXIF:ImageUniqueID",
+      },
+    ];
+
+    for (const tc of nonAsciiSensitiveCases) {
+      const raw = buildSyntheticTiff({ le: true, ifd0: tc.ifd0, exifIfd: tc.exifIfd });
+      const parsed = parseExifTiff(raw);
+      expect(parsed.ok, tc.name).toBe(true);
+      if (!parsed.ok) continue;
+      expect(parsed.value.hasSensitiveFields, tc.name).toBe(true);
+      const f = parsed.value.fields.find((item) => item.key === tc.expectedKey);
+      expect(f, tc.name).toBeDefined();
+      expect(f?.sensitive, tc.name).toBe(true);
+      expect(f?.rawValue, `${tc.name} must not expose rawValue for non-ASCII`).toBeUndefined();
+    }
+
+    // 2. Additional sensitive/unparsed EXIF tags emit bounded sensitive entries
+    const additionalSensitiveTiff = buildSyntheticTiff({
+      le: true,
+      ifd0: [
+        { tag: EXIF_TAG.DOCUMENT_NAME, type: 2, count: 11, externalBytes: asciiBytes("secret.tif") },
+        { tag: EXIF_TAG.HOST_COMPUTER, type: 2, count: 11, externalBytes: asciiBytes("alice-mbp1") },
+        { tag: EXIF_TAG.XP_TITLE, type: 1, count: 8, externalBytes: Uint8Array.from([0x41, 0, 0x42, 0, 0x43, 0, 0, 0]) },
+        { tag: EXIF_TAG.XP_COMMENT, type: 1, count: 6, externalBytes: Uint8Array.from([0x41, 0, 0x42, 0, 0, 0]) },
+        { tag: EXIF_TAG.XP_AUTHOR, type: 1, count: 6, externalBytes: Uint8Array.from([0x41, 0, 0x42, 0, 0, 0]) },
+        { tag: EXIF_TAG.XP_KEYWORDS, type: 1, count: 6, externalBytes: Uint8Array.from([0x41, 0, 0x42, 0, 0, 0]) },
+        { tag: EXIF_TAG.XP_SUBJECT, type: 1, count: 6, externalBytes: Uint8Array.from([0x41, 0, 0x42, 0, 0, 0]) },
+        { tag: EXIF_TAG.SERIAL_NUMBER, type: 2, count: 10, externalBytes: asciiBytes("DNG-99887") },
+      ],
+      exifIfd: [
+        { tag: EXIF_TAG.OFFSET_TIME, type: 2, count: 7, externalBytes: asciiBytes("-05:00") },
+        { tag: EXIF_TAG.OFFSET_TIME_ORIGINAL, type: 2, count: 7, externalBytes: asciiBytes("-05:00") },
+        { tag: EXIF_TAG.OFFSET_TIME_DIGITIZED, type: 2, count: 7, externalBytes: asciiBytes("-05:00") },
+        {
+          tag: EXIF_TAG.USER_COMMENT,
+          type: 7,
+          count: 14,
+          externalBytes: Uint8Array.from([0x41, 0x53, 0x43, 0x49, 0x49, 0, 0, 0, 0x68, 0x69, 0x21, 0x21, 0x21, 0]),
+        },
+      ],
+    });
+    const parsedExtra = parseExifTiff(additionalSensitiveTiff);
+    expect(parsedExtra.ok).toBe(true);
+    if (!parsedExtra.ok) return;
+    expect(parsedExtra.value.hasSensitiveFields).toBe(true);
+    const extraKeys = new Map(parsedExtra.value.fields.map((f) => [f.key, f]));
+    for (const expected of [
+      "EXIF:DocumentName",
+      "EXIF:HostComputer",
+      "EXIF:XPTitle",
+      "EXIF:XPComment",
+      "EXIF:XPAuthor",
+      "EXIF:XPKeywords",
+      "EXIF:XPSubject",
+      "EXIF:SerialNumber",
+      "EXIF:OffsetTime",
+      "EXIF:OffsetTimeOriginal",
+      "EXIF:OffsetTimeDigitized",
+      "EXIF:UserComment",
+    ]) {
+      expect(extraKeys.get(expected)?.sensitive, `missing or non-sensitive ${expected}`).toBe(true);
+      expect([...(extraKeys.get(expected)?.value ?? "")].length).toBeLessThanOrEqual(256);
+    }
+  });
+
+  it("F2: enforces exact diff/outputFields vs emitted binary parity across all 6 planMetadataExport edge cases", () => {
+    // 1. Unified emitExif/shouldBuildExif: preserve-* with empty sourceFields + dpi or preservedOrientation !== 1
+    //    NEVER silently emits EXIF with empty diff/outputFields
+    const jpegDpiOnly = planMetadataExport([], {
+      mode: "preserve-safe",
+      targetFormat: "jpeg",
+      outputWidth: 64,
+      outputHeight: 64,
+      dpi: 300,
+    });
+    expect(jpegDpiOnly.ok).toBe(true);
+    if (!jpegDpiOnly.ok) return;
+    expect(jpegDpiOnly.value.exifApp1Bytes).toBeDefined();
+    expect(jpegDpiOnly.value.diff.length).toBeGreaterThan(0);
+    expect(jpegDpiOnly.value.outputFields.map((f) => f.key).sort()).toEqual([
+      "EXIF:ColorSpace",
+      "EXIF:Orientation",
+      "EXIF:PixelXDimension",
+      "EXIF:PixelYDimension",
+      "EXIF:ResolutionUnit",
+      "EXIF:XResolution",
+      "EXIF:YResolution",
+    ]);
+
+    const pngOrientOnly = planMetadataExport([], {
+      mode: "preserve-safe",
+      targetFormat: "png",
+      outputWidth: 64,
+      outputHeight: 48,
+      preservedOrientation: 6,
+    });
+    expect(pngOrientOnly.ok).toBe(true);
+    if (!pngOrientOnly.ok) return;
+    expect(pngOrientOnly.value.exifTiffBytes).toBeDefined();
+    expect(pngOrientOnly.value.diff.length).toBeGreaterThan(0);
+    expect(pngOrientOnly.value.outputFields.map((f) => f.key).sort()).toEqual([
+      "EXIF:ColorSpace",
+      "EXIF:Orientation",
+      "EXIF:PixelXDimension",
+      "EXIF:PixelYDimension",
+    ]);
+
+    // 2. No phantom "preserved" EXIF:ResolutionUnit when no EXIF block or resolution tags are emitted
+    const resUnitOnly: readonly MetadataField[] = [
+      { key: "EXIF:ResolutionUnit", category: "dimensions", sensitive: false, value: "inches", rawValue: "2", container: "exif" },
+    ];
+    for (const targetFormat of ["jpeg", "png"] as const) {
+      const plan = planMetadataExport(resUnitOnly, {
+        mode: "preserve-safe",
+        targetFormat,
+        outputWidth: 64,
+        outputHeight: 64,
+      });
+      expect(plan.ok).toBe(true);
+      if (!plan.ok) continue;
+      expect(plan.value.exifTiffBytes).toBeUndefined();
+      expect(plan.value.outputFields.some((f) => f.key === "EXIF:ResolutionUnit")).toBe(false);
+      expect(plan.value.diff.find((d) => d.key === "EXIF:ResolutionUnit")?.status).toBe("removed");
+    }
+
+    // 3. Synthetic PNG:gAMA recorded in diff & outputFields when preserving PNG:sRGB without source PNG:gAMA
+    const srgbOnly: readonly MetadataField[] = [
+      { key: "PNG:sRGB", category: "color", sensitive: false, value: "sRGB (Perceptual)", rawValue: "0", container: "png-srgb" },
+    ];
+    const srgbPlan = planMetadataExport(srgbOnly, {
+      mode: "preserve-safe",
+      targetFormat: "png",
+      outputWidth: 64,
+      outputHeight: 64,
+    });
+    expect(srgbPlan.ok).toBe(true);
+    if (!srgbPlan.ok) return;
+    expect((srgbPlan.value.pngAncillaryChunks ?? []).map((c) => c.type)).toEqual(["sRGB", "gAMA"]);
+    expect(srgbPlan.value.diff.find((d) => d.key === "PNG:gAMA")?.status).toBe("synthetic-preset");
+    expect(srgbPlan.value.outputFields.some((f) => f.key === "PNG:gAMA")).toBe(true);
+
+    // 4. Unified planOptions.dpi override precedence across PNG, BMP, and JPEG
+    const srcDensityFields: readonly MetadataField[] = [
+      { key: "PNG:pHYs", category: "dimensions", sensitive: false, value: "11811x11811 px/m (300x300 DPI)", rawValue: "300", container: "png-phys" },
+      { key: "EXIF:ResolutionUnit", category: "dimensions", sensitive: false, value: "cm", rawValue: "3", container: "exif" },
+      { key: "EXIF:XResolution", category: "dimensions", sensitive: false, value: "118", rawValue: "118", container: "exif" },
+      { key: "EXIF:YResolution", category: "dimensions", sensitive: false, value: "118", rawValue: "118", container: "exif" },
+    ];
+    const expectedPpm150 = dpiToPixelsPerMeter(150);
+    for (const targetFormat of ["png", "bmp", "jpeg"] as const) {
+      const plan = planMetadataExport(srcDensityFields, {
+        mode: "preserve-safe",
+        targetFormat,
+        outputWidth: 64,
+        outputHeight: 64,
+        dpi: 150,
+      });
+      expect(plan.ok).toBe(true);
+      if (!plan.ok) continue;
+      expect(plan.value.dpi).toBe(150);
+      expect(plan.value.pixelsPerMeterX).toBe(expectedPpm150);
+      expect(plan.value.pixelsPerMeterY).toBe(expectedPpm150);
+      if (targetFormat === "bmp") {
+        expect(plan.value.outputFields.find((f) => f.key === "BMP:Density")?.value).toContain("150 DPI");
+      } else if (targetFormat === "jpeg") {
+        const parsed = parseExifTiff(plan.value.exifApp1Bytes!);
+        expect(parsed.ok).toBe(true);
+        if (parsed.ok) {
+          expect(parsed.value.xResolution).toBe(150);
+          expect(parsed.value.yResolution).toBe(150);
+          expect(parsed.value.resolutionUnit).toBe(2);
+        }
+        expect(plan.value.outputFields.find((f) => f.key === "EXIF:XResolution")?.value).toBe("150");
+        expect(plan.value.outputFields.find((f) => f.key === "EXIF:YResolution")?.value).toBe("150");
+      } else {
+        const serialized = (plan.value.pngAncillaryChunks ?? []).map((c) => {
+          const s = serializePngChunk(c);
+          if (!s.ok) throw new Error(s.error.message);
+          return s.value;
+        });
+        const reparsed = extractPngMetadataFields(makePng(8, 8, 8, 2, { before: serialized }));
+        expect(reparsed.ok).toBe(true);
+        if (reparsed.ok) {
+          expect(reparsed.value.phys?.dpiX).toBe(150);
+          expect(reparsed.value.phys?.dpiY).toBe(150);
+        }
+        expect(plan.value.outputFields.find((f) => f.key === "PNG:pHYs")?.value).toContain("150x150 DPI");
+      }
+    }
+
+    // 5. Emitted PNG eXIf fields (EXIF:ColorSpace, resolution tags) accurately reported in diff & outputFields
+    const canonPngPlan = planMetadataExport([], {
+      mode: "profile-and-user",
+      profileId: "cam-canon",
+      targetFormat: "png",
+      outputWidth: 120,
+      outputHeight: 80,
+    });
+    expect(canonPngPlan.ok).toBe(true);
+    if (!canonPngPlan.ok) return;
+    const canonSerialized = (canonPngPlan.value.pngAncillaryChunks ?? []).map((c) => {
+      const s = serializePngChunk(c);
+      if (!s.ok) throw new Error(s.error.message);
+      return s.value;
+    });
+    const canonReparsed = extractPngMetadataFields(makePng(120, 80, 8, 2, { before: canonSerialized }));
+    expect(canonReparsed.ok).toBe(true);
+    if (!canonReparsed.ok) return;
+    const emittedKeys = canonReparsed.value.fields.map((f) => f.key).sort();
+    const plannedKeys = canonPngPlan.value.outputFields.map((f) => f.key).sort();
+    expect(plannedKeys).toEqual(emittedKeys);
+    expect(plannedKeys).toContain("EXIF:ColorSpace");
+    expect(plannedKeys).toContain("EXIF:XResolution");
+    expect(plannedKeys).toContain("EXIF:YResolution");
+    expect(plannedKeys).toContain("EXIF:ResolutionUnit");
+
+    // 6. No duplicate keys in outputFields even when both EXIF:ColorSpace and PNG:sRGB are in sourceFields
+    const dupColorSource: readonly MetadataField[] = [
+      { key: "EXIF:ColorSpace", category: "color", sensitive: false, value: "sRGB", rawValue: "sRGB", container: "exif" },
+      { key: "PNG:sRGB", category: "color", sensitive: false, value: "sRGB (Perceptual)", rawValue: "0", container: "png-srgb" },
+    ];
+    for (const targetFormat of ["jpeg", "png"] as const) {
+      const plan = planMetadataExport(dupColorSource, {
+        mode: "preserve-safe",
+        targetFormat,
+        outputWidth: 64,
+        outputHeight: 64,
+      });
+      expect(plan.ok).toBe(true);
+      if (!plan.ok) continue;
+      const keys = plan.value.outputFields.map((f) => f.key);
+      expect(new Set(keys).size).toBe(keys.length);
+    }
+  });
+
+  it("M3 #5: createMetadataStatusBadge uses dedicated .meta-status meta-status-${status} classes", () => {
+    interface MockSpan {
+      tag: string;
+      attrs: Record<string, string>;
+      children: unknown[];
+      setAttribute(name: string, value: string): void;
+      appendChild(child: unknown): unknown;
+    }
+    const prevDocument = globalThis.document;
+    try {
+      const mockDoc = {
+        createElement(tag: string): MockSpan {
+          return {
+            tag,
+            attrs: {},
+            children: [],
+            setAttribute(name: string, value: string): void {
+              this.attrs[name] = value;
+            },
+            appendChild(child: unknown): unknown {
+              this.children.push(child);
+              return child;
+            },
+          };
+        },
+        createTextNode(text: string): { text: string } {
+          return { text };
+        },
+      };
+      (globalThis as unknown as { document: typeof mockDoc }).document = mockDoc;
+
+      const statuses: readonly MetadataFieldStatus[] = [
+        "preserved",
+        "removed",
+        "modified",
+        "synthetic-preset",
+        "user-supplied",
+        "unsupported-by-format",
+      ];
+      for (const status of statuses) {
+        const badge = createMetadataStatusBadge(status) as unknown as MockSpan;
+        expect(badge.tag).toBe("span");
+        expect(badge.attrs["class"]).toBe(`meta-status meta-status-${status}`);
+        expect(badge.children).toEqual([{ text: status }]);
+      }
+    } finally {
+      (globalThis as unknown as { document: Document | undefined }).document = prevDocument;
+    }
+  });
+
+  it("MEDIUM-4: catches uppercase compat-folded obfuscation, default-namespace RDF/C2PA JSON, EXIF smuggled XMP/C2PA, and reconciles duplicate case-insensitive PNG text diff entries", () => {
+    // 1. Uppercase COMPAT_FOLD_MAP characters fold identically to lowercase before pattern matching
+    const uppercaseObfuscatedSamples = [
+      "ns.adØbe.com/xap",
+      '"cŁaim_generator"',
+      "ADØBE:ns:meta",
+      "ns.aĐobe.com/xap",
+      "ns.aÐobe.com/xap",
+    ];
+    for (const sample of uppercaseObfuscatedSamples) {
+      expect(containsForbiddenMetadataValue(sample), `expected forbidden: ${sample}`).toBe(true);
+      const valRes = validateCustomMetadataEntry({ key: "Description", value: sample });
+      expect(valRes.ok).toBe(false);
+      if (!valRes.ok) {
+        expect(valRes.error.reason).toBe("FORBIDDEN_FABRICATION_FIELD");
+      }
+    }
+
+    // 2. Default-namespace <RDF>/<xmpmeta> and C2PA JSON/delimiter forms are blocked without false positives
+    const newlyBlockedPatterns = [
+      '<RDF xmlns="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><Description/></RDF>',
+      '<xmpmeta xmlns="adobe:ns:meta/">hidden</xmpmeta>',
+      "<myns:xmpmeta>smuggled</myns:xmpmeta>",
+      '{"c2pa":{"manifest":1}}',
+      "{'c2pa': {'claim': true}}",
+      "c2pa_manifest=1",
+      "c2pa:assertions",
+      "c2pa/manifest",
+    ];
+    for (const sample of newlyBlockedPatterns) {
+      expect(containsForbiddenMetadataValue(sample), `expected blocked: ${sample}`).toBe(true);
+      const valRes = validateCustomMetadataEntry({ key: "Comment", value: sample });
+      expect(valRes.ok).toBe(false);
+      if (!valRes.ok) {
+        expect(valRes.error.reason).toBe("FORBIDDEN_FABRICATION_FIELD");
+      }
+    }
+    expect(containsForbiddenMetadataValue("Golden hour landscape over northern mountains")).toBe(false);
+    expect(containsForbiddenMetadataValue("Exported 50mm f/1.8 camera photo")).toBe(false);
+
+    // 3. parseExifTiff flags smuggled XMP/C2PA in EXIF text tags as sensitive + identifier-sensitive
+    const smuggledExif = buildExifTiff(
+      {
+        imageDescription: '<RDF xmlns="http://www.w3.org/1999/02/22-rdf-syntax-ns#">',
+        software: '{"c2pa":{"manifest":1}}',
+        make: '"claim_generator":"FakeCam"',
+        model: "Benign Model 100",
+      },
+      { outputWidth: 64, outputHeight: 64 },
+    );
+    expect(smuggledExif.ok).toBe(true);
+    if (!smuggledExif.ok) return;
+    const parsedExif = parseExifTiff(smuggledExif.value);
+    expect(parsedExif.ok).toBe(true);
+    if (!parsedExif.ok) return;
+    expect(parsedExif.value.hasSensitiveFields).toBe(true);
+
+    for (const key of ["EXIF:ImageDescription", "EXIF:Software", "EXIF:Make"] as const) {
+      const f = parsedExif.value.fields.find((field) => field.key === key);
+      expect(f, `expected field ${key}`).toBeDefined();
+      expect(f?.sensitive).toBe(true);
+      expect(f?.category).toBe("identifier-sensitive");
+    }
+    const safeModel = parsedExif.value.fields.find((field) => field.key === "EXIF:Model");
+    expect(safeModel?.sensitive).toBe(false);
+    expect(safeModel?.category).toBe("camera");
+
+    // 4. Duplicate case-insensitive PNG text keys reconcile superseded prior diff entries to "removed"
+    const duplicateSourceFields: readonly MetadataField[] = [
+      {
+        key: "PNG:tEXt:Comment",
+        category: "descriptive",
+        sensitive: false,
+        value: "first comment",
+        rawValue: "first comment",
+        container: "png-text",
+      },
+      {
+        key: "PNG:tEXt:comment",
+        category: "descriptive",
+        sensitive: false,
+        value: "second comment",
+        rawValue: "second comment",
+        container: "png-text",
+      },
+      {
+        key: "PNG:iTXt:COMMENT",
+        category: "descriptive",
+        sensitive: false,
+        value: "third winning comment",
+        rawValue: "third winning comment",
+        container: "png-itxt",
+      },
+    ];
+
+    for (const mode of ["preserve-safe", "preserve-genuine-raw"] as const) {
+      const plan = planMetadataExport(duplicateSourceFields, {
+        mode,
+        targetFormat: "png",
+        outputWidth: 64,
+        outputHeight: 64,
+      });
+      expect(plan.ok).toBe(true);
+      if (!plan.ok) continue;
+
+      const commentDiffs = plan.value.diff.filter(
+        (d) => d.key.toLowerCase().endsWith(":comment"),
+      );
+      expect(commentDiffs).toHaveLength(3);
+      expect(commentDiffs[0]?.status).toBe("removed");
+      expect(commentDiffs[0]?.outputValue).toBeUndefined();
+      expect(commentDiffs[0]?.sourceValue).toBe("first comment");
+      expect(commentDiffs[1]?.status).toBe("removed");
+      expect(commentDiffs[1]?.outputValue).toBeUndefined();
+      expect(commentDiffs[1]?.sourceValue).toBe("second comment");
+      expect(commentDiffs[2]?.status).toBe("preserved");
+      expect(commentDiffs[2]?.outputValue).toBe("third winning comment");
+
+      const commentOutputs = plan.value.outputFields.filter(
+        (f) => f.key.toLowerCase().endsWith(":comment"),
+      );
+      expect(commentOutputs).toHaveLength(1);
+      expect(commentOutputs[0]?.value).toBe("third winning comment");
+      expect(plan.value.pngAncillaryChunks).toHaveLength(1);
+    }
   });
 });

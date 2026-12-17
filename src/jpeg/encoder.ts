@@ -31,6 +31,7 @@ import {
   type Result,
 } from "../shared/index.js";
 import { fdctQuantizeBlockToZigzag } from "./dct.js";
+import { MAX_JPEG_CODEC_DURATION_MS } from "./decoder.js";
 import {
   DEFAULT_JPEG_QUALITY,
   bitCategory,
@@ -74,6 +75,8 @@ export interface JpegEncodeOptions {
   readonly restartInterval?: number;
   /** Maximum encoded JPEG output size in bytes (clamped to `APP_JPEG_LIMITS.maxFileBytes`). */
   readonly maxFileBytes?: number;
+  /** Optional cooperative encoding time limit in milliseconds (`1..90000`). */
+  readonly maxDurationMs?: number;
   readonly signal?: AbortSignal;
 }
 
@@ -86,9 +89,32 @@ export interface JpegRgbaEncodeOptions extends JpegEncodeOptions {
 
 const MAX_JPEG_APP1_PAYLOAD_BYTES = 65_533; // 65535 - 2-byte length field
 const ABORT_CHECK_MASK = 0xff;
+const WRITER_SEGMENT_BYTES = 262_144; // 256 KiB chunked writer segments (eliminates 48 MiB doubling spike)
+const EMPTY_U8 = new Uint8Array(0);
+
+function resolveEncodeDeadlineMs(maxDurationMs?: number): Result<number> {
+  if (maxDurationMs === undefined) {
+    return ok(Number.POSITIVE_INFINITY);
+  }
+  if (
+    typeof maxDurationMs !== "number" ||
+    !Number.isSafeInteger(maxDurationMs) ||
+    maxDurationMs < 1 ||
+    maxDurationMs > MAX_JPEG_CODEC_DURATION_MS
+  ) {
+    return err(
+      "RESOURCE_LIMIT",
+      "INVALID_LIMITS",
+      "JPEG maxDurationMs must be a positive integer within bounds.",
+    );
+  }
+  return ok(performance.now() + maxDurationMs);
+}
 
 class BoundedByteWriter {
-  private buf: Uint8Array;
+  private chunks: Uint8Array[] = [];
+  private cur: Uint8Array;
+  private curPos = 0;
   private len = 0;
   private readonly maxBytes: number;
   overflowed = false;
@@ -98,46 +124,108 @@ class BoundedByteWriter {
       throw new RangeError("BoundedByteWriter maxBytes must be a positive safe integer.");
     }
     this.maxBytes = maxBytes;
-    const initCap = Number.isFinite(initialCapacity) ? Math.trunc(initialCapacity) : 1024;
-    const cap = Math.min(Math.max(1024, initCap), maxBytes);
-    this.buf = new Uint8Array(cap);
+    const initCap = Number.isFinite(initialCapacity) ? Math.trunc(initialCapacity) : 4096;
+    const firstCap = Math.min(Math.max(4096, Math.min(initCap, WRITER_SEGMENT_BYTES)), maxBytes);
+    this.cur = new Uint8Array(firstCap);
+    this.chunks.push(this.cur);
   }
 
-  private ensure(extra: number): boolean {
-    const needed = this.len + extra;
-    if (needed > this.maxBytes) {
-      this.overflowed = true;
-      return false;
-    }
-    if (needed <= this.buf.length) return true;
-    let newCap = Math.max(1024, this.buf.length * 2);
-    while (newCap < needed) newCap *= 2;
-    if (newCap > this.maxBytes) newCap = this.maxBytes;
-    const next = new Uint8Array(newCap);
-    next.set(this.buf.subarray(0, this.len), 0);
-    this.buf = next;
-    return true;
+  private allocNextSegment(): void {
+    const remaining = this.maxBytes - this.len;
+    const nextCap = Math.min(WRITER_SEGMENT_BYTES, remaining);
+    this.cur = new Uint8Array(nextCap);
+    this.curPos = 0;
+    this.chunks.push(this.cur);
   }
 
   writeU8(v: number): void {
-    if (this.overflowed || !this.ensure(1)) return;
-    this.buf[this.len++] = v & 0xff;
+    if (this.overflowed) return;
+    if (this.len >= this.maxBytes) {
+      this.overflowed = true;
+      return;
+    }
+    if (this.curPos === this.cur.length) {
+      this.allocNextSegment();
+    }
+    this.cur[this.curPos++] = v & 0xff;
+    this.len++;
   }
 
   writeU16BE(v: number): void {
-    if (this.overflowed || !this.ensure(2)) return;
-    this.buf[this.len++] = (v >>> 8) & 0xff;
-    this.buf[this.len++] = v & 0xff;
+    if (this.overflowed) return;
+    if (this.len + 2 > this.maxBytes) {
+      this.overflowed = true;
+      return;
+    }
+    if (this.curPos + 2 <= this.cur.length) {
+      this.cur[this.curPos++] = (v >>> 8) & 0xff;
+      this.cur[this.curPos++] = v & 0xff;
+      this.len += 2;
+      return;
+    }
+    this.writeU8((v >>> 8) & 0xff);
+    this.writeU8(v & 0xff);
   }
 
   writeBytes(data: Uint8Array): void {
-    if (this.overflowed || !this.ensure(data.length)) return;
-    this.buf.set(data, this.len);
-    this.len += data.length;
+    if (this.overflowed) return;
+    const n = data.length;
+    if (n === 0) return;
+    if (this.len + n > this.maxBytes) {
+      this.overflowed = true;
+      return;
+    }
+    let offset = 0;
+    while (offset < n) {
+      if (this.curPos === this.cur.length) {
+        this.allocNextSegment();
+      }
+      const avail = this.cur.length - this.curPos;
+      const take = Math.min(avail, n - offset);
+      this.cur.set(data.subarray(offset, offset + take), this.curPos);
+      this.curPos += take;
+      this.len += take;
+      offset += take;
+    }
   }
 
   toUint8Array(): Uint8Array {
-    return this.buf.slice(0, this.len);
+    if (this.chunks.length === 1 && this.curPos === this.cur.length) {
+      const exact = this.cur;
+      this.chunks = [];
+      this.cur = EMPTY_U8;
+      this.curPos = 0;
+      return exact;
+    }
+    const out = new Uint8Array(this.len);
+    let offset = 0;
+    const lastIdx = this.chunks.length - 1;
+    for (let i = 0; i <= lastIdx; i++) {
+      const seg = this.chunks[i]!;
+      const segLen = i === lastIdx ? this.curPos : seg.length;
+      if (segLen > 0) {
+        out.set(seg.subarray(0, segLen), offset);
+        offset += segLen;
+        seg.fill(0, 0, segLen);
+      }
+    }
+    this.chunks = [];
+    this.cur = EMPTY_U8;
+    this.curPos = 0;
+    return out;
+  }
+
+  wipe(): void {
+    const lastIdx = this.chunks.length - 1;
+    for (let i = 0; i <= lastIdx; i++) {
+      const seg = this.chunks[i]!;
+      const segLen = i === lastIdx ? this.curPos : seg.length;
+      if (segLen > 0) seg.fill(0, 0, segLen);
+    }
+    this.chunks = [];
+    this.cur = EMPTY_U8;
+    this.curPos = 0;
+    this.len = 0;
   }
 }
 
@@ -399,6 +487,9 @@ export function encodeDctToBaselineJpeg(
   if (options?.signal?.aborted) {
     return err("CANCELLED", "ENCODE_CANCELLED", "JPEG encoding cancelled.");
   }
+  const deadlineRes = resolveEncodeDeadlineMs(options?.maxDurationMs);
+  if (!deadlineRes.ok) return deadlineRes;
+  const deadlineMs = deadlineRes.value;
 
   const { width, height, components, quantTables } = dct;
   if (
@@ -580,8 +671,13 @@ export function encodeDctToBaselineJpeg(
 
   for (let mcuRow = 0; mcuRow < mcuRows; mcuRow++) {
     for (let mcuCol = 0; mcuCol < mcuCols; mcuCol++) {
-      if ((mcuIndex & ABORT_CHECK_MASK) === 0 && options?.signal?.aborted) {
-        return err("CANCELLED", "ENCODE_CANCELLED", "JPEG encoding cancelled.");
+      if ((mcuIndex & ABORT_CHECK_MASK) === 0) {
+        if (options?.signal?.aborted) {
+          return err("CANCELLED", "ENCODE_CANCELLED", "JPEG encoding cancelled.");
+        }
+        if (performance.now() >= deadlineMs) {
+          return err("RESOURCE_LIMIT", "ENCODE_TIMEOUT", "JPEG encoding time limit exceeded.");
+        }
       }
       if (restartInterval > 0 && mcuIndex > 0 && mcuIndex % restartInterval === 0) {
         prevDc.fill(0);
@@ -666,99 +762,106 @@ export function encodeDctToBaselineJpeg(
     dhtEntries.push({ tc: 1, th: 1, table: acTable1 });
   }
 
-  // Estimate initial buffer size cleanly.
+  // Estimate initial segment size cleanly (capped to 256 KiB per chunked segment).
   const estSize = Math.min(
     effectiveMaxFileBytes,
     Math.max(4096, Math.trunc(Number(totalBlocks) * 16) + 2048 + (exifApp1?.length ?? 0)),
   );
   const out = new BoundedByteWriter(estSize, effectiveMaxFileBytes);
 
-  // SOI
-  out.writeU8(0xff);
-  out.writeU8(0xd8);
-
-  // APP0 (JFIF 1.01)
-  writeApp0Jfif(out, jfifUnits, jfifXDensity, jfifYDensity);
-
-  // Optional validated APP1 (Exif\0\0)
-  if (exifApp1 !== undefined) {
+  try {
+    // SOI
     out.writeU8(0xff);
-    out.writeU8(0xe1);
-    out.writeU16BE(2 + exifApp1.length);
-    out.writeBytes(exifApp1);
-  }
+    out.writeU8(0xd8);
 
-  // DQT, SOF0, DHT, optional DRI, SOS
-  writeDqtSegment(out, sortedQtIds, quantTables);
-  writeSof0Segment(out, width, height, components);
-  writeDhtSegment(out, dhtEntries);
-  if (restartInterval > 0) {
-    writeDriSegment(out, restartInterval);
-  }
-  writeSosSegment(out, components);
+    // APP0 (JFIF 1.01)
+    writeApp0Jfif(out, jfifUnits, jfifXDensity, jfifYDensity);
 
-  // Pass 2: Emit entropy-coded bitstream with 0xFF -> 0xFF 0x00 stuffing.
-  const bw = new JpegBitWriter(out);
-  prevDc.fill(0);
-  mcuIndex = 0;
-  let rstCounter = 0;
+    // Optional validated APP1 (Exif\0\0)
+    if (exifApp1 !== undefined) {
+      out.writeU8(0xff);
+      out.writeU8(0xe1);
+      out.writeU16BE(2 + exifApp1.length);
+      out.writeBytes(exifApp1);
+    }
 
-  for (let mcuRow = 0; mcuRow < mcuRows; mcuRow++) {
-    for (let mcuCol = 0; mcuCol < mcuCols; mcuCol++) {
-      if ((mcuIndex & ABORT_CHECK_MASK) === 0) {
-        if (options?.signal?.aborted) {
-          return err("CANCELLED", "ENCODE_CANCELLED", "JPEG encoding cancelled.");
-        }
-        if (out.overflowed) {
-          return err(
-            "RESOURCE_LIMIT",
-            "FILE_TOO_LARGE",
-            "Encoded JPEG exceeds maximum allowed file size.",
-          );
-        }
-      }
+    // DQT, SOF0, DHT, optional DRI, SOS
+    writeDqtSegment(out, sortedQtIds, quantTables);
+    writeSof0Segment(out, width, height, components);
+    writeDhtSegment(out, dhtEntries);
+    if (restartInterval > 0) {
+      writeDriSegment(out, restartInterval);
+    }
+    writeSosSegment(out, components);
 
-      if (restartInterval > 0 && mcuIndex > 0 && mcuIndex % restartInterval === 0) {
-        bw.flushToByteBoundary();
-        out.writeU8(0xff);
-        out.writeU8(0xd0 + (rstCounter & 7));
-        rstCounter++;
-        prevDc.fill(0);
-      }
+    // Pass 2: Emit entropy-coded bitstream with 0xFF -> 0xFF 0x00 stuffing.
+    const bw = new JpegBitWriter(out);
+    prevDc.fill(0);
+    mcuIndex = 0;
+    let rstCounter = 0;
 
-      for (let c = 0; c < numComps; c++) {
-        const comp = components[c]!;
-        const dcT = c === 0 ? dcTable0 : dcTable1!;
-        const acT = c === 0 ? acTable0 : acTable1!;
-        for (let v = 0; v < comp.v; v++) {
-          const by = mcuRow * comp.v + v;
-          for (let h = 0; h < comp.h; h++) {
-            const bx = mcuCol * comp.h + h;
-            const inBounds = bx < comp.blocksW && by < comp.blocksH;
-            const blockOffset = inBounds ? (by * comp.blocksW + bx) * 64 : 0;
-            encodeBlockHuffman(bw, comp.blocks, blockOffset, inBounds, prevDc, c, dcT, acT);
+    for (let mcuRow = 0; mcuRow < mcuRows; mcuRow++) {
+      for (let mcuCol = 0; mcuCol < mcuCols; mcuCol++) {
+        if ((mcuIndex & ABORT_CHECK_MASK) === 0) {
+          if (options?.signal?.aborted) {
+            return err("CANCELLED", "ENCODE_CANCELLED", "JPEG encoding cancelled.");
+          }
+          if (performance.now() >= deadlineMs) {
+            return err("RESOURCE_LIMIT", "ENCODE_TIMEOUT", "JPEG encoding time limit exceeded.");
+          }
+          if (out.overflowed) {
+            return err(
+              "RESOURCE_LIMIT",
+              "FILE_TOO_LARGE",
+              "Encoded JPEG exceeds maximum allowed file size.",
+            );
           }
         }
+
+        if (restartInterval > 0 && mcuIndex > 0 && mcuIndex % restartInterval === 0) {
+          bw.flushToByteBoundary();
+          out.writeU8(0xff);
+          out.writeU8(0xd0 + (rstCounter & 7));
+          rstCounter++;
+          prevDc.fill(0);
+        }
+
+        for (let c = 0; c < numComps; c++) {
+          const comp = components[c]!;
+          const dcT = c === 0 ? dcTable0 : dcTable1!;
+          const acT = c === 0 ? acTable0 : acTable1!;
+          for (let v = 0; v < comp.v; v++) {
+            const by = mcuRow * comp.v + v;
+            for (let h = 0; h < comp.h; h++) {
+              const bx = mcuCol * comp.h + h;
+              const inBounds = bx < comp.blocksW && by < comp.blocksH;
+              const blockOffset = inBounds ? (by * comp.blocksW + bx) * 64 : 0;
+              encodeBlockHuffman(bw, comp.blocks, blockOffset, inBounds, prevDc, c, dcT, acT);
+            }
+          }
+        }
+        mcuIndex++;
       }
-      mcuIndex++;
     }
+
+    bw.flushToByteBoundary();
+
+    // EOI
+    out.writeU8(0xff);
+    out.writeU8(0xd9);
+
+    if (out.overflowed) {
+      return err(
+        "RESOURCE_LIMIT",
+        "FILE_TOO_LARGE",
+        "Encoded JPEG exceeds maximum allowed file size.",
+      );
+    }
+
+    return ok(out.toUint8Array());
+  } finally {
+    out.wipe();
   }
-
-  bw.flushToByteBoundary();
-
-  // EOI
-  out.writeU8(0xff);
-  out.writeU8(0xd9);
-
-  if (out.overflowed) {
-    return err(
-      "RESOURCE_LIMIT",
-      "FILE_TOO_LARGE",
-      "Encoded JPEG exceeds maximum allowed file size.",
-    );
-  }
-
-  return ok(out.toUint8Array());
 }
 
 /**
@@ -777,6 +880,7 @@ export function encodeRgba8ToDct(
     readonly quality?: number;
     readonly subsampling?: "4:4:4" | "4:2:0";
     readonly signal?: AbortSignal;
+    readonly maxDurationMs?: number;
   },
 ): Result<JpegDctEncodeInput> {
   if (!isUint8Array(rgbaInput) || isSharedBuffer(rgbaInput)) {
@@ -789,6 +893,9 @@ export function encodeRgba8ToDct(
   if (options?.signal?.aborted) {
     return err("CANCELLED", "ENCODE_CANCELLED", "JPEG FDCT encoding cancelled.");
   }
+  const deadlineRes = resolveEncodeDeadlineMs(options?.maxDurationMs);
+  if (!deadlineRes.ok) return deadlineRes;
+  const deadlineMs = deadlineRes.value;
 
   if (
     !Number.isSafeInteger(width) ||
@@ -845,144 +952,167 @@ export function encodeRgba8ToDct(
   const maxY = height - 1;
   const rowStride = width * 4;
   const signal = options?.signal;
+  let succeeded = false;
 
-  if (subsampling === "4:4:4") {
-    for (let by = 0; by < yBlocksH; by++) {
-      if ((by & 0x0f) === 0 && signal?.aborted) {
-        return err("CANCELLED", "ENCODE_CANCELLED", "JPEG FDCT encoding cancelled.");
+  try {
+    if (subsampling === "4:4:4") {
+      for (let by = 0; by < yBlocksH; by++) {
+        if ((by & 0x0f) === 0) {
+          if (signal?.aborted) {
+            return err("CANCELLED", "ENCODE_CANCELLED", "JPEG FDCT encoding cancelled.");
+          }
+          if (performance.now() >= deadlineMs) {
+            return err("RESOURCE_LIMIT", "ENCODE_TIMEOUT", "JPEG FDCT encoding time limit exceeded.");
+          }
+        }
+        const baseY = by * 8;
+        for (let bx = 0; bx < yBlocksW; bx++) {
+          const baseX = bx * 8;
+          const blockOffset = (by * yBlocksW + bx) * 64;
+
+          // 1. Edge-replicated BT.601 Y block -> FDCT + quantize directly into yBlocks
+          for (let py = 0; py < 8; py++) {
+            const sy = baseY + py < height ? baseY + py : maxY;
+            const srcRow = sy * rowStride;
+            const dstRow = py * 8;
+            for (let px = 0; px < 8; px++) {
+              const sx = baseX + px < width ? baseX + px : maxX;
+              const p = srcRow + sx * 4;
+              const yy = 0.299 * rgba[p]! + 0.587 * rgba[p + 1]! + 0.114 * rgba[p + 2]!;
+              bufA[dstRow + px] = yy < 0 ? 0 : yy > 255 ? 255 : yy;
+            }
+          }
+          fdctQuantizeBlockToZigzag(bufA, lumaQt, yBlocks, blockOffset, bufA, scratchBuf);
+
+          // 2. Edge-replicated BT.601 Cb & Cr blocks -> FDCT + quantize directly into cbBlocks/crBlocks
+          for (let py = 0; py < 8; py++) {
+            const sy = baseY + py < height ? baseY + py : maxY;
+            const srcRow = sy * rowStride;
+            const dstRow = py * 8;
+            for (let px = 0; px < 8; px++) {
+              const sx = baseX + px < width ? baseX + px : maxX;
+              const p = srcRow + sx * 4;
+              const r = rgba[p]!;
+              const g = rgba[p + 1]!;
+              const b = rgba[p + 2]!;
+              const cb = -0.168736 * r - 0.331264 * g + 0.5 * b + 128;
+              const cr = 0.5 * r - 0.418688 * g - 0.081312 * b + 128;
+              const dst = dstRow + px;
+              bufA[dst] = cb < 0 ? 0 : cb > 255 ? 255 : cb;
+              bufB[dst] = cr < 0 ? 0 : cr > 255 ? 255 : cr;
+            }
+          }
+          fdctQuantizeBlockToZigzag(bufA, chromaQt, cbBlocks, blockOffset, bufA, scratchBuf);
+          fdctQuantizeBlockToZigzag(bufB, chromaQt, crBlocks, blockOffset, bufB, scratchBuf);
+        }
       }
-      const baseY = by * 8;
-      for (let bx = 0; bx < yBlocksW; bx++) {
-        const baseX = bx * 8;
-        const blockOffset = (by * yBlocksW + bx) * 64;
-
-        // 1. Edge-replicated BT.601 Y block -> FDCT + quantize directly into yBlocks
-        for (let py = 0; py < 8; py++) {
-          const sy = baseY + py < height ? baseY + py : maxY;
-          const srcRow = sy * rowStride;
-          const dstRow = py * 8;
-          for (let px = 0; px < 8; px++) {
-            const sx = baseX + px < width ? baseX + px : maxX;
-            const p = srcRow + sx * 4;
-            const yy = 0.299 * rgba[p]! + 0.587 * rgba[p + 1]! + 0.114 * rgba[p + 2]!;
-            bufA[dstRow + px] = yy < 0 ? 0 : yy > 255 ? 255 : yy;
+    } else {
+      // 4:2:0 streaming 16x16 MCU blocks: up to 4 Y blocks + 1 box-averaged Cb block + 1 Cr block.
+      for (let mcuRow = 0; mcuRow < cBlocksH; mcuRow++) {
+        if ((mcuRow & 0x0f) === 0) {
+          if (signal?.aborted) {
+            return err("CANCELLED", "ENCODE_CANCELLED", "JPEG FDCT encoding cancelled.");
+          }
+          if (performance.now() >= deadlineMs) {
+            return err("RESOURCE_LIMIT", "ENCODE_TIMEOUT", "JPEG FDCT encoding time limit exceeded.");
           }
         }
-        fdctQuantizeBlockToZigzag(bufA, lumaQt, yBlocks, blockOffset, bufA, scratchBuf);
-
-        // 2. Edge-replicated BT.601 Cb & Cr blocks -> FDCT + quantize directly into cbBlocks/crBlocks
-        for (let py = 0; py < 8; py++) {
-          const sy = baseY + py < height ? baseY + py : maxY;
-          const srcRow = sy * rowStride;
-          const dstRow = py * 8;
-          for (let px = 0; px < 8; px++) {
-            const sx = baseX + px < width ? baseX + px : maxX;
-            const p = srcRow + sx * 4;
-            const r = rgba[p]!;
-            const g = rgba[p + 1]!;
-            const b = rgba[p + 2]!;
-            const cb = -0.168736 * r - 0.331264 * g + 0.5 * b + 128;
-            const cr = 0.5 * r - 0.418688 * g - 0.081312 * b + 128;
-            const dst = dstRow + px;
-            bufA[dst] = cb < 0 ? 0 : cb > 255 ? 255 : cb;
-            bufB[dst] = cr < 0 ? 0 : cr > 255 ? 255 : cr;
+        for (let mcuCol = 0; mcuCol < cBlocksW; mcuCol++) {
+          // 1. Up to four 8x8 Y blocks inside this 16x16 MCU
+          for (let subY = 0; subY < 2; subY++) {
+            const by = mcuRow * 2 + subY;
+            if (by >= yBlocksH) continue;
+            const baseY = by * 8;
+            for (let subX = 0; subX < 2; subX++) {
+              const bx = mcuCol * 2 + subX;
+              if (bx >= yBlocksW) continue;
+              const baseX = bx * 8;
+              for (let py = 0; py < 8; py++) {
+                const sy = baseY + py < height ? baseY + py : maxY;
+                const srcRow = sy * rowStride;
+                const dstRow = py * 8;
+                for (let px = 0; px < 8; px++) {
+                  const sx = baseX + px < width ? baseX + px : maxX;
+                  const p = srcRow + sx * 4;
+                  const yy = 0.299 * rgba[p]! + 0.587 * rgba[p + 1]! + 0.114 * rgba[p + 2]!;
+                  bufA[dstRow + px] = yy < 0 ? 0 : yy > 255 ? 255 : yy;
+                }
+              }
+              fdctQuantizeBlockToZigzag(
+                bufA,
+                lumaQt,
+                yBlocks,
+                (by * yBlocksW + bx) * 64,
+                bufA,
+                scratchBuf,
+              );
+            }
           }
+
+          // 2. 2x2 box-averaged edge-replicated BT.601 Cb & Cr 8x8 blocks
+          const baseCy = mcuRow * 8;
+          const baseCx = mcuCol * 8;
+          for (let py = 0; py < 8; py++) {
+            const cy = baseCy + py;
+            const y0 = cy * 2 < maxY ? cy * 2 : maxY;
+            const y1 = cy * 2 + 1 < maxY ? cy * 2 + 1 : maxY;
+            const row0 = y0 * rowStride;
+            const row1 = y1 * rowStride;
+            const dstRow = py * 8;
+            for (let px = 0; px < 8; px++) {
+              const cx = baseCx + px;
+              const x0 = cx * 2 < maxX ? cx * 2 : maxX;
+              const x1 = cx * 2 + 1 < maxX ? cx * 2 + 1 : maxX;
+
+              const p00 = row0 + x0 * 4;
+              const p01 = row0 + x1 * 4;
+              const p10 = row1 + x0 * 4;
+              const p11 = row1 + x1 * 4;
+
+              const rAvg = (rgba[p00]! + rgba[p01]! + rgba[p10]! + rgba[p11]!) * 0.25;
+              const gAvg = (rgba[p00 + 1]! + rgba[p01 + 1]! + rgba[p10 + 1]! + rgba[p11 + 1]!) * 0.25;
+              const bAvg = (rgba[p00 + 2]! + rgba[p01 + 2]! + rgba[p10 + 2]! + rgba[p11 + 2]!) * 0.25;
+
+              const cb = -0.168736 * rAvg - 0.331264 * gAvg + 0.5 * bAvg + 128;
+              const cr = 0.5 * rAvg - 0.418688 * gAvg - 0.081312 * bAvg + 128;
+              const dst = dstRow + px;
+              bufA[dst] = cb < 0 ? 0 : cb > 255 ? 255 : cb;
+              bufB[dst] = cr < 0 ? 0 : cr > 255 ? 255 : cr;
+            }
+          }
+          const chromaOffset = (mcuRow * cBlocksW + mcuCol) * 64;
+          fdctQuantizeBlockToZigzag(bufA, chromaQt, cbBlocks, chromaOffset, bufA, scratchBuf);
+          fdctQuantizeBlockToZigzag(bufB, chromaQt, crBlocks, chromaOffset, bufB, scratchBuf);
         }
-        fdctQuantizeBlockToZigzag(bufA, chromaQt, cbBlocks, blockOffset, bufA, scratchBuf);
-        fdctQuantizeBlockToZigzag(bufB, chromaQt, crBlocks, blockOffset, bufB, scratchBuf);
       }
     }
-  } else {
-    // 4:2:0 streaming 16x16 MCU blocks: up to 4 Y blocks + 1 box-averaged Cb block + 1 Cr block.
-    for (let mcuRow = 0; mcuRow < cBlocksH; mcuRow++) {
-      if ((mcuRow & 0x0f) === 0 && signal?.aborted) {
-        return err("CANCELLED", "ENCODE_CANCELLED", "JPEG FDCT encoding cancelled.");
-      }
-      for (let mcuCol = 0; mcuCol < cBlocksW; mcuCol++) {
-        // 1. Up to four 8x8 Y blocks inside this 16x16 MCU
-        for (let subY = 0; subY < 2; subY++) {
-          const by = mcuRow * 2 + subY;
-          if (by >= yBlocksH) continue;
-          const baseY = by * 8;
-          for (let subX = 0; subX < 2; subX++) {
-            const bx = mcuCol * 2 + subX;
-            if (bx >= yBlocksW) continue;
-            const baseX = bx * 8;
-            for (let py = 0; py < 8; py++) {
-              const sy = baseY + py < height ? baseY + py : maxY;
-              const srcRow = sy * rowStride;
-              const dstRow = py * 8;
-              for (let px = 0; px < 8; px++) {
-                const sx = baseX + px < width ? baseX + px : maxX;
-                const p = srcRow + sx * 4;
-                const yy = 0.299 * rgba[p]! + 0.587 * rgba[p + 1]! + 0.114 * rgba[p + 2]!;
-                bufA[dstRow + px] = yy < 0 ? 0 : yy > 255 ? 255 : yy;
-              }
-            }
-            fdctQuantizeBlockToZigzag(
-              bufA,
-              lumaQt,
-              yBlocks,
-              (by * yBlocksW + bx) * 64,
-              bufA,
-              scratchBuf,
-            );
-          }
-        }
 
-        // 2. 2x2 box-averaged edge-replicated BT.601 Cb & Cr 8x8 blocks
-        const baseCy = mcuRow * 8;
-        const baseCx = mcuCol * 8;
-        for (let py = 0; py < 8; py++) {
-          const cy = baseCy + py;
-          const y0 = cy * 2 < maxY ? cy * 2 : maxY;
-          const y1 = cy * 2 + 1 < maxY ? cy * 2 + 1 : maxY;
-          const row0 = y0 * rowStride;
-          const row1 = y1 * rowStride;
-          const dstRow = py * 8;
-          for (let px = 0; px < 8; px++) {
-            const cx = baseCx + px;
-            const x0 = cx * 2 < maxX ? cx * 2 : maxX;
-            const x1 = cx * 2 + 1 < maxX ? cx * 2 + 1 : maxX;
+    const yHv: 1 | 2 = subsampling === "4:2:0" ? 2 : 1;
+    succeeded = true;
 
-            const p00 = row0 + x0 * 4;
-            const p01 = row0 + x1 * 4;
-            const p10 = row1 + x0 * 4;
-            const p11 = row1 + x1 * 4;
-
-            const rAvg = (rgba[p00]! + rgba[p01]! + rgba[p10]! + rgba[p11]!) * 0.25;
-            const gAvg = (rgba[p00 + 1]! + rgba[p01 + 1]! + rgba[p10 + 1]! + rgba[p11 + 1]!) * 0.25;
-            const bAvg = (rgba[p00 + 2]! + rgba[p01 + 2]! + rgba[p10 + 2]! + rgba[p11 + 2]!) * 0.25;
-
-            const cb = -0.168736 * rAvg - 0.331264 * gAvg + 0.5 * bAvg + 128;
-            const cr = 0.5 * rAvg - 0.418688 * gAvg - 0.081312 * bAvg + 128;
-            const dst = dstRow + px;
-            bufA[dst] = cb < 0 ? 0 : cb > 255 ? 255 : cb;
-            bufB[dst] = cr < 0 ? 0 : cr > 255 ? 255 : cr;
-          }
-        }
-        const chromaOffset = (mcuRow * cBlocksW + mcuCol) * 64;
-        fdctQuantizeBlockToZigzag(bufA, chromaQt, cbBlocks, chromaOffset, bufA, scratchBuf);
-        fdctQuantizeBlockToZigzag(bufB, chromaQt, crBlocks, chromaOffset, bufB, scratchBuf);
-      }
+    return ok({
+      width,
+      height,
+      components: [
+        { id: 1, h: yHv, v: yHv, quantTableId: 0, blocksW: yBlocksW, blocksH: yBlocksH, blocks: yBlocks },
+        { id: 2, h: 1, v: 1, quantTableId: 1, blocksW: cBlocksW, blocksH: cBlocksH, blocks: cbBlocks },
+        { id: 3, h: 1, v: 1, quantTableId: 1, blocksW: cBlocksW, blocksH: cBlocksH, blocks: crBlocks },
+      ],
+      quantTables: [
+        { values: lumaQt, precision: 8 },
+        { values: chromaQt, precision: 8 },
+      ],
+    });
+  } finally {
+    bufA.fill(0);
+    bufB.fill(0);
+    scratchBuf.fill(0);
+    if (!succeeded) {
+      yBlocks.fill(0);
+      cbBlocks.fill(0);
+      crBlocks.fill(0);
     }
   }
-
-  const yHv: 1 | 2 = subsampling === "4:2:0" ? 2 : 1;
-
-  return ok({
-    width,
-    height,
-    components: [
-      { id: 1, h: yHv, v: yHv, quantTableId: 0, blocksW: yBlocksW, blocksH: yBlocksH, blocks: yBlocks },
-      { id: 2, h: 1, v: 1, quantTableId: 1, blocksW: cBlocksW, blocksH: cBlocksH, blocks: cbBlocks },
-      { id: 3, h: 1, v: 1, quantTableId: 1, blocksW: cBlocksW, blocksH: cBlocksH, blocks: crBlocks },
-    ],
-    quantTables: [
-      { values: lumaQt, precision: 8 },
-      { values: chromaQt, precision: 8 },
-    ],
-  });
 }
 
 /**
@@ -994,11 +1124,34 @@ export function encodeRgba8ToJpeg(
   rgba: Uint8Array,
   options?: JpegRgbaEncodeOptions,
 ): Result<Uint8Array> {
+  const deadlineRes = resolveEncodeDeadlineMs(options?.maxDurationMs);
+  if (!deadlineRes.ok) return deadlineRes;
+  const deadlineMs = deadlineRes.value;
+
   const dctRes = encodeRgba8ToDct(width, height, rgba, {
     quality: options?.quality,
     subsampling: options?.subsampling,
     signal: options?.signal,
+    maxDurationMs: options?.maxDurationMs,
   });
   if (!dctRes.ok) return dctRes;
-  return encodeDctToBaselineJpeg(dctRes.value, options);
+
+  try {
+    let remainingDurationMs: number | undefined;
+    if (options?.maxDurationMs !== undefined) {
+      const rem = deadlineMs - performance.now();
+      if (rem <= 0) {
+        return err("RESOURCE_LIMIT", "ENCODE_TIMEOUT", "JPEG encoding time limit exceeded.");
+      }
+      remainingDurationMs = Math.max(1, Math.min(MAX_JPEG_CODEC_DURATION_MS, Math.ceil(rem)));
+    }
+    return encodeDctToBaselineJpeg(dctRes.value, {
+      ...options,
+      ...(remainingDurationMs !== undefined ? { maxDurationMs: remainingDurationMs } : {}),
+    });
+  } finally {
+    for (const comp of dctRes.value.components) {
+      comp.blocks.fill(0);
+    }
+  }
 }

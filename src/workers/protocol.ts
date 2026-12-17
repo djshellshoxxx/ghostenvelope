@@ -477,6 +477,16 @@ const STATIC_REASON_MESSAGES: Readonly<Record<string, string>> = Object.freeze({
   STORAGE_UNAVAILABLE: "Local browser policy storage is unavailable, full, or corrupted.",
   STORAGE_BLOCKED: "Local policy storage is blocked or unavailable in this browser context.",
   STORAGE_QUOTA_EXCEEDED: "Local browser storage quota exceeded.",
+  IDENTICAL_COMPARTMENT_PASSWORDS: "Primary and decoy passwords must be distinct.",
+  DUPLICATE_X25519_PUBLIC_KEY:
+    "Duplicate or overlapping X25519 recipient public keys are not allowed.",
+  EXPIRY_TIMESTAMP_IN_PAST: "Expiration timestamp must be strictly in the future.",
+  INVALID_CUSTOM_DURATION: "Custom expiration duration must be between 1 minute and 3,650 days.",
+  CONFLICTING_EXPIRATION_TIME:
+    "Specify at most one expiration time option (preset, custom duration, or UTC timestamp).",
+  DUPLICATE_ARCHIVE_FILENAME: "Archive contains duplicate filenames.",
+  ARCHIVE_FILE_COUNT_EXCEEDED: "Archive exceeds the maximum limit of 64 files.",
+  ARCHIVE_SIZE_LIMIT_EXCEEDED: "Archive exceeds the maximum payload size ceiling.",
 });
 
 const FALLBACK_WORKER_ERROR: GhostEnvelopeError = Object.freeze({

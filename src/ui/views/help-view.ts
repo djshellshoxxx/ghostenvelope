@@ -155,15 +155,15 @@ function renderCapacityCalcWidget(): HTMLElement {
       el(
         "tbody",
         undefined,
-        el("tr", undefined, el("th", undefined, "Total Pixels"), el("td", { class: "mono" }, `${res.totalPixels.toLocaleString()} (${res.width}×${res.height})`)),
-        el("tr", undefined, el("th", undefined, "Opaque Pixels (alpha = 255)"), el("td", { class: "mono" }, `${res.opaquePixels.toLocaleString()} (${res.opaquePercent}%)`)),
-        el("tr", undefined, el("th", undefined, "Max Embedded .genv Size"), el("td", { class: "mono" }, `${res.maxPayloadFormatted} (${res.maxPayloadBytes.toLocaleString()} B)`)),
-        el("tr", undefined, el("th", undefined, "Est. Payload After Min Header"), el("td", { class: "mono" }, `${formatBytes(res.estimatedPayloadAfterHeaderBytes)} (${res.estimatedPayloadAfterHeaderBytes.toLocaleString()} B)`)),
+        el("tr", undefined, el("th", { scope: "row" }, "Total Pixels"), el("td", { class: "mono" }, `${res.totalPixels.toLocaleString()} (${res.width}×${res.height})`)),
+        el("tr", undefined, el("th", { scope: "row" }, "Opaque Pixels (alpha = 255)"), el("td", { class: "mono" }, `${res.opaquePixels.toLocaleString()} (${res.opaquePercent}%)`)),
+        el("tr", undefined, el("th", { scope: "row" }, "Max Embedded .genv Size"), el("td", { class: "mono" }, `${res.maxPayloadFormatted} (${res.maxPayloadBytes.toLocaleString()} B)`)),
+        el("tr", undefined, el("th", { scope: "row" }, "Est. Payload After Min Header"), el("td", { class: "mono" }, `${formatBytes(res.estimatedPayloadAfterHeaderBytes)} (${res.estimatedPayloadAfterHeaderBytes.toLocaleString()} B)`)),
       ),
     );
     const noticeKind = res.exceedsAppPixelCap || res.maxPayloadBytes === 0 ? "warn" : "ok";
     output.appendChild(table);
-    output.appendChild(createNotice(noticeKind, "Capacity Estimate", res.guidance));
+    output.appendChild(createNotice(noticeKind, "Capacity Estimate", res.guidance, { live: false }));
   };
 
   widthInput.addEventListener("input", update);
@@ -234,15 +234,15 @@ function renderTamperDemoWidget(): HTMLElement {
       el(
         "tbody",
         undefined,
-        el("tr", undefined, el("th", undefined, "Flipped Byte Index"), el("td", { class: "mono" }, res.bitFlipped ? `${res.flippedByteIndex} of ${res.originalLength} bytes` : "None")),
-        el("tr", undefined, el("th", undefined, "Byte Mutation (1-bit XOR 0x01)"), el("td", { class: "mono" }, `0x${res.originalByteHex} -> 0x${res.mutatedByteHex}`)),
-        el("tr", undefined, el("th", undefined, "Original Checksum"), el("td", { class: "mono" }, res.originalChecksumHex)),
-        el("tr", undefined, el("th", undefined, "Mutated Checksum"), el("td", { class: "mono" }, res.mutatedChecksumHex)),
+        el("tr", undefined, el("th", { scope: "row" }, "Flipped Byte Index"), el("td", { class: "mono" }, res.bitFlipped ? `${res.flippedByteIndex} of ${res.originalLength} bytes` : "None")),
+        el("tr", undefined, el("th", { scope: "row" }, "Byte Mutation (1-bit XOR 0x01)"), el("td", { class: "mono" }, `0x${res.originalByteHex} -> 0x${res.mutatedByteHex}`)),
+        el("tr", undefined, el("th", { scope: "row" }, "Original Checksum"), el("td", { class: "mono" }, res.originalChecksumHex)),
+        el("tr", undefined, el("th", { scope: "row" }, "Mutated Checksum"), el("td", { class: "mono" }, res.mutatedChecksumHex)),
       ),
     );
     output.appendChild(verdictRow);
     output.appendChild(table);
-    output.appendChild(createNotice(res.bitFlipped ? "error" : "info", "Tamper Simulation Result", res.explanation));
+    output.appendChild(createNotice(res.bitFlipped ? "error" : "info", "Tamper Simulation Result", res.explanation, { live: false }));
   };
 
   textInput.addEventListener("input", update);
@@ -311,7 +311,7 @@ function renderFingerprintDemoWidget(): HTMLElement {
         : res.explanation;
 
     output.appendChild(el("div", { class: "row" }, createBadge(badgeKind, badgeLabel)));
-    output.appendChild(createNotice(badgeKind, "Comparison Result", detailText));
+    output.appendChild(createNotice(badgeKind, "Comparison Result", detailText, { live: false }));
   };
 
   fpAInput.addEventListener("input", update);
@@ -375,9 +375,15 @@ export function renderHelpView(session: AppSession): HTMLElement {
     "warn",
     "Important Security & Anonymity Disclosure",
     HELP_LIMITATIONS_STATEMENT,
+    { live: false },
   );
 
-  // Search + Sticky TOC
+  // Search + Collapsible Sticky TOC (collapsed by default on mobile <= 860px)
+  const isCompactViewport = (): boolean =>
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(max-width: 860px)").matches;
+
   const searchInput = el("input", {
     id: "help-topic-search",
     type: "search",
@@ -392,12 +398,26 @@ export function renderHelpView(session: AppSession): HTMLElement {
     "aria-live": "polite",
   });
   const tocList = el("ul", { class: "help-toc-list" });
+  const tocSummary = el(
+    "summary",
+    { class: "help-toc-summary" },
+    `Table of Contents (${HELP_TOPICS.length} Topics)`,
+  );
+  const tocDetails = el(
+    "details",
+    {
+      class: "help-toc-details",
+      open: !isCompactViewport(),
+    },
+    tocSummary,
+    tocList,
+  );
   const tocAside = el(
     "aside",
     { class: "help-toc stack", "aria-label": "Help table of contents" },
     el("div", { class: "field" }, el("label", { for: "help-topic-search" }, "Search Help Offline"), searchInput),
     searchCountEl,
-    tocList,
+    tocDetails,
   );
 
   const topicsContainer = el("div", { class: "stack" });
@@ -412,6 +432,13 @@ export function renderHelpView(session: AppSession): HTMLElement {
     const matchIds = new Set<string>(matches.map((t) => t.id));
 
     searchCountEl.textContent = `Showing ${matches.length} of ${HELP_TOPICS.length} topics`;
+    tocSummary.textContent =
+      query.trim().length > 0
+        ? `Table of Contents (${matches.length} of ${HELP_TOPICS.length} matching)`
+        : `Table of Contents (${HELP_TOPICS.length} Topics)`;
+    if (query.trim().length > 0) {
+      tocDetails.open = true;
+    }
 
     clearChildren(tocList);
     for (const topic of matches) {
@@ -424,7 +451,12 @@ export function renderHelpView(session: AppSession): HTMLElement {
         },
         `${topic.number}. ${topic.title}`,
       );
-      btn.addEventListener("click", () => jumpToTopic(topic.id));
+      btn.addEventListener("click", () => {
+        if (isCompactViewport()) {
+          tocDetails.open = false;
+        }
+        jumpToTopic(topic.id);
+      });
       tocList.appendChild(el("li", undefined, btn));
     }
 

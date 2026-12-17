@@ -641,7 +641,7 @@ export class LocalPolicyManager {
   createEnvelopePolicyHooks(): EnvelopePolicyHooks {
     return {
       resolveDeviceKey: (policyIdHex) => this.resolveDeviceKey(policyIdHex),
-      claimPolicy: (policy) => this.claimPolicy(policy),
+      claimPolicy: (policy, signal) => this.claimPolicy(policy, signal),
       nowMs: () => this.nowProvider(),
     };
   }
@@ -994,8 +994,6 @@ export class LocalPolicyManager {
       const parsedHwm = parseHighWaterClockRecord(rawHwm);
       if (parsedHwm.ok) {
         storedHwm = parsedHwm.value.maxSeenUtcMs;
-      } else if (rawRecord === null) {
-        return err("STORAGE_UNAVAILABLE", "POLICY_RECORD_CORRUPTED", MSG_POLICY_CORRUPTED);
       } else {
         canAdvanceHwm = false;
       }

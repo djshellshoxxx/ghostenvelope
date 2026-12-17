@@ -1246,9 +1246,10 @@ describe("Security bounds, bombs, streaming splits, cancellation, and error hand
       error: { code: "CANCELLED", reason: "DECODE_CANCELLED" },
     });
 
-    // Invalid duration throws RangeError
+    // Invalid duration throws RangeError (valid up to MAX_PNG_CODEC_DURATION_MS = 90_000)
     expect(() => decodePngToRgba8(png, { maxDurationMs: 0 })).toThrow(RangeError);
-    expect(() => decodePngToRgba8(png, { maxDurationMs: 60_001 })).toThrow(RangeError);
+    expect(() => decodePngToRgba8(png, { maxDurationMs: 90_001 })).toThrow(RangeError);
+    expect(decodePngToRgba8(png, { maxDurationMs: 90_000 }).ok).toBe(true);
     expect(() => decodePngToRgba8(png, { limits: { maxChunks: 0 } })).toThrow(RangeError);
 
     // Non-Uint8Array
@@ -1322,6 +1323,174 @@ describe("Security bounds, bombs, streaming splits, cancellation, and error hand
       expect(timedOut).toMatchObject({
         ok: false,
         error: { code: "RESOURCE_LIMIT", reason: "DECODE_TIMEOUT" },
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("hardens encodeRgba8ToPng ancillary payload validation for tEXt, iTXt, and pHYs (MEDIUM F3)", () => {
+    const enc = new TextEncoder();
+    const px = new Uint8Array([10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255]);
+
+    // Valid tEXt, uncompressed UTF-8 iTXt, and 31-bit pHYs succeed
+    const validRes = encodeRgba8ToPng(2, 2, px, {
+      ancillaryChunks: [
+        { type: "pHYs", data: new Uint8Array([0x7f, 0xff, 0xff, 0xff, 0x00, 0x00, 0x0b, 0x13, 1]) },
+        { type: "tEXt", data: enc.encode("Title\0Hello world") },
+        {
+          type: "iTXt",
+          data: cat(
+            enc.encode("Comment"),
+            new Uint8Array([0, 0, 0]), // NUL + compFlag=0 + compMethod=0
+            enc.encode("en"),
+            new Uint8Array([0]),
+            enc.encode("Kommentar"),
+            new Uint8Array([0]),
+            enc.encode("UTF-8 café"),
+          ),
+        },
+      ],
+    });
+    expect(validRes.ok).toBe(true);
+
+    // pHYs exceeding 31-bit unsigned int (> 0x7fffffff) MUST fail
+    const badPhysX = new Uint8Array([0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x13, 1]);
+    const badPhysY = new Uint8Array([0x00, 0x00, 0x0b, 0x13, 0x80, 0x00, 0x00, 0x00, 1]);
+    expect(encodeRgba8ToPng(2, 2, px, { ancillaryChunks: [{ type: "pHYs", data: badPhysX }] })).toMatchObject({
+      ok: false,
+      error: { code: "MALFORMED_CARRIER", reason: "INVALID_ANCILLARY_CHUNK" },
+    });
+    expect(encodeRgba8ToPng(2, 2, px, { ancillaryChunks: [{ type: "pHYs", data: badPhysY }] })).toMatchObject({
+      ok: false,
+      error: { code: "MALFORMED_CARRIER", reason: "INVALID_ANCILLARY_CHUNK" },
+    });
+
+    // tEXt malformed keywords (leading space, trailing space, consecutive spaces, control byte) & embedded NUL in text
+    const badTexts = [
+      enc.encode(" Leading\0val"),
+      enc.encode("Trailing \0val"),
+      enc.encode("Double  Space\0val"),
+      new Uint8Array([0x41, 0x07, 0x00, 0x56]), // control byte 0x07 in keyword
+      new Uint8Array([0x41, 0x85, 0x00, 0x56]), // C1 byte 0x85 in keyword
+      new Uint8Array([0x41, 0x00, 0x56, 0x00, 0x57]), // embedded NUL in text
+    ];
+    for (const badData of badTexts) {
+      expect(encodeRgba8ToPng(2, 2, px, { ancillaryChunks: [{ type: "tEXt", data: badData }] })).toMatchObject({
+        ok: false,
+        error: { code: "MALFORMED_CARRIER", reason: "INVALID_ANCILLARY_CHUNK" },
+      });
+    }
+
+    // iTXt compressed flag -> COMPRESSED_ITXT_FORBIDDEN
+    expect(
+      encodeRgba8ToPng(2, 2, px, {
+        ancillaryChunks: [{ type: "iTXt", data: enc.encode("Title\0\x01\x00en\0\0body") }],
+      }),
+    ).toMatchObject({
+      ok: false,
+      error: { code: "MALFORMED_CARRIER", reason: "COMPRESSED_ITXT_FORBIDDEN" },
+    });
+
+    // iTXt malformed method, missing NUL terminators, invalid language byte, invalid UTF-8, embedded NUL
+    const badItxts = [
+      enc.encode(" Leading\0\x00\x00en\0\0body"),
+      enc.encode("Title\0\x00\x01en\0\0body"), // compressionMethod !== 0
+      enc.encode("Title\0\x00\x00en"), // missing nul2 & nul3
+      enc.encode("Title\0\x00\x00en\0noThirdNul"), // missing nul3
+      new Uint8Array([0x54, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x41]), // non-ASCII control in language tag
+      new Uint8Array([0x54, 0x00, 0x00, 0x00, 0x00, 0xff, 0xfe, 0x00, 0x41]), // invalid UTF-8 in translated keyword
+      new Uint8Array([0x54, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xfe]), // invalid UTF-8 in text
+      new Uint8Array([0x54, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41, 0x00, 0x42]), // embedded NUL in text
+    ];
+    for (const badData of badItxts) {
+      expect(encodeRgba8ToPng(2, 2, px, { ancillaryChunks: [{ type: "iTXt", data: badData }] })).toMatchObject({
+        ok: false,
+        error: { code: "MALFORMED_CARRIER", reason: "INVALID_ANCILLARY_CHUNK" },
+      });
+    }
+  });
+
+  it("streams multi-IDAT PNGs deterministically and enforces cooperative AbortSignal and maxDurationMs in encodeRgba8ToPng (HIGH F12)", () => {
+    // 256x256 pseudorandom noise -> > 192 KiB compressed (> 3 full 65,536-byte IDAT chunks)
+    const w = 256;
+    const h = 256;
+    const rgba = new Uint8Array(w * h * 4);
+    let s = 0x12345678;
+    for (let i = 0; i < w * h; i++) {
+      s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+      const o = i * 4;
+      rgba[o] = (s >>> 24) & 0xff;
+      rgba[o + 1] = (s >>> 16) & 0xff;
+      rgba[o + 2] = (s >>> 8) & 0xff;
+      rgba[o + 3] = 255;
+    }
+
+    const enc1 = encodeRgba8ToPng(w, h, rgba, { compressionLevel: 6 });
+    const enc2 = encodeRgba8ToPng(w, h, rgba, { compressionLevel: 6 });
+    expect(enc1.ok && enc2.ok).toBe(true);
+    if (!enc1.ok || !enc2.ok) return;
+    // Streaming deflate output is 100% deterministic
+    expect(enc1.value).toEqual(enc2.value);
+
+    // Every non-final IDAT chunk is exact IDAT_CHUNK_BYTES (65,536) and full round-trip matches
+    const idatLens: number[] = [];
+    for (let pos = 8; pos < enc1.value.length; ) {
+      const len =
+        ((enc1.value[pos]! << 24) |
+          (enc1.value[pos + 1]! << 16) |
+          (enc1.value[pos + 2]! << 8) |
+          enc1.value[pos + 3]!) >>>
+        0;
+      const type = String.fromCharCode(
+        enc1.value[pos + 4]!,
+        enc1.value[pos + 5]!,
+        enc1.value[pos + 6]!,
+        enc1.value[pos + 7]!,
+      );
+      if (type === "IDAT") idatLens.push(len);
+      pos += 12 + len;
+    }
+    expect(idatLens.length).toBeGreaterThanOrEqual(2);
+    for (let i = 0; i < idatLens.length - 1; i++) {
+      expect(idatLens[i]).toBe(65_536);
+    }
+
+    const dec = decodePngToRgba8(enc1.value);
+    expect(dec.ok).toBe(true);
+    if (dec.ok) {
+      expect(dec.value.rgba).toEqual(rgba);
+    }
+
+    // Cooperative AbortSignal cancellation
+    const ac = new AbortController();
+    ac.abort();
+    expect(encodeRgba8ToPng(w, h, rgba, { signal: ac.signal })).toMatchObject({
+      ok: false,
+      error: { code: "CANCELLED", reason: "ENCODE_CANCELLED" },
+    });
+
+    // Invalid maxDurationMs rejected cleanly
+    expect(encodeRgba8ToPng(w, h, rgba, { maxDurationMs: 0 })).toMatchObject({
+      ok: false,
+      error: { code: "RESOURCE_LIMIT", reason: "INVALID_LIMITS" },
+    });
+    expect(encodeRgba8ToPng(w, h, rgba, { maxDurationMs: 90_001 })).toMatchObject({
+      ok: false,
+      error: { code: "RESOURCE_LIMIT", reason: "INVALID_LIMITS" },
+    });
+
+    // Cooperative deadline timeout via mocked performance.now()
+    let tick = 1000;
+    const spy = vi.spyOn(performance, "now").mockImplementation(() => {
+      const val = tick;
+      tick += 50;
+      return val;
+    });
+    try {
+      expect(encodeRgba8ToPng(w, h, rgba, { maxDurationMs: 10 })).toMatchObject({
+        ok: false,
+        error: { code: "RESOURCE_LIMIT", reason: "ENCODE_TIMEOUT" },
       });
     } finally {
       spy.mockRestore();

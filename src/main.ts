@@ -177,6 +177,7 @@ export function mountApp(): void {
   // while Clear Session tears down and rebuilds every view cleanly.
   const viewContainers = new Map<ViewId, HTMLElement>();
   let mountedGeneration = session.getState().sessionGeneration;
+  let lastAnnouncedView: ViewId = session.getState().activeView;
 
   const render = (): void => {
     const state = session.getState();
@@ -190,6 +191,14 @@ export function mountApp(): void {
     for (const [id, btn] of navButtons.entries()) {
       if (id === state.activeView) btn.setAttribute("aria-current", "page");
       else btn.removeAttribute("aria-current");
+    }
+
+    if (state.activeView !== lastAnnouncedView) {
+      lastAnnouncedView = state.activeView;
+      const item = NAV_ITEMS.find((entry) => entry.id === state.activeView);
+      if (item) {
+        statusRegion.textContent = `Switched to ${item.label} view.`;
+      }
     }
 
     // If jumping to a specific Help anchor while Help is already mounted, rebuild Help

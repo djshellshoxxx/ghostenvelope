@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { createHash } from "node:crypto";
 import {
   PASSPHRASE_WORDLIST,
@@ -318,6 +318,64 @@ describe("Keys, BIP-350 Bech32m, Fingerprints, Passphrases, and GEKB v1 Backup",
       const medium = estimatePasswordStrength("BlueRiver42!");
       expect(medium.score).toBeGreaterThanOrEqual(2);
       expect(medium.meetsCreateMinimum).toBe(true);
+    });
+  });
+
+  describe("Zeroization Hardening (MEDIUM-2)", () => {
+    it("wipes decoded 33-byte payload in parsePublicKey even when given a gesec1 private key string", () => {
+      const kp = generateKeyPair();
+      const fillSpy = vi.spyOn(Uint8Array.prototype, "fill");
+      try {
+        const res = parsePublicKey(kp.privateKeyEncoded);
+        expect(res.ok).toBe(false);
+        if (!res.ok) expect(res.error.code).toBe("INVALID_KEY");
+
+        const wiped33ByteBuffer = fillSpy.mock.calls.some((args, idx) => {
+          const inst = fillSpy.mock.instances[idx];
+          return args[0] === 0 && inst instanceof Uint8Array && inst.byteLength === 33;
+        });
+        expect(wiped33ByteBuffer).toBe(true);
+      } finally {
+        fillSpy.mockRestore();
+      }
+    });
+
+    it("wipes temporary 5-bit word, values, and checksum arrays during encodeBech32m", () => {
+      const payload = new Uint8Array(33);
+      payload[0] = 0x01;
+      payload.fill(0x5a, 1);
+
+      const u8FillSpy = vi.spyOn(Uint8Array.prototype, "fill");
+      const arrFillSpy = vi.spyOn(Array.prototype, "fill");
+      try {
+        const encoded = encodeBech32m("gesec", payload);
+        expect(encoded.startsWith("gesec1")).toBe(true);
+
+        const wiped53U8Words = u8FillSpy.mock.calls.some((args, idx) => {
+          const inst = u8FillSpy.mock.instances[idx];
+          return args[0] === 0 && inst instanceof Uint8Array && inst.byteLength === 53;
+        });
+        const wiped53ArrWords = arrFillSpy.mock.calls.some((args, idx) => {
+          const inst = arrFillSpy.mock.instances[idx];
+          return args[0] === 0 && Array.isArray(inst) && inst.length === 53;
+        });
+        const wipedChecksumArr = arrFillSpy.mock.calls.some((args, idx) => {
+          const inst = arrFillSpy.mock.instances[idx];
+          return args[0] === 0 && Array.isArray(inst) && inst.length === 6;
+        });
+        // values in createBech32mChecksum: hrpExpand("gesec")=11 + 53 data words + 6 zero pad = 70
+        const wipedValuesArr = arrFillSpy.mock.calls.some((args, idx) => {
+          const inst = arrFillSpy.mock.instances[idx];
+          return args[0] === 0 && Array.isArray(inst) && inst.length === 70;
+        });
+        expect(wiped53U8Words).toBe(true);
+        expect(wiped53ArrWords).toBe(true);
+        expect(wipedChecksumArr).toBe(true);
+        expect(wipedValuesArr).toBe(true);
+      } finally {
+        u8FillSpy.mockRestore();
+        arrFillSpy.mockRestore();
+      }
     });
   });
 });

@@ -5,7 +5,11 @@ import { openEnvelope, sealEnvelope } from "../src/envelope/index.js";
 import { decodePngToRgba8, encodeRgba8ToPng } from "../src/png/index.js";
 import { type Result } from "../src/shared/index.js";
 import {
+  ELIGIBLE_PIXEL_BLOCK_SIZE,
+  SparsePixelPermutation,
+  buildEligiblePixelBlockPrefixSums,
   calculateStegoCapacityBytes,
+  collectEligiblePixelIndices,
   countEligibleOpaquePixels,
   embedEnvelopeInPng,
   extractEnvelopeFromPng,
@@ -288,5 +292,169 @@ describe("PNG steganography seeded fast-check fuzzing (2,700 runs)", () => {
       ),
       { seed: 20261224, numRuns: 500 },
     );
+  });
+
+  it("enforces SparsePixelPermutation bijection, determinism, and compact 64-pixel block prefix-sum equivalence invariants (400 runs)", () => {
+    fc.assert(
+      fc.property(
+        fc.uint8Array({ minLength: 32, maxLength: 32 }),
+        fc.uint8Array({ minLength: 12, maxLength: 12 }),
+        fc.integer({ min: 1, max: 300 }),
+        fc.integer({ min: 1, max: 300 }),
+        (key, nonce, total, rawCount) => {
+          const count = Math.min(rawCount, total);
+
+          // 1. Strict uniqueness in [0, total) and determinism across two instances
+          const permA = new SparsePixelPermutation(key, nonce, total, null);
+          const permB = new SparsePixelPermutation(key, nonce, total, null);
+          try {
+            const seen = new Set<number>();
+            for (let i = 0; i < count; i++) {
+              const a = permA.nextPixelIndex();
+              const b = permB.nextPixelIndex();
+              expect(a).toBe(b);
+              expect(Number.isInteger(a)).toBe(true);
+              expect(a).toBeGreaterThanOrEqual(0);
+              expect(a).toBeLessThan(total);
+              expect(seen.has(a)).toBe(false);
+              seen.add(a);
+            }
+            expect(seen.size).toBe(count);
+
+            // 2. Full bijection over {0, ..., total - 1} when drawing all elements
+            for (let i = count; i < total; i++) {
+              const a = permA.nextPixelIndex();
+              expect(a).toBeGreaterThanOrEqual(0);
+              expect(a).toBeLessThan(total);
+              expect(seen.has(a)).toBe(false);
+              seen.add(a);
+            }
+            expect(seen.size).toBe(total);
+          } finally {
+            permA.wipe();
+            permB.wipe();
+          }
+        },
+      ),
+      { seed: 20261225, numRuns: 300 },
+    );
+
+    // 3. Compact 64-pixel block prefix-sum index produces bit-identical pixel coordinates to flat collectEligiblePixelIndices
+    fc.assert(
+      fc.property(
+        fc.uint8Array({ minLength: 32, maxLength: 32 }),
+        fc.uint8Array({ minLength: 12, maxLength: 12 }),
+        fc.integer({ min: 1, max: 24 }),
+        fc.integer({ min: 1, max: 24 }),
+        fc.integer({ min: 1, max: 99 }),
+        fc.integer({ min: 1, max: 0x7fffffff }),
+        (key, nonce, w, h, transparentPct, seed) => {
+          const rgba = makePatternedRgba(w, h, seed);
+          let s = seed >>> 0;
+          for (let p = 0; p < w * h; p++) {
+            s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+            if (s % 100 < transparentPct) {
+              rgba[p * 4 + 3] = (s >>> 8) % 2 === 0 ? 0 : 128;
+            }
+          }
+          const eligible = countEligibleOpaquePixels(rgba);
+          const flat = collectEligiblePixelIndices(rgba, eligible);
+          const compact = buildEligiblePixelBlockPrefixSums(rgba, eligible);
+          const pFlat = new SparsePixelPermutation(key, nonce, eligible, flat);
+          const pCompact = new SparsePixelPermutation(key, nonce, eligible, compact);
+          try {
+            for (let i = 0; i < eligible; i++) {
+              expect(pCompact.nextPixelIndex()).toBe(pFlat.nextPixelIndex());
+            }
+          } finally {
+            pFlat.wipe();
+            pCompact.wipe();
+          }
+        },
+      ),
+      { seed: 20261226, numRuns: 100 },
+    );
+  });
+
+  it("HIGH-1: resolves 64-pixel block prefix-sum keyed coordinates identically on wide 4096x64 semi-transparent carriers in milliseconds and wipes owned prefix sums", () => {
+    const w = 4096;
+    const h = 64;
+    const totalPixels = w * h;
+    const rgba = makePatternedRgba(w, h, 20261227);
+    // 1-pixel transparent left border: previously defeated row-granular O(1) fast-path on every row (O(E*W)).
+    for (let y = 0; y < h; y++) {
+      rgba[y * w * 4 + 3] = 0;
+    }
+
+    const eligible = countEligibleOpaquePixels(rgba);
+    expect(eligible).toBe((w - 1) * h);
+
+    const flat = collectEligiblePixelIndices(rgba, eligible);
+    const compact = buildEligiblePixelBlockPrefixSums(rgba, eligible);
+    expect(compact).not.toBeNull();
+    expect(compact!.blockPrefixSums.length).toBe(Math.ceil(totalPixels / ELIGIBLE_PIXEL_BLOCK_SIZE));
+    expect(compact!.blockPrefixSums.byteLength).toBeLessThanOrEqual(1024 * 1024);
+
+    const key = new Uint8Array(32).fill(0x5a);
+    const nonce = new Uint8Array(12).fill(0xa5);
+    const pFlat = new SparsePixelPermutation(key, nonce, eligible, flat);
+    const pCompact = new SparsePixelPermutation(key, nonce, eligible, compact, true);
+
+    const expectedCoords = new Uint32Array(eligible);
+    const actualCoords = new Uint32Array(eligible);
+    let elapsedMs = 0;
+    try {
+      for (let i = 0; i < eligible; i++) {
+        expectedCoords[i] = pFlat.nextPixelIndex();
+      }
+      const startMs = performance.now();
+      for (let i = 0; i < eligible; i++) {
+        actualCoords[i] = pCompact.nextPixelIndex();
+      }
+      elapsedMs = performance.now() - startMs;
+    } finally {
+      pFlat.wipe();
+      pCompact.wipe();
+    }
+    let mismatches = 0;
+    for (let i = 0; i < eligible; i++) {
+      if (actualCoords[i] !== expectedCoords[i]) {
+        mismatches++;
+      }
+    }
+    expect(mismatches).toBe(0);
+    // Bounded O(log(N/64) + 64) resolution over all 262,080 pixels finishes in milliseconds (old O(E*W) took seconds).
+    expect(elapsedMs).toBeLessThan(1_000);
+    // wipe() zeroes owned blockPrefixSums buffer.
+    expect(compact!.blockPrefixSums.every((v) => v === 0)).toBe(true);
+  });
+
+  it("LOW-1: invalid PNG maxDurationMs returns typed Result error instead of throwing RangeError", () => {
+    for (const badDuration of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 90_001]) {
+      const codecOpts = { maxDurationMs: badDuration };
+      const insp = inspectPngCarrier(embeddedStd1Png, codecOpts);
+      assertWellFormedResult(insp);
+      expect(insp.ok).toBe(false);
+      if (!insp.ok) {
+        expect(insp.error.code).toBe("RESOURCE_LIMIT");
+        expect(insp.error.reason).toBe("INVALID_LIMITS");
+      }
+
+      const ext = extractEnvelopeFromPng(embeddedStd1Png, { placement: "standard" }, codecOpts);
+      assertWellFormedResult(ext);
+      expect(ext.ok).toBe(false);
+      if (!ext.ok) {
+        expect(ext.error.code).toBe("RESOURCE_LIMIT");
+        expect(ext.error.reason).toBe("INVALID_LIMITS");
+      }
+
+      const emb = embedEnvelopeInPng(embeddedStd1Png, validEnvelope, { lsbDepth: 1 }, codecOpts);
+      assertWellFormedResult(emb);
+      expect(emb.ok).toBe(false);
+      if (!emb.ok) {
+        expect(emb.error.code).toBe("RESOURCE_LIMIT");
+        expect(emb.error.reason).toBe("INVALID_LIMITS");
+      }
+    }
   });
 });

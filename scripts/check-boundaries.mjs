@@ -105,6 +105,10 @@ const ALWAYS_FORBIDDEN_GLOBALS = new Set([
   "sessionStorage",
   "indexedDB",
   "eval",
+  "WebAssembly",
+  "caches",
+  "OffscreenCanvas",
+  "RTCPeerConnection",
 ]);
 
 const POLICY_STORE_ONLY_GLOBALS = new Set(["localStorage", "StorageEvent"]);
@@ -116,6 +120,8 @@ const ALWAYS_FORBIDDEN_MEMBER_NAMES = new Set([
   "outerHTML",
   "insertAdjacentHTML",
   "getImageData",
+  "toDataURL",
+  "toBlob",
   "sendBeacon",
   "randomUUID",
   "serviceWorker",
@@ -162,6 +168,48 @@ function resolveStaticString(node) {
     if (left !== null && right !== null) return left + right;
   }
   return null;
+}
+
+function unwrapExpr(node) {
+  let cur = node;
+  while (
+    cur &&
+    (ts.isParenthesizedExpression(cur) ||
+      ts.isAsExpression(cur) ||
+      ts.isNonNullExpression(cur) ||
+      ts.isSatisfiesExpression(cur))
+  ) {
+    cur = cur.expression;
+  }
+  return cur;
+}
+
+function resolveReceiverName(expr) {
+  const cur = unwrapExpr(expr);
+  if (!cur) return null;
+  if (ts.isIdentifier(cur)) return cur.text;
+  if (ts.isPropertyAccessExpression(cur) || ts.isElementAccessExpression(cur)) {
+    const base = resolveReceiverName(cur.expression);
+    const prop = ts.isPropertyAccessExpression(cur)
+      ? cur.name.text
+      : resolveStaticString(cur.argumentExpression);
+    if (base && GLOBAL_RECEIVERS.has(base) && prop) {
+      return prop;
+    }
+  }
+  return null;
+}
+
+function isImportMetaUrl(expr) {
+  const cur = unwrapExpr(expr);
+  return (
+    !!cur &&
+    ts.isPropertyAccessExpression(cur) &&
+    cur.name.text === "url" &&
+    ts.isMetaProperty(cur.expression) &&
+    cur.expression.keywordToken === ts.SyntaxKind.ImportKeyword &&
+    cur.expression.name.text === "meta"
+  );
 }
 
 function resolveRelativeTarget(fromFile, spec) {
@@ -268,37 +316,48 @@ for (const file of files) {
         } else {
           checkModuleSpecifier(argSpec);
         }
-      } else if (
-        ts.isIdentifier(node.expression) &&
-        node.expression.text === "Function"
-      ) {
+      } else if (resolveReceiverName(node.expression) === "Function") {
         reportOnce("forbidden API usage (Function constructor)");
-      } else if (
-        mod !== "policy-store" &&
-        (ts.isPropertyAccessExpression(node.expression) || ts.isElementAccessExpression(node.expression))
-      ) {
-        const methodName = ts.isPropertyAccessExpression(node.expression)
-          ? node.expression.name.text
-          : resolveStaticString(node.expression.argumentExpression);
+      } else if (mod !== "policy-store") {
+        let methodName = null;
+        if (ts.isIdentifier(node.expression)) {
+          methodName = node.expression.text;
+        } else if (ts.isPropertyAccessExpression(node.expression)) {
+          methodName = node.expression.name.text;
+        } else if (ts.isElementAccessExpression(node.expression)) {
+          methodName = resolveStaticString(node.expression.argumentExpression);
+        }
         if (methodName === "addEventListener" && resolveStaticString(node.arguments[0]) === "storage") {
           reportOnce('forbidden API usage (addEventListener("storage") outside src/policy-store/)');
         }
       }
     } else if (ts.isNewExpression(node)) {
-      if (ts.isIdentifier(node.expression) && node.expression.text === "Function") {
+      const ctorName = resolveReceiverName(node.expression);
+      if (ctorName === "Function") {
         reportOnce("forbidden API usage (new Function)");
-      } else if (
-        ts.isIdentifier(node.expression) &&
-        node.expression.text === "Worker" &&
-        node.arguments &&
-        node.arguments[0] &&
-        ts.isNewExpression(node.arguments[0]) &&
-        ts.isIdentifier(node.arguments[0].expression) &&
-        node.arguments[0].expression.text === "URL"
-      ) {
-        const urlArg = resolveStaticString(node.arguments[0].arguments?.[0]);
-        if (urlArg) {
-          checkModuleSpecifier(urlArg);
+      } else if (ctorName === "Worker") {
+        const firstArg = node.arguments?.[0] ? unwrapExpr(node.arguments[0]) : null;
+        let validWorkerUrl = null;
+        if (
+          firstArg &&
+          ts.isNewExpression(firstArg) &&
+          resolveReceiverName(firstArg.expression) === "URL" &&
+          firstArg.arguments &&
+          firstArg.arguments.length === 2
+        ) {
+          const urlArg = resolveStaticString(firstArg.arguments[0]);
+          if (
+            urlArg !== null &&
+            (urlArg.startsWith("./") || urlArg.startsWith("../")) &&
+            isImportMetaUrl(firstArg.arguments[1])
+          ) {
+            validWorkerUrl = urlArg;
+          }
+        }
+        if (validWorkerUrl === null) {
+          reportOnce('forbidden API usage (new Worker() must use a static relative new URL("./...", import.meta.url))');
+        } else {
+          checkModuleSpecifier(validWorkerUrl);
         }
       }
     }
@@ -307,7 +366,7 @@ for (const file of files) {
       const propName = ts.isPropertyAccessExpression(node)
         ? node.name.text
         : resolveStaticString(node.argumentExpression);
-      const recvName = ts.isIdentifier(node.expression) ? node.expression.text : null;
+      const recvName = resolveReceiverName(node.expression);
 
       if (propName) {
         if (ALWAYS_FORBIDDEN_MEMBER_NAMES.has(propName)) {

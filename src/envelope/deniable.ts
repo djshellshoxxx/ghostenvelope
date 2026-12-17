@@ -224,17 +224,22 @@ function randomNonZeroBytes(length: number): Uint8Array {
 
 /**
  * Unbiased CSPRNG Fisher-Yates shuffle (zero `Math.random()`).
- * Uses byte rejection sampling suitable for `items.length <= 256`.
+ * Uses bitmask rejection sampling (zero modulo on secret randomness) suitable for `items.length <= 256`.
  */
 function csprngShuffleInPlace<T>(items: T[]): void {
+  if (items.length > 256) {
+    throw new RangeError("csprngShuffleInPlace supports at most 256 items.");
+  }
   for (let i = items.length - 1; i > 0; i--) {
     const bound = i + 1;
-    const limit = 256 - (256 % bound);
-    let r = randomBytes(1)[0]!;
-    while (r >= limit) {
-      r = randomBytes(1)[0]!;
+    const bits = 32 - Math.clz32(bound - 1);
+    const mask = (1 << bits) - 1;
+    let j = bound;
+    while (j >= bound) {
+      const randBuf = randomBytes(1);
+      j = randBuf[0]! & mask;
+      wipeBytes(randBuf);
     }
-    const j = r % bound;
     const tmp = items[i]!;
     items[i] = items[j]!;
     items[j] = tmp;
@@ -874,173 +879,166 @@ function prepareCompartment(
   }
 
   let passwordUtf8: Uint8Array | undefined;
-  if (comp.password !== undefined) {
-    const pwRes = validatePasswordBytes(comp.password);
-    if (!pwRes.ok) return pwRes;
-    passwordUtf8 = pwRes.value;
-  }
+  let policy: ResolvedPolicy | undefined;
+  let payloadBytes: Uint8Array | undefined;
+  let ownsPayloadBuffer = false;
+  let succeeded = false;
 
-  const x25519PublicKeys: Uint8Array[] = [];
-  if (comp.x25519PublicKeys !== undefined) {
-    if (!Array.isArray(comp.x25519PublicKeys)) {
-      wipeBytes(passwordUtf8);
-      return err("MALFORMED_ENVELOPE", "INVALID_RECIPIENT", "x25519PublicKeys must be an array.");
+  try {
+    if (comp.password !== undefined) {
+      const pwRes = validatePasswordBytes(comp.password);
+      if (!pwRes.ok) return pwRes;
+      passwordUtf8 = pwRes.value;
     }
-    if (comp.x25519PublicKeys.length > GENV_V2_MAX_HPKE_SLOTS_PER_COMPARTMENT) {
-      wipeBytes(passwordUtf8);
+
+    const x25519PublicKeys: Uint8Array[] = [];
+    if (comp.x25519PublicKeys !== undefined) {
+      if (!Array.isArray(comp.x25519PublicKeys)) {
+        return err("MALFORMED_ENVELOPE", "INVALID_RECIPIENT", "x25519PublicKeys must be an array.");
+      }
+      if (comp.x25519PublicKeys.length > GENV_V2_MAX_HPKE_SLOTS_PER_COMPARTMENT) {
+        return err(
+          "MALFORMED_ENVELOPE",
+          "TOO_MANY_HPKE_RECIPIENTS",
+          "GENV v2 supports at most 8 X25519 recipient public keys per compartment.",
+        );
+      }
+      for (let i = 0; i < comp.x25519PublicKeys.length; i++) {
+        const pk = comp.x25519PublicKeys[i]!;
+        if (!isCanonicalX25519PublicKey(pk)) {
+          return err(
+            "INVALID_KEY",
+            "INVALID_X25519_PUBLIC_KEY",
+            "Recipient X25519 public key is invalid or non-canonical.",
+          );
+        }
+        const pkHex = bytesToHex(pk);
+        if (seenPubKeyHexes.has(pkHex)) {
+          return err(
+            "INVALID_KEY",
+            "DUPLICATE_X25519_PUBLIC_KEY",
+            "Duplicate or overlapping X25519 recipient public keys are forbidden in GENV v2.",
+          );
+        }
+        seenPubKeyHexes.add(pkHex);
+        x25519PublicKeys.push(pk);
+      }
+    }
+
+    if (passwordUtf8 === undefined && x25519PublicKeys.length === 0) {
       return err(
         "MALFORMED_ENVELOPE",
-        "TOO_MANY_HPKE_RECIPIENTS",
-        "GENV v2 supports at most 8 X25519 recipient public keys per compartment.",
+        "MISSING_RECIPIENTS",
+        "Each active GENV v2 compartment requires a password and/or at least one X25519 public key.",
       );
     }
-    for (let i = 0; i < comp.x25519PublicKeys.length; i++) {
-      const pk = comp.x25519PublicKeys[i]!;
-      if (!isCanonicalX25519PublicKey(pk)) {
-        wipeBytes(passwordUtf8);
-        return err(
-          "INVALID_KEY",
-          "INVALID_X25519_PUBLIC_KEY",
-          "Recipient X25519 public key is invalid or non-canonical.",
-        );
-      }
-      const pkHex = bytesToHex(pk);
-      if (seenPubKeyHexes.has(pkHex)) {
-        wipeBytes(passwordUtf8);
-        return err(
-          "INVALID_KEY",
-          "DUPLICATE_X25519_PUBLIC_KEY",
-          "Duplicate or overlapping X25519 recipient public keys are forbidden in GENV v2.",
-        );
-      }
-      seenPubKeyHexes.add(pkHex);
-      x25519PublicKeys.push(pk);
+
+    const policyRes = resolveCompartmentPolicy(comp.policy, nowMs, avoidPolicyId);
+    if (!policyRes.ok) {
+      return policyRes;
     }
-  }
+    policy = policyRes.value;
 
-  if (passwordUtf8 === undefined && x25519PublicKeys.length === 0) {
-    return err(
-      "MALFORMED_ENVELOPE",
-      "MISSING_RECIPIENTS",
-      "Each active GENV v2 compartment requires a password and/or at least one X25519 public key.",
+    const perKindLimit = Math.min(
+      maxPayloadBytes,
+      GENV_V2_MAX_SLOT_CAPACITY_BYTES,
+      PER_KIND_MAX_PAYLOAD_BYTES[comp.kind],
     );
-  }
 
-  const policyRes = resolveCompartmentPolicy(comp.policy, nowMs, avoidPolicyId);
-  if (!policyRes.ok) {
-    wipeBytes(passwordUtf8);
-    return policyRes;
-  }
-  const policy = policyRes.value;
-
-  const perKindLimit = Math.min(
-    maxPayloadBytes,
-    GENV_V2_MAX_SLOT_CAPACITY_BYTES,
-    PER_KIND_MAX_PAYLOAD_BYTES[comp.kind],
-  );
-
-  let payloadBytes: Uint8Array;
-  let ownsPayloadBuffer = false;
-
-  if (comp.kind === "archive") {
-    if (comp.archiveEntries !== undefined) {
-      const packed = packArchive(comp.archiveEntries, perKindLimit);
-      if (!packed.ok) {
-        wipeBytes(passwordUtf8, policy.localDwk);
-        return packed;
+    if (comp.kind === "archive") {
+      if (comp.archiveEntries !== undefined) {
+        const packed = packArchive(comp.archiveEntries, perKindLimit);
+        if (!packed.ok) {
+          return packed;
+        }
+        payloadBytes = packed.value;
+        ownsPayloadBuffer = true;
+      } else if (comp.payload !== undefined) {
+        if (!isUint8Array(comp.payload) || isSharedBuffer(comp.payload)) {
+          return err("MALFORMED_PAYLOAD", "INVALID_PAYLOAD_BUFFER", "Payload must be a non-shared Uint8Array.");
+        }
+        if (comp.payload.byteLength > perKindLimit) {
+          return err("RESOURCE_LIMIT", "PAYLOAD_KIND_LIMIT_EXCEEDED", "Archive payload exceeds size limit.");
+        }
+        const verified = unpackArchive(comp.payload, perKindLimit);
+        if (!verified.ok) {
+          return verified;
+        }
+        for (const entry of verified.value) wipeBytes(entry.bytes);
+        payloadBytes = comp.payload;
+      } else {
+        return err(
+          "MALFORMED_PAYLOAD",
+          "MISSING_ARCHIVE_PAYLOAD",
+          "Archive compartment requires archiveEntries or a valid GEAR payload.",
+        );
       }
-      payloadBytes = packed.value;
-      ownsPayloadBuffer = true;
-    } else if (comp.payload !== undefined) {
-      if (!isUint8Array(comp.payload) || isSharedBuffer(comp.payload)) {
-        wipeBytes(passwordUtf8, policy.localDwk);
+    } else {
+      if (comp.payload === undefined || !isUint8Array(comp.payload) || isSharedBuffer(comp.payload)) {
         return err("MALFORMED_PAYLOAD", "INVALID_PAYLOAD_BUFFER", "Payload must be a non-shared Uint8Array.");
       }
       if (comp.payload.byteLength > perKindLimit) {
-        wipeBytes(passwordUtf8, policy.localDwk);
-        return err("RESOURCE_LIMIT", "PAYLOAD_KIND_LIMIT_EXCEEDED", "Archive payload exceeds size limit.");
+        return err(
+          "RESOURCE_LIMIT",
+          "PAYLOAD_KIND_LIMIT_EXCEEDED",
+          "Payload exceeds the per-kind protocol size ceiling.",
+        );
       }
-      const verified = unpackArchive(comp.payload, perKindLimit);
-      if (!verified.ok) {
-        wipeBytes(passwordUtf8, policy.localDwk);
-        return verified;
+      if (comp.kind === "note" && decodeUtf8Strict(comp.payload) === null) {
+        return err("MALFORMED_PAYLOAD", "INVALID_NOTE_UTF8", "Note payload must be valid UTF-8.");
       }
-      for (const entry of verified.value) wipeBytes(entry.bytes);
       payloadBytes = comp.payload;
-    } else {
-      wipeBytes(passwordUtf8, policy.localDwk);
-      return err(
-        "MALFORMED_PAYLOAD",
-        "MISSING_ARCHIVE_PAYLOAD",
-        "Archive compartment requires archiveEntries or a valid GEAR payload.",
-      );
     }
-  } else {
-    if (comp.payload === undefined || !isUint8Array(comp.payload) || isSharedBuffer(comp.payload)) {
-      wipeBytes(passwordUtf8, policy.localDwk);
-      return err("MALFORMED_PAYLOAD", "INVALID_PAYLOAD_BUFFER", "Payload must be a non-shared Uint8Array.");
+
+    const filename = comp.filename ?? "";
+    const mimeType = comp.mimeType ?? "";
+
+    // Probe inner header v2 encoding to validate filename/MIME and measure exact header length.
+    const probeRes = encodeInnerHeaderV2({
+      kind: comp.kind,
+      policyFlags: policy.policyFlags,
+      policyId: policy.policyId,
+      expiresAtMs: policy.expiresAtMs,
+      maxExtractions: policy.maxExtractions,
+      filename,
+      mimeType,
+      payloadLength: payloadBytes.byteLength,
+      paddingLength: 0,
+    });
+    if (!probeRes.ok) {
+      return probeRes;
     }
-    if (comp.payload.byteLength > perKindLimit) {
-      wipeBytes(passwordUtf8, policy.localDwk);
+    const innerHeaderLen = probeRes.value.byteLength;
+    wipeBytes(probeRes.value);
+
+    const unpaddedBytes = innerHeaderLen + payloadBytes.byteLength;
+    if (unpaddedBytes > GENV_V2_MAX_SLOT_CAPACITY_BYTES) {
       return err(
         "RESOURCE_LIMIT",
-        "PAYLOAD_KIND_LIMIT_EXCEEDED",
-        "Payload exceeds the per-kind protocol size ceiling.",
+        "SLOT_CAPACITY_EXCEEDED",
+        "Compartment inner header plus payload exceeds the 32 MiB GENV v2 limit.",
       );
     }
-    if (comp.kind === "note" && decodeUtf8Strict(comp.payload) === null) {
-      wipeBytes(passwordUtf8, policy.localDwk);
-      return err("MALFORMED_PAYLOAD", "INVALID_NOTE_UTF8", "Note payload must be valid UTF-8.");
+
+    succeeded = true;
+    return ok({
+      kind: comp.kind,
+      filename,
+      mimeType,
+      payloadBytes,
+      ownsPayloadBuffer,
+      passwordUtf8,
+      x25519PublicKeys,
+      policy,
+      innerHeaderLen,
+      unpaddedBytes,
+    });
+  } finally {
+    if (!succeeded) {
+      wipeBytes(passwordUtf8, policy?.policyId, policy?.deviceKeyId, policy?.localDwk);
+      if (ownsPayloadBuffer) wipeBytes(payloadBytes);
     }
-    payloadBytes = comp.payload;
   }
-
-  const filename = comp.filename ?? "";
-  const mimeType = comp.mimeType ?? "";
-
-  // Probe inner header v2 encoding to validate filename/MIME and measure exact header length.
-  const probeRes = encodeInnerHeaderV2({
-    kind: comp.kind,
-    policyFlags: policy.policyFlags,
-    policyId: policy.policyId,
-    expiresAtMs: policy.expiresAtMs,
-    maxExtractions: policy.maxExtractions,
-    filename,
-    mimeType,
-    payloadLength: payloadBytes.byteLength,
-    paddingLength: 0,
-  });
-  if (!probeRes.ok) {
-    wipeBytes(passwordUtf8, policy.localDwk);
-    if (ownsPayloadBuffer) wipeBytes(payloadBytes);
-    return probeRes;
-  }
-  const innerHeaderLen = probeRes.value.byteLength;
-  wipeBytes(probeRes.value);
-
-  const unpaddedBytes = innerHeaderLen + payloadBytes.byteLength;
-  if (unpaddedBytes > GENV_V2_MAX_SLOT_CAPACITY_BYTES) {
-    wipeBytes(passwordUtf8, policy.localDwk);
-    if (ownsPayloadBuffer) wipeBytes(payloadBytes);
-    return err(
-      "RESOURCE_LIMIT",
-      "SLOT_CAPACITY_EXCEEDED",
-      "Compartment inner header plus payload exceeds the 32 MiB GENV v2 limit.",
-    );
-  }
-
-  return ok({
-    kind: comp.kind,
-    filename,
-    mimeType,
-    payloadBytes,
-    ownsPayloadBuffer,
-    passwordUtf8,
-    x25519PublicKeys,
-    policy,
-    innerHeaderLen,
-    unpaddedBytes,
-  });
 }
 
 /**
@@ -1181,7 +1179,9 @@ export async function sealDeniableEnvelope(
     }
 
     // 50/50 CSPRNG compartment order flip.
-    const primarySlot = (randomBytes(1)[0]! & 1) as 0 | 1;
+    const coinBuf = randomBytes(1);
+    const primarySlot = (coinBuf[0]! & 1) as 0 | 1;
+    wipeBytes(coinBuf);
     const decoySlot = (primarySlot ^ 1) as 0 | 1;
     const slotAssignments: [PreparedCompartment | undefined, PreparedCompartment | undefined] = [
       undefined,
@@ -1528,6 +1528,20 @@ export async function openDeniableEnvelope(
     return err("INVALID_KEY", "INVALID_CREDENTIAL", "Unlock credential is missing or invalid.");
   }
 
+  if (
+    policyHooks !== undefined &&
+    (policyHooks === null || typeof policyHooks !== "object")
+  ) {
+    return err("STORAGE_UNAVAILABLE", "POLICY_HOOK_FAILED", "Policy hooks must be an object.");
+  }
+  if (
+    options?.policyHooks !== undefined &&
+    (options.policyHooks === null || typeof options.policyHooks !== "object")
+  ) {
+    return err("STORAGE_UNAVAILABLE", "POLICY_HOOK_FAILED", "Policy hooks must be an object.");
+  }
+  const hooks = policyHooks ?? options?.policyHooks;
+
   let passwordUtf8: Uint8Array | undefined;
   if (cred.type === "password") {
     const pwRes = validatePasswordBytes(cred.password);
@@ -1545,20 +1559,6 @@ export async function openDeniableEnvelope(
   } else {
     return err("INVALID_KEY", "UNSUPPORTED_CREDENTIAL_TYPE", "Unsupported unlock credential type.");
   }
-
-  if (
-    policyHooks !== undefined &&
-    (policyHooks === null || typeof policyHooks !== "object")
-  ) {
-    return err("STORAGE_UNAVAILABLE", "POLICY_HOOK_FAILED", "Policy hooks must be an object.");
-  }
-  if (
-    options?.policyHooks !== undefined &&
-    (options.policyHooks === null || typeof options.policyHooks !== "object")
-  ) {
-    return err("STORAGE_UNAVAILABLE", "POLICY_HOOK_FAILED", "Policy hooks must be an object.");
-  }
-  const hooks = policyHooks ?? options?.policyHooks;
 
   let matchedSecret48: Uint8Array | undefined;
   let resolvedDeviceKey: Uint8Array | undefined;

@@ -7,6 +7,7 @@
  */
 
 import type { Result } from "../shared/index.js";
+import type { MetadataDiffEntry, MetadataField } from "../metadata/index.js";
 import type { FutureCarrierFormat } from "./types.js";
 
 export type FutureCarrierQualificationStatus = "specified-deferred";
@@ -21,20 +22,82 @@ export interface FutureCarrierDescriptor {
   readonly requiredQualificationGate: string;
 }
 
-export interface FutureCarrierAdapterContract<TInspect = unknown, TOptions = unknown> {
+/** Cooperative cancellation and monotonic time budget for future carrier operations. */
+export interface FutureCarrierCallOptions {
+  readonly signal?: AbortSignal;
+  readonly maxDurationMs?: number;
+}
+
+/** Common extraction options matching production PNG/BMP/JPEG adapters (keyed placement + abort/budget). */
+export interface FutureCarrierExtractOptions extends FutureCarrierCallOptions {
+  readonly placementKey?: string;
+}
+
+/** Minimum bounded inspection metadata required for any future qualified carrier format. */
+export interface FutureCarrierInspectionBase {
+  readonly format: FutureCarrierFormat;
+  readonly fileBytes: number;
+  readonly capacityBytes: {
+    readonly primary: number;
+    readonly extended?: number;
+  };
+  readonly metadataSummary: readonly MetadataField[];
+  readonly hasStandardStegoHeader?: boolean;
+  readonly eligibleUnits?: number;
+}
+
+/** Required embed return contract enforcing mandatory local round-trip verification and metadata diffing. */
+export interface FutureCarrierEmbedResult {
+  readonly format: FutureCarrierFormat;
+  readonly outputBytes: Uint8Array;
+  readonly maxCapacityBytes: number;
+  readonly embeddedBytes: number;
+  readonly utilizationPercent: number;
+  readonly metadataDiff: readonly MetadataDiffEntry[];
+  readonly metadataWarnings: readonly string[];
+  readonly roundTripVerified: true;
+}
+
+/** Required extract return contract yielding a validated outer `GENV` v1/v2 envelope. */
+export interface FutureCarrierExtractResult {
+  readonly format: FutureCarrierFormat;
+  readonly envelopeBytes: Uint8Array;
+  readonly placementMode: "standard" | "keyed";
+}
+
+/**
+ * Qualification contract that any deferred media format must implement before
+ * promotion from `"specified-deferred"` to a production `CarrierAdapter`:
+ * - Zero DOM, Canvas, WASM, storage, or network dependencies (Tor Browser Safer compatible).
+ * - Rejects non-`Uint8Array` and `SharedArrayBuffer` inputs fail-closed.
+ * - Enforces encrypt-first outer `GENV` v1/v2 framing validation prior to mutation.
+ * - Performs mandatory local round-trip verification (`constantTimeEqual`) before returning embedded bytes.
+ * - Wipes all intermediate working buffers in `finally` on both success and failure paths.
+ */
+export interface FutureCarrierAdapterContract<
+  TInspect = FutureCarrierInspectionBase,
+  TOptions = Record<string, unknown>,
+  TEmbedResult = FutureCarrierEmbedResult,
+  TExtractResult = FutureCarrierExtractResult,
+> {
   readonly descriptor: FutureCarrierDescriptor;
   matchesMagic(bytes: Uint8Array): boolean;
-  inspect(bytes: Uint8Array, signal?: AbortSignal): Result<TInspect>;
+  inspect(
+    bytes: Uint8Array,
+    signalOrOpts?: AbortSignal | FutureCarrierCallOptions,
+  ): Result<TInspect>;
   embed(
     sourceBytes: Uint8Array,
     envelopeBytes: Uint8Array,
     options: TOptions,
+    onProgress?: (fraction: number, stage: string) => void,
     signal?: AbortSignal,
-  ): Result<Uint8Array>;
+  ): Result<TEmbedResult>;
   extract(
     carrierBytes: Uint8Array,
-    options?: { readonly placementKey?: string; readonly signal?: AbortSignal },
-  ): Result<Uint8Array>;
+    options?: FutureCarrierExtractOptions,
+    onProgress?: (fraction: number, stage: string) => void,
+  ): Result<TExtractResult>;
 }
 
 /** Explicit developer-ready specification registry for all 9 deferred carrier formats. */

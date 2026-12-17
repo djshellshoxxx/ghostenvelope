@@ -8,7 +8,7 @@
   --surface-inset: #0b0e13;
   --text: #e6e8ec;
   --muted: #a8b2bc;
-  --border: #4d5b6a;
+  --border: #657587;
   --border-subtle: #2b3440;
   --accent: #e8532a;
   --accent-hover: #f26842;
@@ -191,6 +191,7 @@ code {
 
 .app-shell {
   min-height: 100vh;
+  min-height: 100dvh;
   display: flex;
   flex-direction: column;
 }
@@ -491,6 +492,9 @@ details {
 details > summary {
   cursor: pointer;
   font-weight: 600;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0.55rem 0.25rem;
   max-width: 100%;
   overflow-wrap: anywhere;
 }
@@ -518,6 +522,7 @@ details > summary {
 
 .btn:hover:not(:disabled) {
   border-color: var(--teal);
+  color: var(--text);
 }
 
 .btn:disabled {
@@ -534,6 +539,7 @@ details > summary {
 .btn-primary:hover:not(:disabled) {
   background: var(--accent-hover);
   border-color: var(--accent-hover);
+  color: var(--accent-text);
 }
 
 .btn-danger {
@@ -542,15 +548,22 @@ details > summary {
   border-color: var(--error-border);
 }
 
+.btn-danger:hover:not(:disabled) {
+  color: var(--danger);
+}
+
 .btn-help {
-  min-width: 32px;
-  min-height: 32px;
-  padding: 0.15rem 0.5rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0.25rem 0.5rem;
   border-radius: 999px;
   border: 1px solid var(--teal);
   background: transparent;
   color: var(--teal);
-  font: 700 0.8rem/1 var(--sans);
+  font: 700 0.85rem/1 var(--sans);
   cursor: pointer;
 }
 
@@ -568,10 +581,15 @@ details > summary {
   max-width: 100%;
 }
 
-.field label {
+.field label,
+.field .field-label {
   font-weight: 600;
   font-size: 0.9rem;
   overflow-wrap: break-word;
+}
+
+.field .field-label {
+  cursor: pointer;
 }
 
 .input,
@@ -694,6 +712,15 @@ select {
   border-color: var(--warn-border);
 }
 
+.notice-warn a:not(.btn) {
+  color: var(--text);
+  text-decoration: underline;
+}
+
+.notice-warn a:not(.btn):hover {
+  color: var(--warn);
+}
+
 .notice-error {
   background: var(--error-bg);
   border-color: var(--error-border);
@@ -755,7 +782,8 @@ select {
 }
 
 button.chip {
-  min-height: 36px;
+  min-width: 44px;
+  min-height: 44px;
   cursor: pointer;
 }
 
@@ -870,7 +898,9 @@ meter.ge-meter {
   font-family: var(--mono);
   font-size: 0.84rem;
   max-width: 100%;
+  max-height: 24rem;
   overflow-x: auto;
+  overflow-y: auto;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   word-break: break-word;
@@ -951,6 +981,11 @@ meter.ge-meter {
   width: 100%;
   max-width: 100%;
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.metadata-table-wrap .kv-table tbody th {
+  width: 26%;
 }
 
 /* Local Policy Manager List */
@@ -1037,11 +1072,22 @@ meter.ge-meter {
   position: sticky;
   top: 0.75rem;
   max-height: 80vh;
+  max-height: 80dvh;
   overflow-y: auto;
   background: var(--surface);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius);
   padding: 0.85rem;
+}
+
+.help-toc-details {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.help-toc-summary {
+  font-size: 0.9rem;
+  color: var(--text);
 }
 
 .help-toc-list {
@@ -1054,9 +1100,13 @@ meter.ge-meter {
 }
 
 .help-toc-btn {
+  display: flex;
+  align-items: center;
   width: 100%;
+  min-width: 44px;
+  min-height: 44px;
   text-align: left;
-  padding: 0.4rem 0.55rem;
+  padding: 0.45rem 0.55rem;
   border: 0;
   border-radius: var(--radius-sm);
   background: transparent;
@@ -1109,6 +1159,7 @@ dialog.ge-dialog[open] {
   inset: 0;
   margin: auto;
   max-height: calc(100vh - 2rem);
+  max-height: calc(100dvh - 2rem);
   overflow: auto;
   z-index: 200;
 }
@@ -1164,7 +1215,16 @@ dialog.ge-dialog::backdrop {
   height: 24px;
 }
 
-/* Responsive Mobile Reflow (<= 520px & <= 375px — Zero Horizontal Overflow) */
+/* Prevent iOS Safari auto-zoom on form input focus */
+@media (max-width: 768px) {
+  .input,
+  .textarea,
+  .select {
+    font-size: 1rem;
+  }
+}
+
+/* Responsive Mobile Reflow (<= 520px, <= 375px & 320px+ — Zero Horizontal Overflow) */
 @media (max-width: 520px) {
   .main-content {
     padding: 1rem 0.75rem 2rem;
@@ -1216,6 +1276,10 @@ dialog.ge-dialog::backdrop {
   .kv-table tbody th {
     width: 34%;
   }
+
+  .metadata-table-wrap .kv-table tbody th {
+    width: 28%;
+  }
 }
 
 @media (max-width: 375px) {
@@ -1223,16 +1287,16 @@ dialog.ge-dialog::backdrop {
   .standalone-header,
   .primary-nav,
   .site-footer {
-    padding-left: 0.6rem;
-    padding-right: 0.6rem;
+    padding-left: 0.5rem;
+    padding-right: 0.5rem;
   }
 
   .main-content {
-    padding: 0.85rem 0.6rem 2rem;
+    padding: 0.75rem 0.5rem 2rem;
   }
 
   .card {
-    padding: 0.8rem 0.7rem;
+    padding: 0.75rem 0.6rem;
   }
 
   .header-controls,
@@ -1245,12 +1309,12 @@ dialog.ge-dialog::backdrop {
   }
 
   .nav-btn {
-    padding: 0.45rem 0.7rem;
+    padding: 0.45rem 0.65rem;
     font-size: 0.86rem;
   }
 
   .btn {
-    padding: 0.5rem 0.75rem;
+    padding: 0.5rem 0.7rem;
     font-size: 0.86rem;
   }
 
@@ -1264,10 +1328,11 @@ dialog.ge-dialog::backdrop {
   }
 
   .select,
-  .input {
+  .input,
+  .textarea {
     width: 100%;
     padding: 0.5rem 0.6rem;
-    font-size: 0.88rem;
+    font-size: 1rem;
   }
 
   table,
@@ -1283,7 +1348,7 @@ dialog.ge-dialog::backdrop {
   .kv-table td,
   .metadata-table th,
   .metadata-table td {
-    padding: 0.3rem 0.3rem;
+    padding: 0.28rem 0.25rem;
   }
 
   .meta-status,
@@ -1292,6 +1357,11 @@ dialog.ge-dialog::backdrop {
   .chip {
     font-size: 0.72rem;
     padding: 0.15rem 0.45rem;
+  }
+
+  .code-block {
+    padding: 0.65rem 0.65rem;
+    font-size: 0.8rem;
   }
 }
 
@@ -1304,6 +1374,7 @@ dialog.ge-dialog::backdrop {
   margin: -1px;
   overflow: hidden;
   clip: rect(0, 0, 0, 0);
+  clip-path: inset(50%);
   white-space: nowrap;
   border: 0;
 }

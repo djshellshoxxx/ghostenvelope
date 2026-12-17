@@ -100,6 +100,25 @@ export interface BmpCarrierInspection {
   readonly hasStandardStegoHeader: boolean;
 }
 
+export interface BmpStegoCodecOptions extends BmpCodecOptions {
+  readonly maxDurationMs?: number;
+}
+
+const MAX_BMP_STEGO_DURATION_MS = 90_000;
+
+function startBmpDeadline(codecOpts?: BmpStegoCodecOptions): Result<number | undefined> {
+  const maxDurationMs = codecOpts?.maxDurationMs;
+  if (maxDurationMs === undefined) return ok(undefined);
+  if (
+    !Number.isSafeInteger(maxDurationMs) ||
+    maxDurationMs < 1 ||
+    maxDurationMs > MAX_BMP_STEGO_DURATION_MS
+  ) {
+    return err("RESOURCE_LIMIT", "INVALID_LIMITS", "BMP codec maxDurationMs is out of range.");
+  }
+  return ok(performance.now() + maxDurationMs);
+}
+
 function resolveBmpEncodeOptions(
   embedOpts?: BmpStegoEmbedOptions,
   signal?: AbortSignal,
@@ -126,11 +145,14 @@ function resolveBmpEncodeOptions(
  */
 export function inspectBmpCarrier(
   bmpBytes: Uint8Array,
-  codecOpts?: BmpCodecOptions,
+  codecOpts?: BmpStegoCodecOptions,
 ): Result<BmpCarrierInspection> {
   if (codecOpts?.signal?.aborted) {
     return err("CANCELLED", "INSPECT_CANCELLED", "BMP carrier inspection cancelled.");
   }
+  const deadlineRes = startBmpDeadline(codecOpts);
+  if (!deadlineRes.ok) return deadlineRes;
+  const deadlineMs = deadlineRes.value;
 
   const decodeRes = decodeBmpToRgba8(bmpBytes, codecOpts);
   if (!decodeRes.ok) {
@@ -139,6 +161,9 @@ export function inspectBmpCarrier(
 
   const { info, rgba } = decodeRes.value;
   try {
+    if (deadlineMs !== undefined && performance.now() >= deadlineMs) {
+      return err("RESOURCE_LIMIT", "DECODE_TIMEOUT", "BMP carrier inspection time limit exceeded.");
+    }
     const eligiblePixels = countEligibleOpaquePixels(rgba);
     const capacity1BitBytes = calculateStegoCapacityBytes(eligiblePixels, 1);
     const capacity2BitBytes = calculateStegoCapacityBytes(eligiblePixels, 2);
@@ -173,9 +198,13 @@ export function inspectBmpCarrier(
 export function extractEnvelopeFromBmp(
   bmpBytes: Uint8Array,
   extractOpts?: BmpStegoExtractOptions,
-  codecOpts?: BmpCodecOptions,
+  codecOpts?: BmpStegoCodecOptions,
   onProgress?: StegoProgressCallback,
 ): Result<BmpStegoExtractResult> {
+  const deadlineRes = startBmpDeadline(codecOpts);
+  if (!deadlineRes.ok) return deadlineRes;
+  const deadlineMs = deadlineRes.value;
+
   if (extractOpts !== undefined && (extractOpts === null || typeof extractOpts !== "object")) {
     return err("MALFORMED_CARRIER", "INVALID_STEGO_OPTIONS", "Steganography options must be an object.");
   }
@@ -191,6 +220,10 @@ export function extractEnvelopeFromBmp(
 
   onProgress?.(10, "decoding");
 
+  if (deadlineMs !== undefined && performance.now() >= deadlineMs) {
+    return err("RESOURCE_LIMIT", "DECODE_TIMEOUT", "BMP extraction time limit exceeded.");
+  }
+
   // Step 1: Bounded pure-TS BMP decode under APP_BMP_LIMITS.
   const decodeRes = decodeBmpToRgba8(bmpBytes, codecOpts);
   if (!decodeRes.ok) {
@@ -201,7 +234,15 @@ export function extractEnvelopeFromBmp(
 
   const { width, height, rgba } = decodeRes.value;
   try {
-    return extractGes1FromRgba8(width, height, rgba, placement, placementKey, codecOpts?.signal);
+    return extractGes1FromRgba8(
+      width,
+      height,
+      rgba,
+      placement,
+      placementKey,
+      codecOpts?.signal,
+      deadlineMs,
+    );
   } finally {
     wipeBytes(rgba);
   }
@@ -216,7 +257,8 @@ function embedIntoOwnedRgba8ToBmp(
   placement: PlacementMode,
   placementKey: string | undefined,
   encodeOpts: BmpEncodeOptions | undefined,
-  codecOpts?: BmpCodecOptions,
+  codecOpts: BmpStegoCodecOptions | undefined,
+  deadlineMs: number | undefined,
   onProgress?: StegoProgressCallback,
 ): Result<BmpStegoEmbedResult> {
   let rgba: Uint8Array | undefined = ownedRgba;
@@ -236,6 +278,7 @@ function embedIntoOwnedRgba8ToBmp(
       placement,
       placementKey,
       codecOpts?.signal,
+      deadlineMs,
     );
     if (!embedMetrics.ok) {
       return embedMetrics;
@@ -244,6 +287,10 @@ function embedIntoOwnedRgba8ToBmp(
     hasAlpha = embedMetrics.value.eligiblePixels < width * height;
 
     onProgress?.(60, "embedding");
+
+    if (deadlineMs !== undefined && performance.now() >= deadlineMs) {
+      return err("RESOURCE_LIMIT", "ENCODE_TIMEOUT", "BMP encoding time limit exceeded.");
+    }
 
     const encodedRes = encodeRgba8ToBmp(width, height, rgba, encodeOpts);
     // Wipe RGBA working buffer before mandatory round-trip verification.
@@ -273,12 +320,22 @@ function embedIntoOwnedRgba8ToBmp(
 
   onProgress?.(80, "verifying");
 
+  let verifyCodecOpts: BmpStegoCodecOptions | undefined = codecOpts;
+  if (deadlineMs !== undefined) {
+    const rem = Math.floor(deadlineMs - performance.now());
+    if (rem < 1) {
+      wipeBytes(outputBmp);
+      return err("RESOURCE_LIMIT", "DECODE_TIMEOUT", "BMP verification time limit exceeded.");
+    }
+    verifyCodecOpts = { ...codecOpts, maxDurationMs: Math.min(MAX_BMP_STEGO_DURATION_MS, rem) };
+  }
+
   // Mandatory local round-trip verification (docs/CARRIER_FORMATS.md §1, §4.2).
   const verifyExtractOpts: BmpStegoExtractOptions =
     placement === "keyed"
       ? { placement: "keyed", placementKey }
       : { placement: "standard" };
-  const verifyRes = extractEnvelopeFromBmp(outputBmp, verifyExtractOpts, codecOpts);
+  const verifyRes = extractEnvelopeFromBmp(outputBmp, verifyExtractOpts, verifyCodecOpts);
   if (!verifyRes.ok) {
     wipeBytes(outputBmp);
     if (verifyRes.error.code === "CANCELLED" || verifyRes.error.code === "RESOURCE_LIMIT") {
@@ -334,7 +391,7 @@ export function embedEnvelopeInOwnedRgba8ToBmp(
   ownedRgba: Uint8Array,
   envelopeBytes: Uint8Array,
   embedOpts?: BmpStegoEmbedOptions,
-  codecOpts?: BmpCodecOptions,
+  codecOpts?: BmpStegoCodecOptions,
   onProgress?: StegoProgressCallback,
 ): Result<BmpStegoEmbedResult> {
   return runEmbedRgba8ToBmp(
@@ -362,7 +419,7 @@ export function embedEnvelopeInRgba8ToBmp(
   rgba: Uint8Array,
   envelopeBytes: Uint8Array,
   embedOpts?: BmpStegoEmbedOptions,
-  codecOpts?: BmpCodecOptions,
+  codecOpts?: BmpStegoCodecOptions,
   onProgress?: StegoProgressCallback,
 ): Result<BmpStegoEmbedResult> {
   return runEmbedRgba8ToBmp(
@@ -384,11 +441,15 @@ function runEmbedRgba8ToBmp(
   envelopeBytes: Uint8Array,
   takeOwnership: boolean,
   embedOpts?: BmpStegoEmbedOptions,
-  codecOpts?: BmpCodecOptions,
+  codecOpts?: BmpStegoCodecOptions,
   onProgress?: StegoProgressCallback,
 ): Result<BmpStegoEmbedResult> {
   let validatedOwnBuffer = false;
   try {
+    const deadlineRes = startBmpDeadline(codecOpts);
+    if (!deadlineRes.ok) return deadlineRes;
+    const deadlineMs = deadlineRes.value;
+
     const envRes = validateGes1Envelope(envelopeBytes);
     if (!envRes.ok) return envRes;
     const envelope = envRes.value;
@@ -470,6 +531,7 @@ function runEmbedRgba8ToBmp(
       placementKey,
       resolveBmpEncodeOptions(embedOpts, codecOpts?.signal),
       codecOpts,
+      deadlineMs,
       onProgress,
     );
   } finally {
@@ -488,9 +550,13 @@ export function embedEnvelopeInBmp(
   bmpBytes: Uint8Array,
   envelopeBytes: Uint8Array,
   embedOpts?: BmpStegoEmbedOptions,
-  codecOpts?: BmpCodecOptions,
+  codecOpts?: BmpStegoCodecOptions,
   onProgress?: StegoProgressCallback,
 ): Result<BmpStegoEmbedResult> {
+  const deadlineRes = startBmpDeadline(codecOpts);
+  if (!deadlineRes.ok) return deadlineRes;
+  const deadlineMs = deadlineRes.value;
+
   const envRes = validateGes1Envelope(envelopeBytes);
   if (!envRes.ok) return envRes;
   const envelope = envRes.value;
@@ -511,6 +577,10 @@ export function embedEnvelopeInBmp(
 
   onProgress?.(10, "decoding");
 
+  if (deadlineMs !== undefined && performance.now() >= deadlineMs) {
+    return err("RESOURCE_LIMIT", "DECODE_TIMEOUT", "BMP decoding time limit exceeded.");
+  }
+
   const decodeRes = decodeBmpToRgba8(bmpBytes, codecOpts);
   if (!decodeRes.ok) {
     return decodeRes;
@@ -527,6 +597,7 @@ export function embedEnvelopeInBmp(
     placementKey,
     resolveBmpEncodeOptions(embedOpts, codecOpts?.signal),
     codecOpts,
+    deadlineMs,
     onProgress,
   );
 }
