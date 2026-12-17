@@ -86,7 +86,9 @@ jobs:
         run: npm audit --audit-level=high
       - name: Secret-pattern check on tracked source
         run: |
-          ! grep -rnE 'BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|ghp_[A-Za-z0-9]{36}|AKIA[0-9A-Z]{16}' src/ scripts/ .github/
+          rc=0
+          grep -rnE 'BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|ghp_[A-Za-z0-9]{36}|AKIA[0-9A-Z]{16}' src/ scripts/ .github/ || rc=$?
+          test "$rc" -eq 1
 
   browser-qualification:
     runs-on: ubuntu-latest
