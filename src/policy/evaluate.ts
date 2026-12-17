@@ -44,10 +44,7 @@ export const DEFAULT_LEASE_SETTLE_WINDOW_MS = 50;
 export const MAX_LEASE_SETTLE_WINDOW_MS = 5_000;
 export const MAX_POLICY_RECORD_JSON_CHARS = 4_096;
 
-const LOWER_HEX_CHAR_TABLE = "0123456789abcdef";
-const LOWER_HEX_RE = /^[0-9a-f]*$/;
 const POLICY_ID_HEX_RE = /^[0-9a-f]{32}$/;
-const DEVICE_KEY_HEX_RE = /^[0-9a-f]{64}$/;
 const LEASE_TAB_ID_RE = /^[A-Za-z0-9_-]{0,64}$/;
 const SAFE_NON_NEG_INT_RE = /^(?:0|[1-9][0-9]{0,15})$/;
 const UTC_ISO_TIMESTAMP_RE =
@@ -80,7 +77,11 @@ const CORRUPTED_RECORD_MESSAGE =
 
 // --- Hex & Key Helpers ---
 
-/** Encode raw bytes as strict lowercase hexadecimal. */
+function nibbleToLowerHexCode(n: number): number {
+  return n + 0x30 + (((9 - n) >> 31) & 0x27);
+}
+
+/** Encode raw bytes as strict lowercase hexadecimal using branchless arithmetic. */
 export function bytesToLowerHex(bytes: Uint8Array): string {
   if (!isUint8Array(bytes) || isSharedBuffer(bytes)) {
     throw new TypeError("Expected a non-shared Uint8Array.");
@@ -88,13 +89,17 @@ export function bytesToLowerHex(bytes: Uint8Array): string {
   let out = "";
   for (let i = 0; i < bytes.byteLength; i++) {
     const b = bytes[i]!;
-    out += LOWER_HEX_CHAR_TABLE[(b >>> 4) & 0x0f]! + LOWER_HEX_CHAR_TABLE[b & 0x0f]!;
+    out += String.fromCharCode(
+      nibbleToLowerHexCode((b >>> 4) & 0x0f),
+      nibbleToLowerHexCode(b & 0x0f),
+    );
   }
   return out;
 }
 
 /**
- * Decode strict lowercase hexadecimal into bytes.
+ * Decode strict lowercase hexadecimal into bytes without secret-dependent branches
+ * or early exits across the input string.
  * Returns `null` on uppercase hex, odd lengths, non-hex characters, or length mismatch.
  */
 export function lowerHexToBytes(hex: unknown, expectedByteLength?: number): Uint8Array | null {
@@ -102,26 +107,32 @@ export function lowerHexToBytes(hex: unknown, expectedByteLength?: number): Uint
   if (expectedByteLength !== undefined) {
     if (!Number.isInteger(expectedByteLength) || expectedByteLength < 0) return null;
     if (hex.length !== expectedByteLength * 2) return null;
-  } else if (hex.length % 2 !== 0) {
+  } else if ((hex.length & 1) !== 0) {
     return null;
   }
-  if (!LOWER_HEX_RE.test(hex)) return null;
 
-  const byteLen = hex.length / 2;
+  const byteLen = hex.length >>> 1;
   const out = new Uint8Array(byteLen);
+  let invalidAcc = 0;
   for (let i = 0; i < byteLen; i++) {
     const hi = parseHexNibble(hex.charCodeAt(i * 2));
     const lo = parseHexNibble(hex.charCodeAt(i * 2 + 1));
-    if (hi < 0 || lo < 0) return null;
-    out[i] = (hi << 4) | lo;
+    invalidAcc |= hi | lo;
+    out[i] = ((hi & 0x0f) << 4) | (lo & 0x0f);
+  }
+  if ((invalidAcc >> 31) !== 0) {
+    out.fill(0);
+    return null;
   }
   return out;
 }
 
 function parseHexNibble(code: number): number {
-  if (code >= 0x30 && code <= 0x39) return code - 0x30;
-  if (code >= 0x61 && code <= 0x66) return code - 0x61 + 10;
-  return -1;
+  const isDigitMask = ~((code - 0x30) | (0x39 - code)) >> 31;
+  const isLowerHexMask = ~((code - 0x61) | (0x66 - code)) >> 31;
+  const validMask = isDigitMask | isLowerHexMask;
+  const val = (isDigitMask & (code - 0x30)) | (isLowerHexMask & (code - 0x57));
+  return (val & validMask) | ~validMask;
 }
 
 /** Check whether a value is a syntactically valid 32-char lowercase hex policy ID. */
@@ -134,15 +145,22 @@ export function isNonZeroPolicyIdHex(value: unknown): value is string {
   return isValidPolicyIdHex(value) && value !== ZERO_POLICY_ID_HEX;
 }
 
-const ZERO_DEVICE_KEY_HEX = "0".repeat(64);
-
-/** Check whether a value is a syntactically valid non-zero 64-char lowercase hex 32-byte DWK. */
+/**
+ * Check whether a value is a syntactically valid non-zero 64-char lowercase hex
+ * 32-byte DWK using constant-time branchless nibble validation and OR-fold non-zero check.
+ */
 export function isValidDeviceKeyHex(value: unknown): value is string {
-  return (
-    typeof value === "string" &&
-    DEVICE_KEY_HEX_RE.test(value) &&
-    value !== ZERO_DEVICE_KEY_HEX
-  );
+  if (typeof value !== "string" || value.length !== DEVICE_KEY_HEX_LENGTH) {
+    return false;
+  }
+  let invalidAcc = 0;
+  let nonZeroAcc = 0;
+  for (let i = 0; i < DEVICE_KEY_HEX_LENGTH; i++) {
+    const nibble = parseHexNibble(value.charCodeAt(i));
+    invalidAcc |= nibble;
+    nonZeroAcc |= nibble & 0x0f;
+  }
+  return (invalidAcc >> 31) === 0 && nonZeroAcc !== 0;
 }
 
 /** Check whether a value is a safe opaque tab lease identifier. */

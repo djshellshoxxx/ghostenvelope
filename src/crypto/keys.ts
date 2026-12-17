@@ -99,16 +99,20 @@ function bech32HrpExpand(hrp: string): number[] {
 
 function createBech32mChecksum(hrp: string, dataWords: readonly number[]): number[] {
   const values = bech32HrpExpand(hrp);
-  for (let i = 0; i < dataWords.length; i++) {
-    values.push(dataWords[i]!);
+  try {
+    for (let i = 0; i < dataWords.length; i++) {
+      values.push(dataWords[i]!);
+    }
+    values.push(0, 0, 0, 0, 0, 0);
+    const mod = (bech32Polymod(values) ^ BECH32M_CONST) >>> 0;
+    const checksum: number[] = [];
+    for (let i = 0; i < 6; i++) {
+      checksum.push((mod >>> (5 * (5 - i))) & 31);
+    }
+    return checksum;
+  } finally {
+    values.fill(0);
   }
-  values.push(0, 0, 0, 0, 0, 0);
-  const mod = (bech32Polymod(values) ^ BECH32M_CONST) >>> 0;
-  const checksum: number[] = [];
-  for (let i = 0; i < 6; i++) {
-    checksum.push((mod >>> (5 * (5 - i))) & 31);
-  }
-  return checksum;
 }
 
 function convertBits(
@@ -123,29 +127,33 @@ function convertBits(
   const maxAcc = (1 << (fromBits + toBits - 1)) - 1;
   const result: number[] = [];
 
-  for (let i = 0; i < input.length; i++) {
-    const value = input[i]!;
-    if (value < 0 || (value >>> fromBits) !== 0) {
-      return null;
+  try {
+    for (let i = 0; i < input.length; i++) {
+      const value = input[i]!;
+      if (value < 0 || (value >>> fromBits) !== 0) {
+        return null;
+      }
+      acc = ((acc << fromBits) | value) & maxAcc;
+      bits += fromBits;
+      while (bits >= toBits) {
+        bits -= toBits;
+        result.push((acc >>> bits) & maxv);
+      }
     }
-    acc = ((acc << fromBits) | value) & maxAcc;
-    bits += fromBits;
-    while (bits >= toBits) {
-      bits -= toBits;
-      result.push((acc >>> bits) & maxv);
-    }
-  }
 
-  if (pad) {
-    if (bits > 0) {
-      result.push((acc << (toBits - bits)) & maxv);
+    if (pad) {
+      if (bits > 0) {
+        result.push((acc << (toBits - bits)) & maxv);
+      }
+    } else {
+      if (bits >= fromBits || ((acc << (toBits - bits)) & maxv) !== 0) {
+        return null;
+      }
     }
-  } else {
-    if (bits >= fromBits || ((acc << (toBits - bits)) & maxv) !== 0) {
-      return null;
-    }
+    return Uint8Array.from(result);
+  } finally {
+    result.fill(0);
   }
-  return Uint8Array.from(result);
 }
 
 /**
@@ -162,26 +170,32 @@ export function encodeBech32mWords(hrp: string, words: readonly number[] | Uint8
     }
   }
   const wordArr: number[] = [];
-  for (let i = 0; i < words.length; i++) {
-    const w = words[i]!;
-    if (!Number.isInteger(w) || w < 0 || w > 31) {
-      throw new RangeError("Bech32m data words must be 5-bit integers in [0, 31].");
+  let checksum: number[] | undefined;
+  try {
+    for (let i = 0; i < words.length; i++) {
+      const w = words[i]!;
+      if (!Number.isInteger(w) || w < 0 || w > 31) {
+        throw new RangeError("Bech32m data words must be 5-bit integers in [0, 31].");
+      }
+      wordArr.push(w);
     }
-    wordArr.push(w);
+    const totalLen = hrp.length + 1 + wordArr.length + 6;
+    if (totalLen > 90) {
+      throw new RangeError("Bech32m encoded string exceeds the 90-character BIP-350 limit.");
+    }
+    checksum = createBech32mChecksum(hrp, wordArr);
+    let out = `${hrp}1`;
+    for (let i = 0; i < wordArr.length; i++) {
+      out += BECH32_CHARSET[wordArr[i]!]!;
+    }
+    for (let i = 0; i < checksum.length; i++) {
+      out += BECH32_CHARSET[checksum[i]!]!;
+    }
+    return out;
+  } finally {
+    wordArr.fill(0);
+    checksum?.fill(0);
   }
-  const totalLen = hrp.length + 1 + wordArr.length + 6;
-  if (totalLen > 90) {
-    throw new RangeError("Bech32m encoded string exceeds the 90-character BIP-350 limit.");
-  }
-  const checksum = createBech32mChecksum(hrp, wordArr);
-  let out = `${hrp}1`;
-  for (let i = 0; i < wordArr.length; i++) {
-    out += BECH32_CHARSET[wordArr[i]!]!;
-  }
-  for (let i = 0; i < checksum.length; i++) {
-    out += BECH32_CHARSET[checksum[i]!]!;
-  }
-  return out;
 }
 
 /**
@@ -336,7 +350,12 @@ export function generateKeyPair(): KeyPair {
     wipeBytes(sk);
     sk = randomBytes(32);
   }
-  return buildKeyPairFromPrivateKey(sk);
+  try {
+    return buildKeyPairFromPrivateKey(sk);
+  } catch (e) {
+    wipeBytes(sk);
+    throw e;
+  }
 }
 
 /**
@@ -365,24 +384,28 @@ export function parsePublicKey(encoded: string): Result<ParsedPublicKey> {
   if (!decodedRes.ok) return decodedRes;
 
   const { hrp, data } = decodedRes.value;
-  if (hrp !== BECH32M_HRP.PUBLIC) {
-    return err("INVALID_KEY", "INVALID_PUBLIC_KEY_HRP", "Public key must use the gepub prefix.");
+  try {
+    if (hrp !== BECH32M_HRP.PUBLIC) {
+      return err("INVALID_KEY", "INVALID_PUBLIC_KEY_HRP", "Public key must use the gepub prefix.");
+    }
+    if (data.length !== 33) {
+      return err("INVALID_KEY", "INVALID_PUBLIC_KEY_LENGTH", "Public key payload must be 33 bytes.");
+    }
+    if (data[0] !== KEY_VERSION_X25519) {
+      return err("UNSUPPORTED_VERSION", "UNSUPPORTED_KEY_VERSION", "Unsupported public key version.");
+    }
+    const publicKey = data.slice(1, 33);
+    if (!isCanonicalX25519PublicKey(publicKey)) {
+      return err("INVALID_KEY", "INVALID_X25519_PUBLIC_KEY", "Public key is not a valid canonical X25519 key.");
+    }
+    return ok({
+      publicKey,
+      fingerprint: computeKeyFingerprint(publicKey),
+      encoded: encodeBech32m(BECH32M_HRP.PUBLIC, data),
+    });
+  } finally {
+    wipeBytes(data);
   }
-  if (data.length !== 33) {
-    return err("INVALID_KEY", "INVALID_PUBLIC_KEY_LENGTH", "Public key payload must be 33 bytes.");
-  }
-  if (data[0] !== KEY_VERSION_X25519) {
-    return err("UNSUPPORTED_VERSION", "UNSUPPORTED_KEY_VERSION", "Unsupported public key version.");
-  }
-  const publicKey = data.slice(1, 33);
-  if (!isCanonicalX25519PublicKey(publicKey)) {
-    return err("INVALID_KEY", "INVALID_X25519_PUBLIC_KEY", "Public key is not a valid canonical X25519 key.");
-  }
-  return ok({
-    publicKey,
-    fingerprint: computeKeyFingerprint(publicKey),
-    encoded: encodeBech32m(BECH32M_HRP.PUBLIC, data),
-  });
 }
 
 /** Parse and validate a `gesec1...` Bech32m private key string. */
@@ -409,7 +432,12 @@ export function parsePrivateKey(encoded: string): Result<KeyPair> {
       wipeBytes(sk32);
       return err("INVALID_KEY", "ZERO_PRIVATE_KEY", "Private key must not be all-zero.");
     }
-    return ok(buildKeyPairFromPrivateKey(sk32));
+    try {
+      return ok(buildKeyPairFromPrivateKey(sk32));
+    } catch (e) {
+      wipeBytes(sk32);
+      throw e;
+    }
   } finally {
     wipeBytes(data);
   }
@@ -597,7 +625,12 @@ export async function importEncryptedKeyBackup(
       wipeBytes(sk32);
       return err("INVALID_KEY", "ZERO_PRIVATE_KEY", "Decrypted private key must not be all-zero.");
     }
-    return ok(buildKeyPairFromPrivateKey(sk32));
+    try {
+      return ok(buildKeyPairFromPrivateKey(sk32));
+    } catch (e) {
+      wipeBytes(sk32);
+      throw e;
+    }
   } finally {
     wipeBytes(passwordUtf8, kek, plaintext);
   }

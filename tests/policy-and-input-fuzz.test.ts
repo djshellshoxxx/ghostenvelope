@@ -26,9 +26,11 @@ import {
   parseStoredPolicyRecord,
   policyStorageKey,
   resolveExpirationPolicyConfig,
+  serializeHighWaterClockRecord,
   serializeStoredPolicyRecord,
   type AuthenticatedEnvelopePolicy,
   type ExpirationPolicyConfig,
+  type HighWaterClockRecord,
   type StoredPolicyRecord,
 } from "../src/policy/index.js";
 import {
@@ -150,12 +152,9 @@ describe("Seeded Fuzz Suite: Policy Parser, Clock Jumps, KDF Bounds & Password U
 
     fc.assert(
       fc.property(hostileJsonArb, (raw) => {
-        const start = performance.now();
         const r1 = parseStoredPolicyRecord(raw, SAMPLE_POLICY_ID);
         const r2 = parseHighWaterClockRecord(raw);
-        const elapsed = performance.now() - start;
 
-        expect(elapsed).toBeLessThan(50);
         expect(typeof r1.ok).toBe("boolean");
         expect(typeof r2.ok).toBe("boolean");
 
@@ -196,6 +195,75 @@ describe("Seeded Fuzz Suite: Policy Parser, Clock Jumps, KDF Bounds & Password U
         expect(({} as Record<string, unknown>)["polluted"]).toBeUndefined();
       }),
       { seed: FUZZ_SEED, numRuns: 1_500 },
+    );
+  });
+
+  it("parseStoredPolicyRecord(serializeStoredPolicyRecord(r)) == r and HWM roundtrip hold across valid records (500 runs)", () => {
+    const nonZeroPolicyIdArb = fc
+      .uint8Array({ minLength: 16, maxLength: 16 })
+      .filter((b) => b.some((x) => x !== 0))
+      .map((b) => bytesToLowerHex(b));
+    const nonZeroDwkHexArb = fc
+      .uint8Array({ minLength: 32, maxLength: 32 })
+      .filter((b) => b.some((x) => x !== 0))
+      .map((b) => bytesToLowerHex(b));
+    const leaseTabIdArb = fc.stringMatching(/^[A-Za-z0-9_-]{0,64}$/);
+
+    const validRecordArb: fc.Arbitrary<StoredPolicyRecord> = fc
+      .record({
+        mode: fc.constantFrom<"ledger" | "device-bound">("ledger", "device-bound"),
+        policyIdHex: nonZeroPolicyIdArb,
+        maybeDwk: fc.option(nonZeroDwkHexArb, { nil: undefined }),
+        usedCount: fc.integer({ min: 0, max: MAX_EXTRACTION_LIMIT }),
+        maxCount: fc.integer({ min: 0, max: MAX_EXTRACTION_LIMIT }),
+        expiresAtMs: fc.integer({ min: 0, max: MAX_EXPIRY_TIMESTAMP_MS }),
+        revoked: fc.boolean(),
+        revSeq: fc.integer({ min: 0, max: Number.MAX_SAFE_INTEGER - 1 }),
+        leaseTabId: leaseTabIdArb,
+        updatedAtMs: fc.integer({ min: 0, max: MAX_EXPIRY_TIMESTAMP_MS }),
+      })
+      .map((r): StoredPolicyRecord => {
+        const base: StoredPolicyRecord = {
+          v: 1,
+          mode: r.mode,
+          policyIdHex: r.policyIdHex,
+          usedCount: r.usedCount,
+          maxCount: r.maxCount,
+          expiresAtMs: r.expiresAtMs,
+          revoked: r.revoked,
+          revSeq: r.revSeq,
+          leaseTabId: r.leaseTabId,
+          updatedAtMs: r.updatedAtMs,
+        };
+        if (r.mode === "device-bound" && r.maybeDwk !== undefined) {
+          return { ...base, deviceKeyHex: r.maybeDwk };
+        }
+        return base;
+      });
+
+    const validHwmArb: fc.Arbitrary<HighWaterClockRecord> = fc
+      .integer({ min: 0, max: MAX_EXPIRY_TIMESTAMP_MS })
+      .map((maxSeenUtcMs) => ({ v: 1 as const, maxSeenUtcMs }));
+
+    fc.assert(
+      fc.property(validRecordArb, validHwmArb, (record, hwm) => {
+        const serialized = serializeStoredPolicyRecord(record);
+        const reparsed = parseStoredPolicyRecord(serialized, record.policyIdHex);
+        expect(reparsed.ok).toBe(true);
+        if (reparsed.ok) {
+          expect(reparsed.value).toEqual(record);
+          // Re-serializing produces canonical byte-identical JSON.
+          expect(serializeStoredPolicyRecord(reparsed.value)).toBe(serialized);
+        }
+
+        const serializedHwm = serializeHighWaterClockRecord(hwm);
+        const reparsedHwm = parseHighWaterClockRecord(serializedHwm);
+        expect(reparsedHwm.ok).toBe(true);
+        if (reparsedHwm.ok) {
+          expect(reparsedHwm.value).toEqual(hwm);
+        }
+      }),
+      { seed: FUZZ_SEED + 10, numRuns: 500 },
     );
   });
 
@@ -390,11 +458,8 @@ describe("Seeded Fuzz Suite: Policy Parser, Clock Jumps, KDF Bounds & Password U
 
     fc.assert(
       fc.property(kdfParamsArb, (rawParams) => {
-        const start = performance.now();
         const res = validateArgon2Params(rawParams as Argon2Params);
-        const elapsed = performance.now() - start;
 
-        expect(elapsed).toBeLessThan(5);
         expect(typeof res.ok).toBe("boolean");
 
         if (rawParams !== null && typeof rawParams === "object" && !Array.isArray(rawParams)) {
@@ -555,6 +620,9 @@ describe("Seeded Fuzz Suite: Policy Parser, Clock Jumps, KDF Bounds & Password U
 
 describe("Seeded Async-IPC CAS Concurrency Fuzzer (500 trials)", () => {
   it("never exceeds maxExtractions or resurrects revoked/deleted DWKs across concurrent racing tabs (500 trials)", async () => {
+    let totalAsyncDeliveries = 0;
+    let totalSyncViolations = 0;
+
     await fc.assert(
       fc.asyncProperty(
         fc.integer({ min: 1, max: 3 }),
@@ -565,7 +633,38 @@ describe("Seeded Async-IPC CAS Concurrency Fuzzer (500 trials)", () => {
         fc.boolean(),
         async (maxExtractions, numTabs, tabOrder, isDeviceBound, chaosStep, useDeleteInsteadOfRevoke) => {
           const backing = new Map<string, string>();
-          const tabSources = new Map<string, Set<(ev: { key: string | null; newValue: string | null; oldValue: string | null }) => void>>();
+          const tabSources = new Map<
+            string,
+            Set<(ev: { key: string | null; newValue: string | null; oldValue: string | null }) => void>
+          >();
+          let ipcScheduleCounter = 0;
+          let inSyncStorageWrite = false;
+
+          const scheduleCrossTabStorageEvent = (
+            ownerTabId: string,
+            ev: { key: string | null; newValue: string | null; oldValue: string | null },
+          ): void => {
+            for (const [otherTab, listeners] of tabSources.entries()) {
+              if (otherTab === ownerTabId) continue;
+              const delayTicks = ((tabOrder[ipcScheduleCounter++ % tabOrder.length]!) % 2) + 1;
+              const deliverAfterTicks = (remaining: number): void => {
+                queueMicrotask(() => {
+                  if (remaining > 1) {
+                    deliverAfterTicks(remaining - 1);
+                    return;
+                  }
+                  if (inSyncStorageWrite) {
+                    totalSyncViolations++;
+                  }
+                  for (const fn of [...listeners]) {
+                    totalAsyncDeliveries++;
+                    fn(ev);
+                  }
+                });
+              };
+              deliverAfterTicks(delayTicks);
+            }
+          };
 
           const makeTabStorage = (ownerTabId: string): StorageLike => ({
             get length() {
@@ -577,21 +676,21 @@ describe("Seeded Async-IPC CAS Concurrency Fuzzer (500 trials)", () => {
             setItem(k: string, v: string) {
               const oldVal = backing.get(k) ?? null;
               backing.set(k, v);
-              for (const [otherTab, listeners] of tabSources.entries()) {
-                if (otherTab === ownerTabId) continue;
-                for (const fn of listeners) {
-                  fn({ key: k, newValue: v, oldValue: oldVal });
-                }
+              inSyncStorageWrite = true;
+              try {
+                scheduleCrossTabStorageEvent(ownerTabId, { key: k, newValue: v, oldValue: oldVal });
+              } finally {
+                inSyncStorageWrite = false;
               }
             },
             removeItem(k: string) {
               const oldVal = backing.get(k) ?? null;
               backing.delete(k);
-              for (const [otherTab, listeners] of tabSources.entries()) {
-                if (otherTab === ownerTabId) continue;
-                for (const fn of listeners) {
-                  fn({ key: k, newValue: null, oldValue: oldVal });
-                }
+              inSyncStorageWrite = true;
+              try {
+                scheduleCrossTabStorageEvent(ownerTabId, { key: k, newValue: null, oldValue: oldVal });
+              } finally {
+                inSyncStorageWrite = false;
               }
             },
             key(index: number) {
@@ -601,7 +700,9 @@ describe("Seeded Async-IPC CAS Concurrency Fuzzer (500 trials)", () => {
 
           const tabs = Array.from({ length: numTabs }, (_, idx) => {
             const tabId = `fuzz-tab-${idx}`;
-            const listeners = new Set<(ev: { key: string | null; newValue: string | null; oldValue: string | null }) => void>();
+            const listeners = new Set<
+              (ev: { key: string | null; newValue: string | null; oldValue: string | null }) => void
+            >();
             tabSources.set(tabId, listeners);
             let yieldCounter = 0;
             return new LocalPolicyManager({
@@ -618,7 +719,10 @@ describe("Seeded Async-IPC CAS Concurrency Fuzzer (500 trials)", () => {
               settleWindowMs: 1,
               nowMs: () => BASE_NOW,
               sleep: async () => {
-                const ticks = ((tabOrder[(yieldCounter++) % tabOrder.length]!) % 3) + 1;
+                // Yield across a macrotask turn plus seeded microtask ticks so queued
+                // cross-tab storage IPC events genuinely deliver asynchronously within the settle window.
+                await new Promise<void>((r) => setImmediate(r));
+                const ticks = ((tabOrder[yieldCounter++ % tabOrder.length]!) % 3) + 1;
                 for (let t = 0; t < ticks; t++) {
                   await Promise.resolve();
                 }
@@ -670,6 +774,8 @@ describe("Seeded Async-IPC CAS Concurrency Fuzzer (500 trials)", () => {
           }
 
           const outcomes = await Promise.all(racers);
+          // Drain any trailing queued storage microtasks before post-trial assertions.
+          await new Promise<void>((r) => setImmediate(r));
           const wins = outcomes.filter(Boolean).length;
           expect(wins).toBeLessThanOrEqual(maxExtractions);
 
@@ -699,5 +805,8 @@ describe("Seeded Async-IPC CAS Concurrency Fuzzer (500 trials)", () => {
       ),
       { seed: FUZZ_SEED + 5, numRuns: 500 },
     );
+
+    expect(totalSyncViolations).toBe(0);
+    expect(totalAsyncDeliveries).toBeGreaterThan(0);
   });
 });

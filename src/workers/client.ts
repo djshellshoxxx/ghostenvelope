@@ -27,6 +27,7 @@ import {
   APP_PNG_LIMITS,
   ARGON2_BOUNDS,
   ARGON2_PRESETS,
+  DEFAULT_MAX_PAYLOAD_BYTES,
   GEKB_MAGIC,
   GEKB_V1_BYTES,
   GEKB_VERSION,
@@ -62,6 +63,7 @@ import {
 } from "../shared/index.js";
 import type { KeyPair } from "../crypto/index.js";
 import {
+  DEFAULT_LEASE_SETTLE_WINDOW_MS,
   evaluateEffectiveClock,
   isNonZeroPolicyIdHex,
   isTimestampExpired,
@@ -673,7 +675,10 @@ function cloneDeniableCompartment(
       ? comp.x25519PublicKeys.map((pk) => snapshotUint8Array(pk, transfers, snapshots))
       : undefined;
   const policyCopy =
-    comp.policy !== undefined && comp.policy !== null && typeof comp.policy === "object"
+    comp.policy !== undefined &&
+    comp.policy !== null &&
+    typeof comp.policy === "object" &&
+    !Array.isArray(comp.policy)
       ? {
           ...(comp.policy.expiresAtMs !== undefined ? { expiresAtMs: comp.policy.expiresAtMs } : {}),
           ...(comp.policy.durationPreset !== undefined
@@ -708,55 +713,77 @@ function cloneDeniableCompartment(
 
 function cloneCarrierExportOptions(options: CarrierExportOptions): CarrierExportOptions {
   let transformCopy: ImageTransformOptions | undefined;
-  if (options.transform !== undefined && options.transform !== null && typeof options.transform === "object") {
-    const t = options.transform;
-    transformCopy = {
-      ...(t.targetWidth !== undefined ? { targetWidth: t.targetWidth } : {}),
-      ...(t.targetHeight !== undefined ? { targetHeight: t.targetHeight } : {}),
-      ...(t.preserveAspectRatio !== undefined ? { preserveAspectRatio: t.preserveAspectRatio } : {}),
-      ...(t.crop !== undefined && t.crop !== null && typeof t.crop === "object"
-        ? {
-            crop: {
-              x: t.crop.x,
-              y: t.crop.y,
-              width: t.crop.width,
-              height: t.crop.height,
-            },
-          }
-        : {}),
-      ...(t.applyExifOrientation !== undefined
-        ? { applyExifOrientation: t.applyExifOrientation }
-        : {}),
-    };
+  if (options.transform !== undefined) {
+    if (
+      options.transform !== null &&
+      typeof options.transform === "object" &&
+      !Array.isArray(options.transform)
+    ) {
+      const t = options.transform;
+      const cropCopy =
+        t.crop !== undefined
+          ? t.crop !== null && typeof t.crop === "object" && !Array.isArray(t.crop)
+            ? {
+                x: t.crop.x,
+                y: t.crop.y,
+                width: t.crop.width,
+                height: t.crop.height,
+              }
+            : t.crop
+          : undefined;
+      transformCopy = {
+        ...(t.targetWidth !== undefined ? { targetWidth: t.targetWidth } : {}),
+        ...(t.targetHeight !== undefined ? { targetHeight: t.targetHeight } : {}),
+        ...(t.preserveAspectRatio !== undefined ? { preserveAspectRatio: t.preserveAspectRatio } : {}),
+        ...(cropCopy !== undefined ? { crop: cropCopy } : {}),
+        ...(t.applyExifOrientation !== undefined
+          ? { applyExifOrientation: t.applyExifOrientation }
+          : {}),
+      };
+    } else {
+      transformCopy = options.transform;
+    }
   }
 
   let metadataPlanCopy: MetadataExportPlan | undefined;
-  if (
-    options.metadataPlan !== undefined &&
-    options.metadataPlan !== null &&
-    typeof options.metadataPlan === "object"
-  ) {
-    const m = options.metadataPlan;
-    metadataPlanCopy = {
-      mode: m.mode,
-      ...(m.profileId !== undefined ? { profileId: m.profileId } : {}),
-      ...(Array.isArray(m.userFields)
-        ? {
-            userFields: m.userFields.map((u) =>
-              u !== null && typeof u === "object" ? { key: u.key, value: u.value } : u,
-            ),
-          }
-        : {}),
-      ...(m.dpi !== undefined ? { dpi: m.dpi } : {}),
-      ...(m.includeColorSpace !== undefined ? { includeColorSpace: m.includeColorSpace } : {}),
-      ...(m.includeProfileIdentityLabels !== undefined
-        ? { includeProfileIdentityLabels: m.includeProfileIdentityLabels }
-        : {}),
-      ...(Array.isArray(m.allowConfirmedSensitiveKeys)
-        ? { allowConfirmedSensitiveKeys: [...m.allowConfirmedSensitiveKeys] }
-        : {}),
-      ...(m.customFilename !== undefined ? { customFilename: m.customFilename } : {}),
-    };
+  if (options.metadataPlan !== undefined) {
+    if (
+      options.metadataPlan !== null &&
+      typeof options.metadataPlan === "object" &&
+      !Array.isArray(options.metadataPlan)
+    ) {
+      const m = options.metadataPlan;
+      metadataPlanCopy = {
+        mode: m.mode,
+        ...(m.profileId !== undefined ? { profileId: m.profileId } : {}),
+        ...(m.userFields !== undefined
+          ? {
+              userFields: Array.isArray(m.userFields)
+                ? m.userFields.map((u) =>
+                    u !== null && typeof u === "object" && !Array.isArray(u)
+                      ? { key: u.key, value: u.value }
+                      : u,
+                  )
+                : m.userFields,
+            }
+          : {}),
+        ...(m.dpi !== undefined ? { dpi: m.dpi } : {}),
+        ...(m.includeColorSpace !== undefined ? { includeColorSpace: m.includeColorSpace } : {}),
+        ...(m.includeProfileIdentityLabels !== undefined
+          ? { includeProfileIdentityLabels: m.includeProfileIdentityLabels }
+          : {}),
+        ...(m.allowConfirmedSensitiveKeys !== undefined
+          ? {
+              allowConfirmedSensitiveKeys: Array.isArray(m.allowConfirmedSensitiveKeys)
+                ? [...m.allowConfirmedSensitiveKeys]
+                : m.allowConfirmedSensitiveKeys,
+            }
+          : {}),
+        ...(m.customFilename !== undefined ? { customFilename: m.customFilename } : {}),
+      };
+    } else {
+      metadataPlanCopy = options.metadataPlan;
+    }
   }
 
   return {
@@ -770,6 +797,47 @@ function cloneCarrierExportOptions(options: CarrierExportOptions): CarrierExport
     ...(options.jpegSubsampling !== undefined ? { jpegSubsampling: options.jpegSubsampling } : {}),
     ...(transformCopy !== undefined ? { transform: transformCopy } : {}),
     ...(metadataPlanCopy !== undefined ? { metadataPlan: metadataPlanCopy } : {}),
+  };
+}
+
+function cloneStegoEmbedOptions(
+  embedOpts: StegoEmbedOptions,
+  transfers: ArrayBuffer[],
+  snapshots: Uint8Array[],
+): StegoEmbedOptions {
+  if (embedOpts === null || typeof embedOpts !== "object" || Array.isArray(embedOpts)) {
+    return embedOpts;
+  }
+  let ancillaryCopy: StegoEmbedOptions["ancillaryChunks"];
+  if (embedOpts.ancillaryChunks !== undefined) {
+    if (Array.isArray(embedOpts.ancillaryChunks)) {
+      ancillaryCopy = embedOpts.ancillaryChunks.map((chunk) => {
+        if (
+          chunk !== null &&
+          typeof chunk === "object" &&
+          !Array.isArray(chunk) &&
+          isUint8Array(chunk.data)
+        ) {
+          return {
+            type: chunk.type,
+            data: snapshotUint8Array(chunk.data, transfers, snapshots),
+          };
+        }
+        return chunk;
+      });
+    } else {
+      ancillaryCopy = embedOpts.ancillaryChunks;
+    }
+  }
+
+  return {
+    ...(embedOpts.lsbDepth !== undefined ? { lsbDepth: embedOpts.lsbDepth } : {}),
+    ...(embedOpts.placement !== undefined ? { placement: embedOpts.placement } : {}),
+    ...(embedOpts.placementKey !== undefined ? { placementKey: embedOpts.placementKey } : {}),
+    ...(embedOpts.compressionLevel !== undefined
+      ? { compressionLevel: embedOpts.compressionLevel }
+      : {}),
+    ...(ancillaryCopy !== undefined ? { ancillaryChunks: ancillaryCopy } : {}),
   };
 }
 
@@ -1417,7 +1485,29 @@ function validateCarrierInspectionReply(value: unknown): CarrierInspection | nul
     metadataSummary.push(cleanField);
   }
 
-  return {
+  let hasStandardStegoHeader: boolean | undefined;
+  if (v["hasStandardStegoHeader"] !== undefined) {
+    if (typeof v["hasStandardStegoHeader"] !== "boolean") return null;
+    hasStandardStegoHeader = v["hasStandardStegoHeader"];
+  }
+
+  let directPathEligible: boolean | undefined;
+  if (v["directPathEligible"] !== undefined) {
+    if (typeof v["directPathEligible"] !== "boolean") return null;
+    directPathEligible = v["directPathEligible"];
+  }
+
+  let eligibleUnits: number | undefined;
+  if (v["eligibleUnits"] !== undefined) {
+    if (!isSafeNonNegInt(v["eligibleUnits"])) return null;
+    eligibleUnits = v["eligibleUnits"];
+  }
+
+  const cleaned: CarrierInspection & {
+    readonly hasStandardStegoHeader?: boolean;
+    readonly directPathEligible?: boolean;
+    readonly eligibleUnits?: number;
+  } = {
     format: v["format"],
     width: v["width"],
     height: v["height"],
@@ -1431,7 +1521,11 @@ function validateCarrierInspectionReply(value: unknown): CarrierInspection | nul
         : { primary: cap["primary"] },
     metadataSummary,
     ...(exifOrientation !== undefined ? { exifOrientation } : {}),
+    ...(hasStandardStegoHeader !== undefined ? { hasStandardStegoHeader } : {}),
+    ...(directPathEligible !== undefined ? { directPathEligible } : {}),
+    ...(eligibleUnits !== undefined ? { eligibleUnits } : {}),
   };
+  return cleaned;
 }
 
 function validateCarrierEmbedReply(value: unknown): CarrierEmbedResult | null {
@@ -1586,14 +1680,17 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
       let timer: ReturnType<typeof setTimeout> | undefined;
       let bootTimer: ReturnType<typeof setTimeout> | undefined;
       let settled = false;
+      let deadlineMs = started + timeoutMs;
+      const jobAbortController = new AbortController();
       const snapshots: Uint8Array[] = [];
-      const fallbackSnapshots: Uint8Array[] = [];
+      const transfers: ArrayBuffer[] = [];
+      let pendingRequest: TReq | undefined;
+      let dispatchedToWorker = false;
       let deviceKeyRpcCount = 0;
       let claimPolicyRpcCount = 0;
       let deviceKeyDenied = false;
       let claimPolicyDenied = false;
       let approvedPolicySummary: OpenedPolicySummary | null = null;
-      let prebuiltFallbackRequest: TReq | undefined;
 
       const clearBootTimer = (): void => {
         if (bootTimer !== undefined) {
@@ -1602,17 +1699,21 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
         }
       };
 
-      const wipeFallbackSnapshots = (): void => {
-        if (fallbackSnapshots.length > 0) {
-          safeWipeBytes(...fallbackSnapshots);
-          fallbackSnapshots.length = 0;
+      const rescheduleTimer = (): void => {
+        if (settled) return;
+        if (timer !== undefined) {
+          clearTimeout(timer);
         }
-        prebuiltFallbackRequest = undefined;
+        const rem = Math.max(0, deadlineMs - performance.now());
+        timer = setTimeout(() => finish(timeoutErr<TOut>()), rem);
       };
 
       const finish = (result: Result<TOut>): void => {
         if (settled) return;
         settled = true;
+        if (!result.ok && !jobAbortController.signal.aborted) {
+          jobAbortController.abort();
+        }
         clearBootTimer();
         if (timer !== undefined) {
           clearTimeout(timer);
@@ -1644,14 +1745,19 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
             // Still release the local domain slot even if terminate() throws.
           }
         }
+        pendingRequest = undefined;
         safeWipeBytes(...snapshots);
-        wipeFallbackSnapshots();
         activeSlots[domain] = false;
         resolve(result);
       };
 
-      const onAbort = (): void => finish(cancelledErr<TOut>());
-      const expired = (): boolean => performance.now() - started >= timeoutMs;
+      const onAbort = (): void => {
+        if (!jobAbortController.signal.aborted) {
+          jobAbortController.abort();
+        }
+        finish(cancelledErr<TOut>());
+      };
+      const expired = (): boolean => performance.now() >= deadlineMs;
 
       try {
         opts?.signal?.addEventListener("abort", onAbort, { once: true });
@@ -1825,10 +1931,38 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
       };
 
       const handleClaimPolicyRpc = async (policy: AuthenticatedEnvelopePolicy): Promise<void> => {
+        if (settled) return;
+        if (opts?.signal?.aborted) {
+          onAbort();
+          return;
+        }
+        if (expired()) {
+          finish(timeoutErr<TOut>());
+          return;
+        }
+
+        const casClaimMinHeadroomMs = DEFAULT_LEASE_SETTLE_WINDOW_MS * 2 + 50;
+        const casClaimCommitGraceMs = DEFAULT_LEASE_SETTLE_WINDOW_MS * 4 + 250;
+        const isStatefulCasClaim =
+          policy.maxExtractions > 0 && policyHooks?.claimPolicy !== undefined;
+
         let rawResult: PolicyClaimResult;
         if (policyHooks?.claimPolicy) {
+          if (isStatefulCasClaim) {
+            const remainingBeforeClaim = deadlineMs - performance.now();
+            if (remainingBeforeClaim < casClaimMinHeadroomMs) {
+              // Fail closed before starting the irreversible CAS settle commit so a near-expiry
+              // timeout cannot abort mid-settle and orphan a consumed extraction.
+              finish(timeoutErr<TOut>());
+              return;
+            }
+            if (remainingBeforeClaim < casClaimCommitGraceMs) {
+              deadlineMs = performance.now() + casClaimCommitGraceMs;
+              rescheduleTimer();
+            }
+          }
           try {
-            rawResult = await policyHooks.claimPolicy(policy, opts?.signal);
+            rawResult = await policyHooks.claimPolicy(policy, jobAbortController.signal);
           } catch {
             rawResult = {
               ok: false,
@@ -1909,10 +2043,6 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
           onAbort();
           return;
         }
-        if (expired()) {
-          finish(timeoutErr<TOut>());
-          return;
-        }
 
         if (rawResult && rawResult.ok === true) {
           const cleanSummary = validateOpenedPolicySummary(rawResult.summary);
@@ -1930,12 +2060,29 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
             });
             return;
           }
+          if (isStatefulCasClaim) {
+            // Extraction count has been irreversibly committed; allow bounded grace for
+            // the worker's immediate plaintext transfer so it cannot be orphaned by jitter.
+            const now = performance.now();
+            if (deadlineMs - now < casClaimCommitGraceMs) {
+              deadlineMs = now + casClaimCommitGraceMs;
+              rescheduleTimer();
+            }
+          } else if (expired()) {
+            finish(timeoutErr<TOut>());
+            return;
+          }
           approvedPolicySummary = cleanSummary;
           postRpcReply({
             kind: "claim-policy-reply",
             jobId: jobId!,
             result: { ok: true, summary: cleanSummary },
           });
+          return;
+        }
+
+        if (expired()) {
+          finish(timeoutErr<TOut>());
           return;
         }
 
@@ -1955,12 +2102,25 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
         });
       };
 
+      const dispatchRequestToWorker = (): void => {
+        if (settled || dispatchedToWorker || !worker || pendingRequest === undefined) return;
+        dispatchedToWorker = true;
+        const reqToSend = pendingRequest;
+        pendingRequest = undefined;
+        try {
+          if (transfers.length > 0) {
+            worker.postMessage(reqToSend, transfers);
+          } else {
+            worker.postMessage(reqToSend);
+          }
+        } catch {
+          finish(workerFailedErr<TOut>());
+        }
+      };
+
       const handleMessageData = (data: unknown): void => {
         if (!receivedAnyMessage) {
           receivedAnyMessage = true;
-          if (!usedOfflineFallback) {
-            wipeFallbackSnapshots();
-          }
         }
         clearBootTimer();
         if (settled) {
@@ -1993,6 +2153,9 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
         };
 
         if (msg.kind === "ready") {
+          if (!usedOfflineFallback && !dispatchedToWorker) {
+            dispatchRequestToWorker();
+          }
           return;
         }
 
@@ -2150,23 +2313,15 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
           return;
         }
 
-        let fallbackRequest: TReq;
-        if (prebuiltFallbackRequest !== undefined) {
-          fallbackRequest = prebuiltFallbackRequest;
-          prebuiltFallbackRequest = undefined;
-        } else {
-          const unusedTransfers: ArrayBuffer[] = [];
-          try {
-            fallbackRequest = buildRequest(unusedTransfers, fallbackSnapshots);
-          } catch {
-            finish(workerFailedErr<TOut>());
-            return;
-          }
+        const fallbackRequest = pendingRequest;
+        pendingRequest = undefined;
+        if (fallbackRequest === undefined) {
+          finish(workerFailedErr<TOut>());
+          return;
         }
 
         if (timer === undefined) {
-          const rem = Math.max(0, timeoutMs - (performance.now() - started));
-          timer = setTimeout(() => finish(timeoutErr<TOut>()), rem);
+          rescheduleTimer();
         }
 
         setTimeout(() => {
@@ -2202,22 +2357,9 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
         }, 0);
       };
 
-      // When the browser is explicitly offline (e.g. Airplane mode / WebKit setOffline(true)),
-      // avoid hanging on an uncached ES-module Worker script fetch and execute via the identical
-      // bounded local worker handler immediately.
-      if (allowOfflineFallback && browserOffline) {
-        runOfflineStartupFallback();
-        return;
-      }
-
-      const transfers: ArrayBuffer[] = [];
-      let request: TReq;
+      // Build ONE single snapshot upfront (preserving TOCTOU isolation without double-buffering).
       try {
-        request = buildRequest(transfers, snapshots);
-        if (allowOfflineFallback) {
-          const unusedFallbackTransfers: ArrayBuffer[] = [];
-          prebuiltFallbackRequest = buildRequest(unusedFallbackTransfers, fallbackSnapshots);
-        }
+        pendingRequest = buildRequest(transfers, snapshots);
       } catch {
         finish(workerFailedErr<TOut>());
         return;
@@ -2225,6 +2367,14 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
 
       if (expired()) {
         finish(timeoutErr<TOut>());
+        return;
+      }
+
+      // When the browser is explicitly offline (e.g. Airplane mode / WebKit setOffline(true)),
+      // avoid hanging on an uncached ES-module Worker script fetch and execute via the identical
+      // bounded local worker handler immediately using the un-transferred single snapshot.
+      if (allowOfflineFallback && browserOffline) {
+        runOfflineStartupFallback();
         return;
       }
 
@@ -2265,7 +2415,7 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
         finish(workerFailedErr<TOut>());
       };
 
-      const remainingMs = Math.max(0, timeoutMs - (performance.now() - started));
+      const remainingMs = Math.max(0, deadlineMs - performance.now());
       timer = setTimeout(() => finish(timeoutErr<TOut>()), remainingMs);
 
       if (allowOfflineFallback && remainingMs > 500) {
@@ -2278,14 +2428,11 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
         }, Math.min(WORKER_BOOT_WATCHDOG_MS, remainingMs - 100));
       }
 
-      try {
-        if (transfers.length > 0) {
-          worker.postMessage(request, transfers);
-        } else {
-          worker.postMessage(request);
-        }
-      } catch {
-        finish(workerFailedErr<TOut>());
+      // When offline startup fallback is enabled, wait for the worker's `{ kind: "ready" }`
+      // handshake before transferring the single snapshot so `onerror` / boot-watchdog fallback
+      // can reuse `pendingRequest` directly without allocating a second copy.
+      if (!allowOfflineFallback) {
+        dispatchRequestToWorker();
       }
     });
   }
@@ -2303,7 +2450,7 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
           return err("MALFORMED_PAYLOAD", "INVALID_PAYLOAD_BUFFER", "Payload must be a non-shared Uint8Array.");
         }
         if (isSharedBuffer(req.payload)) return sharedInputErr();
-        if (req.payload.byteLength > HARD_MAX_PAYLOAD_BYTES) {
+        if (req.payload.byteLength > DEFAULT_MAX_PAYLOAD_BYTES) {
           return err("RESOURCE_LIMIT", "PAYLOAD_KIND_LIMIT_EXCEEDED", "Payload exceeds the per-kind protocol size ceiling.");
         }
       }
@@ -2326,7 +2473,7 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
           }
           if (isSharedBuffer(entry.bytes)) return sharedInputErr();
           totalArchiveBytes += entry.bytes.byteLength;
-          if (totalArchiveBytes > HARD_MAX_PAYLOAD_BYTES) {
+          if (totalArchiveBytes > DEFAULT_MAX_PAYLOAD_BYTES) {
             return err("RESOURCE_LIMIT", "ARCHIVE_SIZE_LIMIT_EXCEEDED", "Archive exceeds the maximum payload size ceiling.");
           }
         }
@@ -2744,6 +2891,38 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
         return err("RESOURCE_LIMIT", "ENVELOPE_FILE_SIZE_EXCEEDED", "Envelope exceeds the maximum allowed file size ceiling.");
       }
 
+      if (embedOpts !== undefined && embedOpts !== null && typeof embedOpts === "object") {
+        const chunks = embedOpts.ancillaryChunks;
+        if (Array.isArray(chunks)) {
+          if (chunks.length > APP_PNG_LIMITS.maxChunks - 3) {
+            return err(
+              "RESOURCE_LIMIT",
+              "TOO_MANY_CHUNKS",
+              "Ancillary chunk count exceeds PNG chunk limit.",
+            );
+          }
+          let ancillaryTotalBytes = 0;
+          for (let i = 0; i < chunks.length; i++) {
+            const ch = chunks[i];
+            if (ch !== null && typeof ch === "object" && ch.data !== undefined) {
+              if (isUint8Array(ch.data)) {
+                if (isSharedBuffer(ch.data)) return sharedInputErr();
+                ancillaryTotalBytes += 12 + ch.data.byteLength;
+                if (ancillaryTotalBytes > APP_PNG_LIMITS.maxFileBytes) {
+                  return err(
+                    "RESOURCE_LIMIT",
+                    "FILE_TOO_LARGE",
+                    "Ancillary chunk bytes exceed PNG file size limit.",
+                  );
+                }
+              } else if (ArrayBuffer.isView(ch.data) && isSharedBuffer(ch.data)) {
+                return sharedInputErr();
+              }
+            }
+          }
+        }
+      }
+
       const timeoutRes = resolveTimeoutMs(
         opts?.timeoutMs,
         PNG_EMBED_DEFAULT_TIMEOUT_MS,
@@ -2760,7 +2939,9 @@ export function createWorkerClient(factories?: WorkerFactories): GhostEnvelopeWo
           op: "embedInPng",
           pngBytes: snapshotUint8Array(pngBytes, transfers, snapshots),
           envelopeBytes: snapshotUint8Array(envelopeBytes, transfers, snapshots),
-          ...(embedOpts !== undefined ? { embedOpts } : {}),
+          ...(embedOpts !== undefined
+            ? { embedOpts: cloneStegoEmbedOptions(embedOpts, transfers, snapshots) }
+            : {}),
           maxDurationMs: timeoutRes.value,
         }),
         validateValue: validateStegoEmbedReply,

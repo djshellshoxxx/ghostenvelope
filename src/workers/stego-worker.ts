@@ -16,7 +16,6 @@
 import { ok, isUint8Array, type Result } from "../shared/index.js";
 import {
   DEFAULT_PNG_CODEC_DURATION_MS,
-  MAX_PNG_CODEC_DURATION_MS,
   type PngCodecOptions,
 } from "../png/index.js";
 import {
@@ -35,7 +34,9 @@ import {
 } from "../carriers/index.js";
 import {
   ALLOWED_PROGRESS_STAGES,
+  CARRIER_EMBED_MAX_TIMEOUT_MS,
   MAX_PROGRESS_EVENTS_PER_JOB,
+  PNG_EMBED_MAX_TIMEOUT_MS,
   collectUniqueTransferBuffers,
   ensureOwnedUint8Array,
   safeWipeBytes,
@@ -47,6 +48,11 @@ import {
   type WorkerMessageScope,
   type WorkerProgressStage,
 } from "./protocol.js";
+
+const MAX_WORKER_CODEC_DURATION_MS = Math.max(
+  PNG_EMBED_MAX_TIMEOUT_MS,
+  CARRIER_EMBED_MAX_TIMEOUT_MS,
+);
 
 function collectStegoInputBuffers(data: unknown): Uint8Array[] {
   const inputs: Uint8Array[] = [];
@@ -66,6 +72,18 @@ function collectStegoInputBuffers(data: unknown): Uint8Array[] {
     isUint8Array(req.envelopeBytes)
   ) {
     inputs.push(req.envelopeBytes);
+  }
+  if (
+    req.op === "embedInPng" &&
+    req.embedOpts &&
+    typeof req.embedOpts === "object" &&
+    Array.isArray(req.embedOpts.ancillaryChunks)
+  ) {
+    for (const chunk of req.embedOpts.ancillaryChunks) {
+      if (chunk && typeof chunk === "object" && isUint8Array(chunk.data)) {
+        inputs.push(chunk.data);
+      }
+    }
   }
   return inputs;
 }
@@ -87,7 +105,7 @@ function resolveWorkerCodecOptions(maxDurationMs?: number): PngCodecOptions {
   if (typeof maxDurationMs !== "number" || !Number.isFinite(maxDurationMs)) {
     return { maxDurationMs: DEFAULT_PNG_CODEC_DURATION_MS };
   }
-  const clamped = Math.max(1, Math.min(MAX_PNG_CODEC_DURATION_MS, Math.floor(maxDurationMs)));
+  const clamped = Math.max(1, Math.min(MAX_WORKER_CODEC_DURATION_MS, Math.floor(maxDurationMs)));
   return { maxDurationMs: clamped };
 }
 

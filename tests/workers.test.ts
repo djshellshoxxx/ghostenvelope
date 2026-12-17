@@ -6,6 +6,7 @@ import { scrypt } from "@noble/hashes/scrypt.js";
 
 import {
   ARGON2_PRESETS,
+  DEFAULT_MAX_PAYLOAD_BYTES,
   GEKB_V1_BYTES,
   GENV_MAGIC,
 } from "../src/shared/index.js";
@@ -25,6 +26,7 @@ import {
 import { encodeRgba8ToBmp } from "../src/bmp/index.js";
 import { encodeRgba8ToJpeg } from "../src/jpeg/index.js";
 import { encodeRgba8ToPng } from "../src/png/index.js";
+import { DEFAULT_LEASE_SETTLE_WINDOW_MS } from "../src/policy/index.js";
 import { LocalPolicyManager, type StorageLike } from "../src/policy-store/index.js";
 import {
   CARRIER_EMBED_DEFAULT_TIMEOUT_MS,
@@ -192,6 +194,7 @@ class RealLogicWorkerDouble<TReq, TEvent> implements WorkerLike {
   onmessageerror: ((event: MessageEvent<unknown>) => void) | null = null;
 
   terminated = 0;
+  postMessageCount = 0;
   lastReceivedRequest: TReq | undefined;
   inputTransfersDetached = false;
   outputTransferCounts: number[] = [];
@@ -202,7 +205,11 @@ class RealLogicWorkerDouble<TReq, TEvent> implements WorkerLike {
 
   constructor(
     attach: (scope: WorkerMessageScope<TReq, TEvent>) => void,
-    options?: { readonly autoRun?: boolean; readonly failPost?: boolean },
+    options?: {
+      readonly autoRun?: boolean;
+      readonly failPost?: boolean;
+      readonly emitReady?: boolean;
+    },
   ) {
     this.autoRun = options?.autoRun ?? true;
     this.failPost = options?.failPost ?? false;
@@ -222,9 +229,16 @@ class RealLogicWorkerDouble<TReq, TEvent> implements WorkerLike {
       },
     };
     attach(this.scope);
+    if (options?.emitReady) {
+      queueMicrotask(() => {
+        if (this.terminated > 0) return;
+        this.onmessage?.({ data: { kind: "ready" } } as MessageEvent<unknown>);
+      });
+    }
   }
 
   postMessage(message: unknown, transfer?: Transferable[]): void {
+    this.postMessageCount++;
     if (this.failPost) {
       throw new Error("synthetic private postMessage error");
     }
@@ -2424,6 +2438,482 @@ describe("v2 deniable envelopes, two-phase policy RPC, I2P watchdog & unified ca
       expect(malformedRes.error.reason).toBe("POLICY_RECORD_CORRUPTED");
     }
     expect(badLenKey.every((b) => b === 0)).toBe(true);
+  });
+});
+
+describe("Audit Regression Hardening (HIGH-1, HIGH F15, MEDIUM F5, LOW-3, LOW-5)", () => {
+  function makeInMemoryStorage(): StorageLike & { readonly map: Map<string, string>; setCalls: number } {
+    const map = new Map<string, string>();
+    return {
+      map,
+      setCalls: 0,
+      get length() {
+        return map.size;
+      },
+      getItem(key: string) {
+        return map.get(key) ?? null;
+      },
+      setItem(key: string, value: string) {
+        this.setCalls++;
+        map.set(key, value);
+      },
+      removeItem(key: string) {
+        map.delete(key);
+      },
+      key(index: number) {
+        return [...map.keys()][index] ?? null;
+      },
+    };
+  }
+
+  it("HIGH F15: builds a single snapshot without double-buffering across ready handshake and offline startup fallback", async () => {
+    const kp = generateKeyPair();
+
+    // 1. Online worker with allowOfflineStartupFallback: true waits for `{ kind: "ready" }`
+    //    before postMessage and copies caller payload EXACTLY ONCE (no double-buffer).
+    const readyWorkers: Array<RealLogicWorkerDouble<CryptoWorkerRequest, CryptoWorkerEvent>> = [];
+    const onlineClient = createWorkerClient({
+      allowOfflineStartupFallback: true,
+      createCryptoWorker: () => {
+        const w = new RealLogicWorkerDouble(attachCryptoWorker, { emitReady: true });
+        readyWorkers.push(w);
+        return w;
+      },
+    });
+
+    const payloadA = new Uint8Array(2_048);
+    for (let i = 0; i < payloadA.length; i++) payloadA[i] = (i * 13 + 7) & 0xff;
+    const expectedA = payloadA.slice();
+
+    const setSpyA = vi.spyOn(Uint8Array.prototype, "set");
+    const sealPromiseA = onlineClient.sealEnvelope({
+      kind: "file",
+      payload: payloadA,
+      filename: "single-copy.bin",
+      mimeType: "application/octet-stream",
+      recipients: [{ type: "x25519", publicKey: kp.publicKey }],
+    });
+
+    // Synchronous post-call invariants: worker has NOT yet received postMessage before `ready`,
+    // yet caller payload was already snapshotted ONCE for TOCTOU isolation.
+    expect(readyWorkers).toHaveLength(1);
+    expect(readyWorkers[0]!.postMessageCount).toBe(0);
+    const copiesOfPayloadA = setSpyA.mock.calls.filter((args) => args[0] === payloadA).length;
+    expect(copiesOfPayloadA).toBe(1);
+
+    // Mutate caller buffer immediately to prove TOCTOU snapshot isolation.
+    payloadA.fill(0xee);
+    const sealedA = await sealPromiseA;
+    setSpyA.mockRestore();
+
+    expect(sealedA.ok).toBe(true);
+    expect(readyWorkers[0]!.postMessageCount).toBe(1);
+    if (!sealedA.ok) return;
+
+    const openedA = await onlineClient.openEnvelope(sealedA.value, {
+      type: "x25519",
+      privateKey: kp.privateKey,
+    });
+    expect(openedA.ok).toBe(true);
+    if (openedA.ok) {
+      expect(openedA.value.payload).toEqual(expectedA);
+    }
+
+    // 2. Startup `onerror` fallback reuses the SAME single snapshot (still copied ONCE)
+    //    and preserves TOCTOU isolation even if caller mutates buffer immediately.
+    const fallbackClient = createWorkerClient({
+      allowOfflineStartupFallback: true,
+      createCryptoWorker: () => {
+        const w = new ControlledMockWorker();
+        queueMicrotask(() => {
+          w.onerror?.({ preventDefault() {} } as ErrorEvent);
+        });
+        return w;
+      },
+    });
+
+    const payloadB = new Uint8Array(2_048);
+    for (let i = 0; i < payloadB.length; i++) payloadB[i] = (i * 29 + 3) & 0xff;
+    const expectedB = payloadB.slice();
+
+    const setSpyB = vi.spyOn(Uint8Array.prototype, "set");
+    const sealPromiseB = fallbackClient.sealEnvelope({
+      kind: "file",
+      payload: payloadB,
+      filename: "fallback-single-copy.bin",
+      mimeType: "application/octet-stream",
+      recipients: [{ type: "x25519", publicKey: kp.publicKey }],
+    });
+
+    const copiesOfPayloadB = setSpyB.mock.calls.filter((args) => args[0] === payloadB).length;
+    expect(copiesOfPayloadB).toBe(1);
+    payloadB.fill(0xaa);
+
+    const sealedB = await sealPromiseB;
+    setSpyB.mockRestore();
+
+    expect(sealedB.ok).toBe(true);
+    if (!sealedB.ok) return;
+    const openedB = await onlineClient.openEnvelope(sealedB.value, {
+      type: "x25519",
+      privateKey: kp.privateKey,
+    });
+    expect(openedB.ok).toBe(true);
+    if (openedB.ok) {
+      expect(openedB.value.payload).toEqual(expectedB);
+    }
+  });
+
+  it("HIGH-1: binds job-scoped AbortSignal to policyHooks.claimPolicy and prevents mid-settle timeout orphaning", async () => {
+    const { client } = createRealTestHarness();
+    const kp = generateKeyPair();
+
+    // Seal a single-use device-bound GENV v2 envelope.
+    const sealed = await client.sealDeniable({
+      primary: {
+        kind: "note",
+        payload: enc.encode("Single-use secret guarded by HIGH-1"),
+        filename: "single-use.txt",
+        mimeType: "text/plain",
+        x25519PublicKeys: [kp.publicKey],
+        policy: { isDeviceBound: true, maxExtractions: 1 },
+      },
+    });
+    expect(sealed.ok).toBe(true);
+    if (!sealed.ok) return;
+    const reg = sealed.value.deviceKeyRegistrations[0]!;
+
+    // 1. Timeout during hanging claimPolicy aborts the job-scoped AbortSignal passed to claimPolicy.
+    let capturedClaimSignal: AbortSignal | undefined;
+    const hangingTimeoutRes = await client.openEnvelope(
+      sealed.value.bytes,
+      { type: "x25519", privateKey: kp.privateKey },
+      {
+        timeoutMs: 220,
+        policyHooks: {
+          resolveDeviceKey: () => ({ ok: true, deviceKey: new Uint8Array(reg.deviceKey) }),
+          claimPolicy: (_policy, signal) => {
+            capturedClaimSignal = signal;
+            return new Promise(() => {
+              // Intentionally hangs until worker timeout fires
+            });
+          },
+        },
+      },
+    );
+    expect(hangingTimeoutRes.ok).toBe(false);
+    if (!hangingTimeoutRes.ok) {
+      expect(hangingTimeoutRes.error.code).toBe("RESOURCE_LIMIT");
+      expect(hangingTimeoutRes.error.reason).toBe("WORKER_TIMEOUT");
+    }
+    expect(capturedClaimSignal).toBeDefined();
+    expect(capturedClaimSignal?.aborted).toBe(true);
+
+    // 2. Insufficient timeout headroom (< 2 * settleWindow + 50ms = 150ms) before stateful CAS
+    //    rejects WORKER_TIMEOUT BEFORE calling claimPolicy (zero storage writes, DWK preserved!).
+    const storage = makeInMemoryStorage();
+    const policyMgr = new LocalPolicyManager({
+      storage,
+      eventSource: null,
+      nowMs: () => 1_760_000_000_000,
+      settleWindowMs: DEFAULT_LEASE_SETTLE_WINDOW_MS,
+    });
+    expect(
+      policyMgr.registerSealedPolicy({
+        policyIdHex: reg.policyIdHex,
+        expiresAtMs: reg.expiresAtMs,
+        maxExtractions: reg.maxExtractions,
+        isDeviceBound: true,
+        expireOnSessionEnd: reg.expireOnSessionEnd,
+        deviceKey: reg.deviceKey,
+      }).ok,
+    ).toBe(true);
+
+    const hooks = policyMgr.createEnvelopePolicyHooks();
+    const writesBeforeLowHeadroom = storage.setCalls;
+    const claimSpy = vi.fn(hooks.claimPolicy!);
+    const lowHeadroomRes = await client.openEnvelope(
+      sealed.value.bytes,
+      { type: "x25519", privateKey: kp.privateKey },
+      {
+        timeoutMs: 100, // < 150ms required CAS settle headroom
+        policyHooks: {
+          resolveDeviceKey: hooks.resolveDeviceKey,
+          claimPolicy: claimSpy,
+        },
+      },
+    );
+    expect(lowHeadroomRes.ok).toBe(false);
+    if (!lowHeadroomRes.ok) {
+      expect(lowHeadroomRes.error.code).toBe("RESOURCE_LIMIT");
+      expect(lowHeadroomRes.error.reason).toBe("WORKER_TIMEOUT");
+    }
+    expect(claimSpy).not.toHaveBeenCalled();
+    expect(storage.setCalls).toBe(writesBeforeLowHeadroom);
+
+    // 3. Sufficient headroom (>= 150ms) grants bounded commit grace so minor timer jitter during
+    //    the irreversible CAS settle does NOT spuriously timeout and orphan the single extraction!
+    const graceMgr = new LocalPolicyManager({
+      storage,
+      eventSource: null,
+      nowMs: () => 1_760_000_000_000,
+      settleWindowMs: DEFAULT_LEASE_SETTLE_WINDOW_MS,
+      sleep: async () => {
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 210);
+        });
+      },
+    });
+    const graceHooks = graceMgr.createEnvelopePolicyHooks();
+    const graceOpen = await client.openEnvelope(
+      sealed.value.bytes,
+      { type: "x25519", privateKey: kp.privateKey },
+      {
+        timeoutMs: 200, // >= 150ms headroom; 210ms settle completes inside bounded commit grace!
+        policyHooks: graceHooks,
+      },
+    );
+    expect(graceOpen.ok).toBe(true);
+    if (graceOpen.ok) {
+      expect(dec.decode(graceOpen.value.payload)).toBe("Single-use secret guarded by HIGH-1");
+      expect(graceOpen.value.policy?.usedExtractions).toBe(1);
+      expect(graceOpen.value.policy?.remainingExtractions).toBe(0);
+    }
+  }, 15_000);
+
+  it("MEDIUM F5: rejects SharedArrayBuffer ancillaryChunks pre-worker, snapshots & wipes valid chunks, and preserves malformed carrier options", async () => {
+    const { client, stegoWorkers } = createRealTestHarness();
+    const kp = generateKeyPair();
+    const png = makeCarrierPng(64, 64);
+
+    const sealed = await client.sealEnvelope({
+      kind: "note",
+      payload: enc.encode("Ancillary chunk isolation test"),
+      recipients: [{ type: "x25519", publicKey: kp.publicKey }],
+    });
+    expect(sealed.ok).toBe(true);
+    if (!sealed.ok) return;
+
+    // 1. SAB-backed ancillaryChunks[0].data rejected BEFORE spawning any worker!
+    const sharedChunkData = new Uint8Array(new SharedArrayBuffer(4)).fill(0x01);
+    const sabRes = await client.embedInPng(png, sealed.value, {
+      lsbDepth: 1,
+      placement: "standard",
+      ancillaryChunks: [{ type: "sRGB", data: sharedChunkData }],
+    });
+    expect(sabRes.ok).toBe(false);
+    if (!sabRes.ok) {
+      expect(sabRes.error.code).toBe("UNSUPPORTED_FORMAT");
+      expect(sabRes.error.reason).toBe("SHARED_INPUT");
+    }
+    expect(stegoWorkers).toHaveLength(0);
+
+    // 2. Valid ancillaryChunks (sRGB = 1 byte) snapshots cleanly, leaves caller buffer untouched,
+    //    and wipes worker-side chunk data buffer in `finally`.
+    const srgbData = new Uint8Array([0x01]);
+    const validRes = await client.embedInPng(png, sealed.value, {
+      lsbDepth: 1,
+      placement: "standard",
+      ancillaryChunks: [{ type: "sRGB", data: srgbData }],
+    });
+    expect(validRes.ok).toBe(true);
+    expect(srgbData[0]).toBe(0x01); // Caller buffer preserved!
+    expect(stegoWorkers).toHaveLength(1);
+    const embedReq = stegoWorkers[0]!.lastReceivedRequest;
+    expect(embedReq?.op).toBe("embedInPng");
+    if (embedReq?.op === "embedInPng") {
+      expect(embedReq.embedOpts?.ancillaryChunks?.[0]?.data).toEqual(new Uint8Array([0x00]));
+    }
+
+    // 3. cloneCarrierExportOptions preserves malformed shapes so core validators fail closed!
+    const malformedOptionsCases = [
+      { format: "png", transform: null },
+      { format: "png", metadataPlan: "invalid-plan" },
+      { format: "png", metadataPlan: [] },
+      { format: "png", transform: { crop: null } },
+      { format: "png", metadataPlan: { mode: "user-only", userFields: "bad" } },
+    ] as unknown as Array<Parameters<typeof client.embedCarrier>[2]>;
+
+    for (const badOpts of malformedOptionsCases) {
+      const res = await client.embedCarrier(png, sealed.value, badOpts);
+      expect(res.ok, `Expected fail-closed rejection for ${JSON.stringify(badOpts)}`).toBe(false);
+    }
+  });
+
+  it("LOW-5: sealEnvelope rejects payloads exceeding DEFAULT_MAX_PAYLOAD_BYTES (64 MiB) before copying or spawning a worker", async () => {
+    const { client, cryptoWorkers } = createRealTestHarness();
+    const kp = generateKeyPair();
+    const oversizedPayload = new Uint8Array(DEFAULT_MAX_PAYLOAD_BYTES + 1);
+
+    const setSpy = vi.spyOn(Uint8Array.prototype, "set");
+    const res = await client.sealEnvelope({
+      kind: "file",
+      payload: oversizedPayload,
+      filename: "too-big.bin",
+      recipients: [{ type: "x25519", publicKey: kp.publicKey }],
+    });
+    const copies = setSpy.mock.calls.filter((args) => args[0] === oversizedPayload).length;
+    setSpy.mockRestore();
+
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error.code).toBe("RESOURCE_LIMIT");
+      expect(res.error.reason).toBe("PAYLOAD_KIND_LIMIT_EXCEEDED");
+    }
+    expect(copies).toBe(0);
+    expect(cryptoWorkers).toHaveLength(0);
+  });
+
+  it("LOW-3: validateCarrierInspectionReply handles optional hasStandardStegoHeader, directPathEligible, and eligibleUnits strictly", async () => {
+    const workers: ControlledMockWorker[] = [];
+    const client = createWorkerClient({
+      createStegoWorker: () => {
+        const w = new ControlledMockWorker();
+        workers.push(w);
+        return w;
+      },
+    });
+
+    const baseInspection = {
+      format: "png",
+      width: 64,
+      height: 64,
+      fileBytes: 1234,
+      hasAlpha: true,
+      bitDepth: 8,
+      colorSummary: "RGBA 8-bit",
+      capacityBytes: { primary: 1500, extended: 3000 },
+      metadataSummary: [],
+    };
+
+    // 1. Backwards-compatible reply without optional fields succeeds.
+    const job1 = client.inspectCarrier(makeCarrierPng(16, 16));
+    workers.at(-1)!.sendRaw({
+      kind: "result",
+      op: "inspectCarrier",
+      result: { ok: true, value: baseInspection },
+    });
+    const r1 = await job1;
+    expect(r1.ok).toBe(true);
+
+    // 2. Reply with valid optional fields preserves them cleanly.
+    const job2 = client.inspectCarrier(makeCarrierPng(16, 16));
+    workers.at(-1)!.sendRaw({
+      kind: "result",
+      op: "inspectCarrier",
+      result: {
+        ok: true,
+        value: {
+          ...baseInspection,
+          hasStandardStegoHeader: true,
+          directPathEligible: true,
+          eligibleUnits: 4096,
+          smuggledField: "must-be-dropped",
+        },
+      },
+    });
+    const r2 = await job2;
+    expect(r2.ok).toBe(true);
+    if (r2.ok) {
+      const val = r2.value as unknown as Record<string, unknown>;
+      expect(val["hasStandardStegoHeader"]).toBe(true);
+      expect(val["directPathEligible"]).toBe(true);
+      expect(val["eligibleUnits"]).toBe(4096);
+      expect(val["smuggledField"]).toBeUndefined();
+    }
+
+    // 3. Invalid optional field types fail closed with WORKER_FAILED.
+    const invalidVariants = [
+      { ...baseInspection, hasStandardStegoHeader: "true" },
+      { ...baseInspection, directPathEligible: 1 },
+      { ...baseInspection, eligibleUnits: -1 },
+      { ...baseInspection, eligibleUnits: 12.5 },
+    ];
+    for (const badReply of invalidVariants) {
+      const badJob = client.inspectCarrier(makeCarrierPng(16, 16));
+      workers.at(-1)!.sendRaw({
+        kind: "result",
+        op: "inspectCarrier",
+        result: { ok: true, value: badReply },
+      });
+      const badRes = await badJob;
+      expect(badRes.ok).toBe(false);
+      if (!badRes.ok) {
+        expect(badRes.error.reason).toBe("WORKER_FAILED");
+      }
+    }
+  });
+
+  it("protocol STATIC_REASON_MESSAGES maps all newly added safe reason codes without leaking private text", async () => {
+    const newReasons: ReadonlyArray<readonly [string, string]> = [
+      ["INVALID_KEY", "IDENTICAL_COMPARTMENT_PASSWORDS"],
+      ["INVALID_KEY", "DUPLICATE_X25519_PUBLIC_KEY"],
+      ["MALFORMED_ENVELOPE", "EXPIRY_TIMESTAMP_IN_PAST"],
+      ["MALFORMED_ENVELOPE", "INVALID_CUSTOM_DURATION"],
+      ["MALFORMED_ENVELOPE", "CONFLICTING_EXPIRATION_TIME"],
+      ["MALFORMED_PAYLOAD", "DUPLICATE_ARCHIVE_FILENAME"],
+      ["RESOURCE_LIMIT", "ARCHIVE_FILE_COUNT_EXCEEDED"],
+      ["RESOURCE_LIMIT", "ARCHIVE_SIZE_LIMIT_EXCEEDED"],
+    ];
+
+    for (const [code, reason] of newReasons) {
+      const genericFallback = sanitizeWorkerError({
+        code,
+        reason: "UNMAPPED_SYNTHETIC_REASON",
+        message: "private secret canary",
+      });
+      const specific = sanitizeWorkerError({
+        code,
+        reason,
+        message: "private secret canary",
+      });
+      expect(specific.code).toBe(code);
+      expect(specific.reason).toBe(reason);
+      expect(specific.message).not.toBe(genericFallback.message);
+      expect(specific.message.toLowerCase()).not.toContain("canary");
+      expect(specific.message.toLowerCase()).not.toContain("secret");
+    }
+
+    // Verify client forwards 90_000ms maxDurationMs matching protocol.ts, and stego-worker
+    // handles 90_000ms without throwing (note: underlying PNG codec cap is lifted in Worker 2).
+    const mockStegoWorkers: ControlledMockWorker[] = [];
+    const mockClient = createWorkerClient({
+      createStegoWorker: () => {
+        const w = new ControlledMockWorker();
+        mockStegoWorkers.push(w);
+        return w;
+      },
+    });
+    const png = makeCarrierPng(16, 16);
+    const embed90sJob = mockClient.embedInPng(png, new Uint8Array(64), undefined, {
+      timeoutMs: PNG_EMBED_MAX_TIMEOUT_MS,
+    });
+    const posted90s = mockStegoWorkers[0]!.posted as { readonly maxDurationMs?: number };
+    expect(posted90s.maxDurationMs).toBe(90_000);
+    mockStegoWorkers[0]!.sendRaw({
+      kind: "result",
+      op: "embedInPng",
+      result: { ok: false, error: { code: "MALFORMED_ENVELOPE", reason: "TEST_DONE", message: "done" } },
+    });
+    await embed90sJob;
+
+    const events: StegoWorkerEvent[] = [];
+    handleStegoWorkerMessage(
+      {
+        op: "inspectPngCarrier",
+        pngBytes: new Uint8Array([0x00, 0x01, 0x02]),
+        maxDurationMs: PNG_EMBED_MAX_TIMEOUT_MS,
+      },
+      { onmessage: null, postMessage: (msg) => events.push(msg) },
+    );
+    const resEv = events.find((e) => e.kind === "result");
+    expect(resEv?.kind).toBe("result");
+    if (resEv?.kind === "result") {
+      expect(resEv.result.ok).toBe(false);
+      if (!resEv.result.ok) {
+        expect(["UNSUPPORTED_FORMAT", "RESOURCE_LIMIT"]).toContain(resEv.result.error.code);
+      }
+    }
   });
 });
 
