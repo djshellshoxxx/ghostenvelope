@@ -2370,9 +2370,14 @@ export function renderOpenView(session: AppSession, options: OpenViewOptions = {
               jumpBtn.addEventListener("click", () => {
                 const panel = document.getElementById("extract-policy-panel");
                 if (panel) {
-                  panel.scrollIntoView({ behavior: "smooth", block: "start" });
-                  const heading = panel.querySelector<HTMLElement>("h2");
-                  if (heading) heading.focus();
+                  const reducedMotion = Boolean(
+                    globalThis.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches,
+                  );
+                  panel.scrollIntoView({
+                    behavior: reducedMotion ? "auto" : "smooth",
+                    block: "start",
+                  });
+                  panel.focus({ preventScroll: true });
                 }
               });
               actionRowChildren.push(jumpBtn);

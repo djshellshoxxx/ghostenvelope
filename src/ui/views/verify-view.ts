@@ -1098,8 +1098,14 @@ export function renderVerifyView(session: AppSession): HTMLElement {
     if (anchor === "verify-policy-manager-card") {
       renderManagedPolicies();
       queueMicrotask(() => {
-        policyManagerCard.scrollIntoView({ behavior: "smooth", block: "start" });
-        policyManagerCard.focus();
+        const reducedMotion = Boolean(
+          globalThis.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches,
+        );
+        policyManagerCard.scrollIntoView({
+          behavior: reducedMotion ? "auto" : "smooth",
+          block: "start",
+        });
+        policyManagerCard.focus({ preventScroll: true });
       });
     }
   };

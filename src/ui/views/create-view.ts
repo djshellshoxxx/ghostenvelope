@@ -3590,11 +3590,18 @@ export function renderCreateView(session: AppSession): HTMLElement {
     addSelfBtn.addEventListener("click", () => {
       const parsed = parsePublicKey(kp.publicKeyEncoded);
       if (!parsed.ok) return;
-      if (protectionMode === "password") {
+      const switchedMode = protectionMode === "password";
+      if (switchedMode) {
         protectionMode = "recipients";
         radioProtRecipients.checked = true;
       }
       addParsedRecipients([parsed.value]);
+      if (switchedMode && recipientSection.hidden) {
+        clearVerifiedOutput();
+        renderRecipientList();
+        maybeAutoAdjustPadding("carrier-or-mode-changed");
+        syncAll();
+      }
     });
 
     const qrWrap = el("div", { class: "qr-container" });
@@ -3729,6 +3736,10 @@ export function renderCreateView(session: AppSession): HTMLElement {
       aeadSelect.value = "xchacha20-poly1305";
       clearVerifiedOutput();
       syncValidationState();
+      const nextFocus = advancedEncryptionDetails.open
+        ? aeadSelect
+        : advancedEncryptionDetails.querySelector<HTMLElement>("summary");
+      nextFocus?.focus();
     });
 
     aeadCompatNoticeWrap.appendChild(
@@ -5746,6 +5757,23 @@ export function renderCreateView(session: AppSession): HTMLElement {
 
       // Safe before/after <img> previews (reuses carrierPreviewUrl; zero Canvas readback)
       if (carrierPreviewUrl && outputPreviewUrl) {
+        const concealedPreviewHintId = "create-concealed-preview-hint";
+        const concealedPreviewImg = el("img", {
+          class: "preview-img",
+          src: outputPreviewUrl,
+          alt: `Concealed output ${fmtUpper} preview`,
+          decoding: "async",
+          draggable: "false",
+          "aria-describedby": concealedPreviewHintId,
+        });
+        const markConservativelyDownloaded = (): void => {
+          if (verifiedOutput === output) {
+            output.downloaded = true;
+          }
+        };
+        concealedPreviewImg.addEventListener("contextmenu", markConservativelyDownloaded);
+        concealedPreviewImg.addEventListener("dragstart", markConservativelyDownloaded);
+
         card.appendChild(
           el(
             "div",
@@ -5765,12 +5793,14 @@ export function renderCreateView(session: AppSession): HTMLElement {
               "figure",
               { class: "stack" },
               el("figcaption", { class: "small muted" }, `Concealed Output ${fmtUpper}`),
-              el("img", {
-                class: "preview-img",
-                src: outputPreviewUrl,
-                alt: `Concealed output ${fmtUpper} preview`,
-                decoding: "async",
-              }),
+              concealedPreviewImg,
+              el(
+                "span",
+                { id: concealedPreviewHintId, class: "small muted" },
+                "Preview only — use ",
+                el("strong", undefined, "Download Protected File"),
+                " below to save.",
+              ),
             ),
           ),
         );
