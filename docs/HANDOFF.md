@@ -1,7 +1,7 @@
 # GhostEnvelope Engineering Handoff Ledger
 
-**Last Updated:** 2026-12-17 (`2.0.0-alpha.1` Wave 2 Security, Performance, Supply-Chain, WCAG & PBT Hardening — Qualified & Ready for PR/CI Merge)  
-**Active Branch:** `feat/ge-v2-hardening-wave2` (parent `99cf89b` on `main`; PRs #1–#12 merged; Wave 2 commits `daa06f4`, `5d64054`, `344057e`, `7cf9370`, `92586b5`, `80d7248`, `fb64685`, `e296a9a`, `fcf1dbb`)
+**Last Updated:** 2026-12-20 (`2.0.0-alpha.1` Wave 2 merged to `main` @ `40eee395` via PR #13 — Release Closure & Parity Verified)  
+**Active Branch:** `main` (`40eee39547dd58ca0ac595b09a066c35b57652d5`, PRs #1–#13 merged; only `main` remains on remote; PR #13 head `eb8c1be92541a4fc65a2e957a55bbb4b2db42cab` merged `2026-12-17T09:16:00Z`)
 
 ## Verified Snapshot (`2.0.0-alpha.1` Wave 2)
 - **Supply Chain, Static Analysis & Boundaries:**
@@ -16,10 +16,17 @@
 - **Automated Test, PBT/Fuzz, Stress & 3-Browser QA:**
   - `npm test`: `36/36` test files, `627/627` tests PASS, including **`82,840` seeded `fast-check` runs across `12` fuzz files (`90,040` seeded runs repo-wide across `16` test files)** and **`8/8` stress tests** incl. `16 Mpx (4000×4000)` PNG+BMP+JPEG+KeyedPerm (`15,295.6 ms`, `270.89 MiB` `peakHeapPlusABDelta`), `4K` PNG (`63.24 MiB`), and `50` consecutive cycles (`11.75 MiB` `peakHeapPlusABDelta`, `-9.14 MiB` net heap delta).
   - `npm run test:browser` (`13 × 3` strict-CSP worker checks) + `E2E_BROWSERS=all npm run test:e2e` (`17` suites × 3 engines): 100% PASS on Linux Playwright Chromium `159.0.8154.6`, Firefox `159.0`, and WebKit `27.2` (explicitly NOT macOS/iOS Safari), including Tor Safer PNG/BMP/JPEG/Deniable/`extract.html` + `OffscreenCanvas` shim, I2P PNG/BMP(`XChaCha20-Poly1305` one-click switch)/JPEG/Clipboard, `.gekey` recovery, keyed stego, `GEAR`, H1 orphan cleanup, composable expiration, `Open -> GhostPay` single-use handoff, mobile 320px/375px + `>= 44px` touch targets, and dual `.tar.gz`/`.zip` offline Extract/Decrypt.
+- **Exact-Main Hosted CI, GitHub Pages & Live Archive Parity (`40eee395`):**
+  - **PR #13 Merge:** [PR #13](https://github.com/djshellshoxxx/ghostenvelope/pull/13) (`feat/ge-v2-hardening-wave2`, head `eb8c1be92541a4fc65a2e957a55bbb4b2db42cab`) merged into `main` at `40eee39547dd58ca0ac595b09a066c35b57652d5` on `2026-12-17T09:16:00Z` (`0` human reviews/findings; `chatgpt-codex-connector[bot]` posted a usage-limit notice only).
+  - **Exact-Main Hosted `ci` (`50018606585`, SUCCESS):** `test-and-audit` job `154185975970` (`36/36` test files, `627/627` tests, `89` source files AST boundaries, `4` pinned runtime packages license check, `16` `dist-web` artifacts / `0` orphans / `2` HTML CSP+transitive SRI / `1` isolated `policy-store` chunk, `13` staged files in `MANIFEST.sha256`, 2-pass determinism, `0` npm audit vulns, `0` secret matches) and `browser-qualification` job `154185975357` (`13 × 3` strict-CSP PNG worker checks + `17` E2E suites × 3 engines + offline `.tar.gz`/`.zip` Extract/Decrypt across Chromium `151.0.7922.34`, Firefox `153.0`, and Linux WebKit `26.5` — explicitly NOT macOS/iOS Safari).
+  - **Exact-Main Hosted `deploy-pages` (`50018606538`, SUCCESS) & Live Parity:** `build` job `154185975748` + `deploy` job `154187917575` live at `https://djshellshoxxx.github.io/ghostenvelope/`. Independent verification confirmed `4/4` `offline/SHA256SUMS.txt` byte-for-byte parity (`ghostenvelope-offline.tar.gz`, `ghostenvelope-offline.zip`, `OFFLINE_README.txt`, `THIRD_PARTY_LICENSES.txt`), `.tar.gz` vs `.zip` identical 14 entries, `13/13` `MANIFEST.sha256` entries byte-for-byte identical across live Pages, `.tar.gz`, `.zip`, and local `40eee395` build, and exact 9-directive CSP + `<noscript>` + 0 external active assets + 0 inline scripts + valid `sha384-` SRI (`1` script, `1` CSS, `4` modulepreload) on live `index.html` and `extract.html`.
+  - **Release-Closure Focused Verification (`2026-12-20`, `40eee395`):** `5/5` focused Vitest files (`92/92` tests) passed; real Playwright Chromium `v159.0.8154.6` first-run -> Create -> export -> offline `.zip`/`.tar.gz` `extract.html` & `index.html` (`context.setOffline(true)`, `0` post-offline HTTP hits, `0` CSP/console errors) passed across `GENV` v2 PNG, GhostPay Payment Request + `SignedReceipt` v1 (pinned signer & bit-exact unmodified export), X25519 + `.gekey` recovery, and corrupted `ge_policy_v1:__hwm` recovery; independent read-only spec-to-code review found `0` release-blocking defects (non-blocking note: oversized `> 64 KiB` `GEKB` on main dropzone still fails closed in `workerClient.importKeyBackup` before Argon2id). See [`TEST_RESULTS.md`](TEST_RESULTS.md) §2.6.
 
-## Next Release Actions
-1. Re-run final local verification after doc sync, push `feat/ge-v2-hardening-wave2`, open PR -> `main`, wait for hosted `ci` (`test-and-audit` + `browser-qualification`) to pass, and merge -> `main`.
-2. Watch `deploy-pages` on `main` to completion (including its automated live `SHA256SUMS.txt` build-parity, CSP, SHA-384 SRI, and archive SHA-256 verification).
+
+## Remaining Separate External Review & Release Gates
+1. Independent external third-party human cryptographic security audit (not yet performed).
+2. Manual real-environment qualification on Windows, macOS Safari, iOS/iPadOS, Android, real Tor Browser desktop/Android binaries, and live I2P router/eepsite proxy.
+3. Explicit human release sign-off to tag `v2.0.0-alpha.1` and publish via `.github/workflows/release.yml` (`0` git tags and `0` GitHub Releases exist currently).
 
 ## Explicit Unverified Gaps & Non-Claims (Preserve Across Future Releases)
 - Real Windows, macOS Safari, iOS/iPadOS, Android, real Tor Browser binaries, and live I2P routers remain `UNVERIFIED (Environment Unavailable)` in `docs/COMPATIBILITY_MATRIX.md`.
