@@ -107,7 +107,7 @@
 
 ---
 
-### Post-Alpha Deep Security, Performance, Supply-Chain, WCAG & PBT Hardening Wave (`feat/ge-v2-hardening-wave2`)
+### Post-Alpha Deep Security, Performance, Supply-Chain, WCAG & PBT Hardening Wave (PR #13 -> `main` @ `40eee395`)
 
 > [!IMPORTANT]
 > All audits, repairs, property-based tests, stress runs, and 3-browser E2E suites in this wave are **internal AI-assisted engineering reviews and automated verification** — GhostEnvelope (`2.0.0-alpha.1`) has **NOT** undergone an independent external third-party human cryptographic firm audit.

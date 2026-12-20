@@ -1,7 +1,7 @@
 # GhostEnvelope v2 Qualification & Security Evidence Report
 
 **Application Version:** `2.0.0-alpha.1` (Wave 2 Hardening)  
-**Branch / Target:** `feat/ge-v2-hardening-wave2` -> `main` (parent `99cf89b`, following PR #11 `059c8729` & PR #12 `99cf89b`)  
+**Branch / Target:** `main` @ `40eee395` (PR #13 merged `2026-12-17`; hosted `ci` `50018606585` & `deploy-pages` `50018606538` PASS)  
 **Target Deployment:** GitHub Pages (`https://djshellshoxxx.github.io/ghostenvelope/`) + deterministic offline archive (`offline/ghostenvelope-offline.{tar.gz,zip}` + `offline/SHA256SUMS.txt` + inner 13-file `MANIFEST.sha256`)
 
 > [!IMPORTANT]
@@ -51,13 +51,13 @@
 | **v2 Phase 16 Red-Team** | 7 adversarial surfaces + Surface 12 extension (`92aa7822`, `e52e564`) | `14/14` findings closed (`RT-01..14`) + addendum | [`RED_TEAM_REPORT.md`](RED_TEAM_REPORT.md) |
 | **v2 Phase 17 Blue-Team** | Defensive verification loop (`5d25b36e`, `3c3a221a`, `054599c0`) + Phases 1–6 controls | **PASS** (`BT-01`/`R1`/`R2`, `BT-03`, `BT-04` closed) + addendum | [`BLUE_TEAM_REPORT.md`](BLUE_TEAM_REPORT.md) |
 | **Alpha Final Hardening (PR #11/#12)** | `059c8729` (PR #11) + `99cf89b` (PR #12 receipts; exact-main CI `48536478255` & Pages `48536478345`) | Merged & verified live | [`SECURITY_FINDINGS.md`](SECURITY_FINDINGS.md) |
-| **Wave 2 Deep Audit & Repair (`feat/ge-v2-hardening-wave2`)** | 4-domain baseline audit + 5 parallel worktree fixes + 2 independent post-implementation adversarial audits (2 High, 10 Medium, 7 Low) + 3 parallel repair worktrees | **19/19 post-implementation audit findings closed & verified** | [`SECURITY_FINDINGS.md`](SECURITY_FINDINGS.md) |
+| **Wave 2 Deep Audit & Repair (PR #13 -> `40eee395`)** | 4-domain baseline audit + 5 parallel worktree fixes + 2 independent post-implementation adversarial audits (2 High, 10 Medium, 7 Low) + 3 parallel repair worktrees + exact-main hosted `ci` (`50018606585`), `deploy-pages` (`50018606538`), and live Pages vs offline archive byte-for-byte parity | **19/19 post-implementation audit findings closed, merged & verified live** | [`SECURITY_FINDINGS.md`](SECURITY_FINDINGS.md) |
 
 ---
 
 ## 4. Multi-Browser Worker, E2E, CSP, SRI, WCAG & Offline Qualification
 
-Executed via `npm run test:browser` (`13` PNG worker checks × 3 engines with real strict `<meta CSP>`) and `E2E_BROWSERS=all npm run test:e2e` (`17` suites × 3 engines) against built `dist-web/` across **Linux Playwright Chromium `159.0.8154.6`, Firefox `159.0`, and WebKit `27.2`** (explicitly NOT macOS/iOS Safari):
+Executed via `npm run test:browser` (`13` PNG worker checks × 3 engines with real strict `<meta CSP>`) and `E2E_BROWSERS=all npm run test:e2e` (`17` suites × 3 engines) against built `dist-web/` across both **local Playwright (`Chromium 159.0.8154.6`, `Firefox 159.0`, `WebKit 27.2`)** and **exact-main hosted CI (`50018606585`: `Chromium 151.0.7922.34`, `Firefox 153.0`, `Linux WebKit 26.5`)** (explicitly NOT macOS/iOS Safari):
 
 1. **Zero CSP Violations & Complete Transitive SRI Enforcement:** Attached live `securitypolicyviolation` listeners on every page/frame (`0` violations) and verified `integrity="sha384-..."` + `crossorigin="anonymous"` across `index.html` and `extract.html` scripts, stylesheets, transitive chunks (`open-view-*.js`, `policy-store-*.js`), and worker modulepreloads.
 2. **Confidential, Deniable, Recovery & Cross-Browser Flows:** End-to-end `GENV` v1/v2 round-trips, dual-compartment decryption, XSS inertness (`window.__xss === undefined`), `.gekey` (`GEKB v1`) export/inspect/recovery, keyed stego (`placementKey` wrong-vs-right), multi-file `GEAR v1` archive, H1 orphan policy cleanup, composable expiration (time + count), single-use + 2-tab CAS race + cross-tab revocation + corrupted-storage recovery + session-only reload/bfcache wipe, and Chromium -> Firefox/WebKit PNG/BMP/JPEG interop via `extract.html`.
